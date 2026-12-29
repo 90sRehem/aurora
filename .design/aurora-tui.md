@@ -66,7 +66,7 @@ A alternativa mais pesada — armazenar todas as entidades de produto (projetos,
 |---|---|---|
 | [ConfigAndTheme](#configandtheme) | `config.toml` com hot-reload seguro, keybinds em 3 estados, diagnóstico de conflitos e `ThemeManifest` com presets + sync Omarchy | clear |
 | [DaemonAndAuthority](#daemonandauthority) | Ciclo de vida do `AuroraDaemon`, SQLite com migrações e backup, `FactRegistry`, `EffectBoundary`, `AuthGrant` e `Project` | clear |
-| [PiSession](#pisession) | Sessões multi-modelo duráveis, SSE com cursor/resync, recuperação pós-crash e `ProviderExecutor` (`pi-durable` + fallback) | spike |
+| [PiSession](#pisession) | Sessões multi-modelo duráveis, SSE com cursor/resync, recuperação pós-crash e `ProviderExecutor` (`pi-durable` primário validado sob Bun 1.5.0 + fallback CLI) | clear |
 | [ApprovalQueue](#approvalqueue) | Fila unificada `ApprovalRequest` (permissões de ferramenta + gates + merge) com resolução atômica e stream SSE para TUI e Mobile | clear |
 | [FactoryRun](#factoryrun) | Board `Task` com faixa `Blocked` derivada, runs por estágios, fix-loop (2 rodadas → pausa `--draft`), evidências redigidas e `DeliveryReceipt` | clear |
 | [TuiShell](#tuishell) | Shell OpenTUI/React de 3 colunas 100% teclado (Esquerda: sessões/runs, Centro: chat/board/diff, Direita: aprovações/contexto), Command Bar, which-key e handoff `$EDITOR` | design |
@@ -168,7 +168,7 @@ Alternativas consideradas: transporte por Unix Domain Socket puro em vez de HTTP
 
 ### PiSession
 
-**Delivers** criação, retomada, fork, troca de modelo e streaming durável de conversas via `ProviderExecutor`, com replay por cursor `seq`, resync completo e recuperação determinística de quedas. **Status: spike.** Sustenta Key decisions 1 e 4.
+**Delivers** criação, retomada, fork, troca de modelo e streaming durável de conversas via `ProviderExecutor` (com `@earendil-works/pi-durable` primário sobre `openNodeSqliteStorage` sob Bun `1.5.0` e adaptador de credenciais, mantendo fallback CLI JSONL), com replay por cursor `seq`, resync completo e recuperação determinística de quedas. **Status: clear.** Sustenta Key decisions 1 e 4.
 
 | State | What should happen | Caller sees |
 |---|---|---|
@@ -246,7 +246,7 @@ stateDiagram-v2
   refused --> [*]
 ```
 
-- Spike: validar `@earendil-works/pi-durable` (`1.12.0`) rodando sob Bun `1.5.0` com storage SQLite local e leitura das credenciais já autenticadas do Pi (`auth.json`/OAuth) em um turno real + retomada pós-kill — se passar, `pi-durable` é o driver primário atrás de `ProviderExecutor`; se falhar por incompatibilidade de FFI/SQLite/OAuth, a V1 entra com o driver CLI JSONL do `pi` (já provado no `pantheon-v2`) mantendo `pi-durable` plugável sem alterar o restante do sistema — para após 1 turno real + 1 teste de crash-recovery passando (limite: 1 dia).
+Alternativas consideradas: executor CLI JSONL do `pi` (padrão `pantheon-v2`) como driver primário — fica como fallback atrás de `ProviderExecutor` caso uma release futura do `pi-durable` quebre compatibilidade. (Nota do spike PASS: `openNodeSqliteStorage` via `node:sqlite`, 32/32 testes de conformidade, crash-resume pós-SIGKILL e turno real passaram sob Bun `1.5.0`; o adaptador de credenciais deve tratar refresh/write-back de OAuth na implementação do slice sem corromper o arquivo do Pi.)
 
 ---
 

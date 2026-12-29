@@ -1,0 +1,12 @@
+{
+	"name": "@aurora/domain",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"main": "./src/index.ts",
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"lint": "oxlint .",
+		"test": "bun test --max-concurrency=1 --pass-with-no-tests"
+	}
+}

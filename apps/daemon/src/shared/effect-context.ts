@@ -142,6 +142,7 @@ export type EffectPermitState = {
 
 const closedPermits = new WeakSet<object>();
 const issuedPermits = new WeakSet<object>();
+const claimedPermits = new WeakSet<object>();
 
 export function registerIssuedPermit(permit: EffectPermit): void {
 	issuedPermits.add(permit);
@@ -179,6 +180,14 @@ export function assertEffectPermitOpen(permit: EffectPermit): void {
 	if (closedPermits.has(permit)) {
 		throw new AppError("permit_closed", "The effect permit is closed.", 403);
 	}
+}
+
+export function claimEffectPermit(permit: EffectPermit): void {
+	assertEffectPermitOpen(permit);
+	if (claimedPermits.has(permit)) {
+		throw new AppError("permit_reused", "The effect permit was already claimed.", 409);
+	}
+	claimedPermits.add(permit);
 }
 
 export function isEffectPermitClosed(permit: EffectPermit): boolean {

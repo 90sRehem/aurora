@@ -131,7 +131,30 @@ export function createAuroraTools(runtime: AuroraToolRuntime): readonly ToolRegi
 			};
 		},
 	});
-	return [readTool, writeTool, editTool];
+	const bashTool = defineTool({
+		name: "bash",
+		description: "Run a shell command in the project workspace.",
+		parameters: obj({ command: str() }),
+		outputLimits: TOOL_OUTPUT_LIMITS,
+		execute: async (args, api, context) => {
+			const approvalId = await api.memo<string>("aurora.approval", context);
+			const expectedRevision = await api.memo<string>("aurora.expectedRevision", context);
+			const result = await runtime.execute({
+				conversationRef: String(api.conversationId),
+				callId: api.callId,
+				taskRef: String(api.taskId),
+				toolName: "bash",
+				arguments: { command: args.command },
+				...(approvalId === undefined ? {} : { approvalId }),
+				...(expectedRevision === undefined ? {} : { expectedRevision }),
+			});
+			return {
+				output: [{ type: "text", text: result.output }],
+				isError: result.isError === true,
+			};
+		},
+	});
+	return [readTool, writeTool, editTool, bashTool];
 }
 
 function redactContent(redactor: Redactor, output: readonly unknown[]): unknown[] {

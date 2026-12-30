@@ -215,7 +215,15 @@ function matchAndSpendGrant(
 	const sessionId = input.sessionId ?? null;
 	const approvalId =
 		typeof input.approvalId === "string" && input.approvalId !== "" ? input.approvalId : null;
-	const requiresBound = approvalId !== null;
+	if (capability === "shell" && approvalId === null) {
+		throw new BoundaryRefusal(
+			"bound_grant_missing",
+			"Model shell requires an approval-bound once grant.",
+			403,
+			{ requiredScope: capability, target },
+		);
+	}
+	const requiresBound = capability === "shell" || approvalId !== null;
 	const candidates = listCandidateGrants(scope, {
 		capability,
 		projectId,

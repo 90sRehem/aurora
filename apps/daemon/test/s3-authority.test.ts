@@ -32,6 +32,7 @@ import {
 import {
 	assertEffectPermitOpen,
 	createEffectPermit,
+	shellTarget,
 	type ExecutorIsolation,
 	type EffectPermit,
 } from "../src/shared/effect-context";
@@ -225,7 +226,7 @@ describe("grant matching and spending", () => {
 			}
 			expect(shellCalled).toBe(false);
 			expect(shellError).toMatchObject({
-				code: "missing_grant",
+				code: "bound_grant_missing",
 				details: {
 					requiredScope: "shell",
 					target: lookupOperation("shell.exec")?.deriveTarget(shellInput),
@@ -999,16 +1000,31 @@ describe("workspace filesystem adapter", () => {
 	});
 });
 
+function mintShellApprovalGrant(
+	world: World,
+	argv: readonly string[],
+	approvalId: string,
+): void {
+	unitOfWork(world.store, (tx) => {
+		world.authority.mintSessionGrant(tx, {
+			projectId: world.projectIds.a,
+			sessionId: "ses_1",
+			capability: "shell",
+			scope: "once",
+			provenance: "approval",
+			boundApprovalId: approvalId,
+			boundTarget: shellTarget(world.projectIds.a, argv),
+		});
+	});
+}
+
 describe("shell isolation seam", () => {
 	test("default isolation is none with verify false and the shell adapter spawns through it", async () => {
 		const { world, resolveProject } = workspaceWorld();
 		try {
-			world.grantService.create({
-				requestId: "req-shell-default1",
-				scope: "always",
-				capability: "shell",
-				projectId: world.projectIds.a,
-			});
+			const argv = ["true"];
+			const approvalId = "apr_shell_default1";
+			mintShellApprovalGrant(world, argv, approvalId);
 			const shell = createShellAdapter({ resolveProject });
 			const result = await world.authority.runExternal(
 				"shell.exec",
@@ -1017,7 +1033,8 @@ describe("shell isolation seam", () => {
 					projectId: world.projectIds.a,
 					sessionId: "ses_1",
 					target: "shell",
-					argv: ["true"],
+					argv,
+					approvalId,
 				},
 				async (permit) => {
 					const verified = await permit.isolation.verify();
@@ -1034,12 +1051,6 @@ describe("shell isolation seam", () => {
 	test("the shell adapter binds argv and the project root cwd to the permit", async () => {
 		const { world, resolveProject } = workspaceWorld();
 		try {
-			world.grantService.create({
-				requestId: "req-shell-bound-0001",
-				scope: "always",
-				capability: "shell",
-				projectId: world.projectIds.a,
-			});
 			const repoA = (
 				world.store.sqlite
 					.query("SELECT root_path FROM project WHERE id = ?;")
@@ -1047,12 +1058,15 @@ describe("shell isolation seam", () => {
 			).root_path;
 			const shell = createShellAdapter({ resolveProject });
 			const argv = ["pwd"];
+			const approvalId = "apr_shell_bound_1";
+			mintShellApprovalGrant(world, argv, approvalId);
 			const input = {
 				origin: "session" as const,
 				projectId: world.projectIds.a,
 				sessionId: "ses_1",
 				target: "ignored",
 				argv,
+				approvalId,
 			};
 			const ran = await world.authority.runExternal("shell.exec", input, async (permit) =>
 				shell.run(permit, argv),
@@ -1061,15 +1075,13 @@ describe("shell isolation seam", () => {
 			expect(ran.stdout.trim()).toBe(repoA);
 
 			const marker = join(testRoot(), "shell-argv-mismatch-marker");
-			world.grantService.create({
-				requestId: "req-shell-bound-0002",
-				scope: "always",
-				capability: "shell",
-				projectId: world.projectIds.a,
-			});
+			const approvalId2 = "apr_shell_bound_2";
+			mintShellApprovalGrant(world, argv, approvalId2);
 			await expect(
-				world.authority.runExternal("shell.exec", input, async (permit) =>
-					shell.run(permit, ["touch", marker]),
+				world.authority.runExternal(
+					"shell.exec",
+					{ ...input, approvalId: approvalId2 },
+					async (permit) => shell.run(permit, ["touch", marker]),
 				),
 			).rejects.toMatchObject({ code: "permit_mismatch" });
 			expect(existsSync(marker)).toBe(false);
@@ -1092,30 +1104,34 @@ describe("shell isolation seam", () => {
 		};
 		const world = createWorld({ executorIsolation: fakeIsolation });
 		try {
-			world.grantService.create({
-				requestId: "req-shell-fake-0001",
-				scope: "always",
-				capability: "shell",
-				projectId: world.projectIds.a,
-			});
 			const shell = createShellAdapter({ resolveProject: projectResolverFor(world) });
+			const argv = ["echo", "hi"];
+			const approvalId1 = "apr_shell_fake_1";
+			const approvalId2 = "apr_shell_fake_2";
+			mintShellApprovalGrant(world, argv, approvalId1);
+			mintShellApprovalGrant(world, argv, approvalId2);
 			const input = {
 				origin: "session" as const,
 				projectId: world.projectIds.a,
 				sessionId: "ses_1",
 				target: "shell",
-				argv: ["echo", "hi"],
+				argv,
+				approvalId: approvalId1,
 			};
 			const kind = await world.authority.runExternal("shell.exec", input, async (permit) => {
-				shell.run(permit, ["echo", "hi"]);
+				shell.run(permit, argv);
 				return permit.isolation.kind;
 			});
 			expect(kind).toBe("bwrap");
 			expect(wrapCalls).toBe(1);
-			await world.authority.runExternal("shell.exec", input, async (permit) => {
-				shell.run(permit, ["echo", "hi"]);
-				return permit.isolation.kind;
-			});
+			await world.authority.runExternal(
+				"shell.exec",
+				{ ...input, approvalId: approvalId2 },
+				async (permit) => {
+					shell.run(permit, argv);
+					return permit.isolation.kind;
+				},
+			);
 			expect(wrapCalls).toBe(2);
 		} finally {
 			world.dispose();

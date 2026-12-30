@@ -99,8 +99,13 @@ import {
 	type SseInitialSource,
 	type SsePublishedEvent,
 } from "../../shared/sse";
-import { shellTarget, workspaceTarget, type EffectContext } from "../../shared/effect-context";
-import { createWorkspaceFs, type WorkspaceFs } from "../../shared/adapters";
+import {
+	EffectIndeterminate,
+	shellTarget,
+	workspaceTarget,
+	type EffectContext,
+} from "../../shared/effect-context";
+import { createShellRunner, createWorkspaceFs, type WorkspaceFs } from "../../shared/adapters";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 
 export type PiSessionLogger = (line: string) => void;
@@ -309,6 +314,7 @@ function toolDescriptorsForProject(projectId: string | null): readonly {
 		{ name: "read", description: "Read a workspace file.", parameters: {}, capability: "read" },
 		{ name: "write", description: "Write a workspace file.", parameters: {}, capability: "edit" },
 		{ name: "edit", description: "Edit a workspace file.", parameters: {}, capability: "edit" },
+		{ name: "bash", description: "Run a shell command.", parameters: {}, capability: "shell" },
 	];
 }
 
@@ -545,6 +551,15 @@ function parseToolArguments(
 	toolName: string,
 	args: Record<string, unknown>,
 ): ParsedToolArguments | null {
+	if (toolName === "bash") {
+		if (typeof args.command !== "string") {
+			return null;
+		}
+		if (args.command.length > 65536) {
+			return null;
+		}
+		return { path: ".", command: args.command };
+	}
 	if (typeof args.path !== "string" || args.path === "") {
 		return null;
 	}
@@ -562,12 +577,6 @@ function parseToolArguments(
 			return null;
 		}
 		return { path: args.path, oldText: args.oldText, newText: args.newText };
-	}
-	if (toolName === "bash") {
-		if (typeof args.command !== "string") {
-			return null;
-		}
-		return { path: ".", command: args.command };
 	}
 	return null;
 }
@@ -614,21 +623,21 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		{ readonly sessionId: string; readonly turnId: string; readonly content: string; readonly requestId: string }
 	>();
 	let fenced = false;
-	const workspaceFs =
-		deps.workspaceFs ??
-		createWorkspaceFs({
-			resolveProject(projectId) {
-				if (projectId === null) {
-					return null;
-				}
-				const project = unitOfWork(store, (tx) =>
-					projectRepository.findById(tx, projectId),
-				);
-				return project === null
-					? null
-					: { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
-			},
-		});
+	const resolveProjectRoot = (projectId: string | null) => {
+		if (projectId === null) {
+			return null;
+		}
+		const project = unitOfWork(store, (tx) => projectRepository.findById(tx, projectId));
+		return project === null
+			? null
+			: { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
+	};
+	const workspaceFs = deps.workspaceFs ?? createWorkspaceFs({ resolveProject: resolveProjectRoot });
+	const shellRunner = createShellRunner({
+		resolveProject: resolveProjectRoot,
+		redactor: redaction,
+	});
+	const runShell = shellRunner.run.bind(shellRunner);
 
 	function shutdownRequested(): boolean {
 		return fenced || deps.shutdownSignal?.aborted === true;
@@ -3730,6 +3739,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		if (capability === null) {
 			return { kind: "block", reason: "invalid_arguments" };
 		}
+		if (
+			request.toolName === "bash" &&
+			typeof request.arguments.command === "string" &&
+			request.arguments.command.length > 65536
+		) {
+			return { kind: "block", reason: "command_too_long" };
+		}
 		const parsed = parseToolArguments(request.toolName, request.arguments);
 		if (parsed === null) {
 			return { kind: "block", reason: "invalid_arguments" };
@@ -3838,13 +3854,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		} else {
 			const command = parsed.command ?? "";
 			argv = ["bash", "-lc", command];
-			previewRaw = argv.join(" ");
+			previewRaw = `${JSON.stringify(argv)}\nRuns on this machine as your Linux user, outside any sandbox.`;
 			boundTarget = shellTarget(project.id, argv);
 			contentSha256 = sha256Hex("");
 			pathForDigest = null;
 			isolation = "none";
 			title = "bash command";
-			prompt = "Allow this shell command?";
+			prompt =
+				"Allow this shell command? Runs on this machine as your Linux user, outside any sandbox.";
 		}
 		const redactedPreview = redaction.redact(previewRaw);
 		const previewChanged = redactedPreview !== previewRaw;
@@ -3959,6 +3976,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		if (capability === null) {
 			return { output: "invalid_arguments", isError: true };
 		}
+		if (
+			request.toolName === "bash" &&
+			typeof request.arguments.command === "string" &&
+			request.arguments.command.length > 65536
+		) {
+			return { output: "command_too_long", isError: true };
+		}
 		const parsed = parseToolArguments(request.toolName, request.arguments);
 		if (parsed === null) {
 			return { output: "invalid_arguments", isError: true };
@@ -4025,8 +4049,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				}
 			}
 		}
-		if (request.toolName === "bash") {
-			return { output: "unavailable", isError: true };
+		if (request.toolName === "bash" && request.approvalId === undefined) {
+			return { output: "bound_grant_missing", isError: true };
 		}
 		let expectedRevision = request.expectedRevision;
 		let currentContent = "";
@@ -4077,6 +4101,33 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			gateRef: request.approvalId ?? null,
 		});
 		try {
+			if (request.toolName === "bash") {
+				const argv = ["bash", "-lc", parsed.command ?? ""];
+				const runResult = await authority.runExternal(
+					"shell.exec",
+					{
+						origin: "session",
+						projectId: project.id,
+						sessionId: session.id,
+						turnId: turn.id,
+						generation: executor.generation(),
+						argv,
+						approvalId: request.approvalId,
+					},
+					async (permit) => runShell(permit, argv),
+				);
+				const combined = `exitCode: ${runResult.exitCode}\n${runResult.stdout}${runResult.stderr}`;
+				recordTool(turn.id, {
+					callId: request.callId,
+					name: request.toolName,
+					status: runResult.exitCode === 0 ? "completed" : "failed",
+					gateRef: request.approvalId ?? null,
+				});
+				return {
+					output: capRedactedToolOutput(redaction, combined),
+					isError: runResult.exitCode !== 0,
+				};
+			}
 			if (request.toolName === "read") {
 				const result = await authority.runExternal(
 					"repo.read",
@@ -4132,6 +4183,15 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						: `Edited ${parsed.path}.`,
 			};
 		} catch (error) {
+			if (error instanceof EffectIndeterminate) {
+				recordTool(turn.id, {
+					callId: request.callId,
+					name: request.toolName,
+					status: "failed",
+					gateRef: request.approvalId ?? null,
+				});
+				return { output: "shell_timeout", isError: true };
+			}
 			if (error instanceof AppError) {
 				if (error.code === "workspace_revision_conflict" && approval !== null) {
 					await revokeApprovalOnConflict(

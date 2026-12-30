@@ -680,3 +680,10 @@ export function createForgeMergeAdapter(port: ForgeMergePort): ForgeMergeAdapter
 		},
 	};
 }
+
+export {
+	createShellRunner,
+	type ShellRunResult,
+	type ShellRunner,
+	type ShellRunnerOptions,
+} from "./shell-runner";

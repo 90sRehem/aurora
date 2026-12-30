@@ -7113,10 +7113,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		const projects = unitOfWork(store, (tx) =>
 			projectRepository.list(tx).filter((project) => project.status === "active"),
 		);
+		const allRows = unitOfWork(store, (tx) => listSessionRecords(tx));
+		const liveCwds = allRows
+			.filter((row) => row.status === "open")
+			.map((row) => ({ sessionId: row.id, cwd: row.cwd }));
 		for (const project of projects) {
-			const rows = unitOfWork(store, (tx) =>
-				listSessionRecords(tx).filter((row) => row.projectId === project.id),
-			);
+			const rows = allRows.filter((row) => row.projectId === project.id);
 			const liveStates = new Set(["leased", "releasing", "discarding", "preserved"]);
 			const liveRows = rows.filter(
 				(row) =>
@@ -7138,9 +7140,6 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					path: row.worktreePath ?? "",
 					holder: row.worktreeLeaseHolder ?? "",
 				}));
-			const liveCwds = rows
-				.filter((row) => row.status === "open")
-				.map((row) => ({ sessionId: row.id, cwd: row.cwd }));
 			const closedLeases: WorktreeLease[] = [];
 			for (const row of rows) {
 				if (
@@ -7343,7 +7342,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			"-z",
 			"-M",
 			baseRef,
-			...pathspec,
+			...(pathFilter === null ? pathspec : []),
 		]);
 		const numstatOut = await runDiffGit([
 			"diff",
@@ -7371,7 +7370,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			untrackedArgs.push("--", ...[...pathFilter].map((path) => `:(literal)${path}`));
 		}
 		const untrackedOut = await runDiffGit(untrackedArgs);
-		const tracked = parseNameStatusZ(nameStatusOut);
+		const parsedTracked = parseNameStatusZ(nameStatusOut);
+		const tracked =
+			pathFilter === null
+				? parsedTracked
+				: parsedTracked.filter((file) => pathFilter.has(file.path));
 		const stats = parseNumstatZ(numstatOut);
 		const sections = splitDiffSections(rawDiff);
 		const sectionByPath = new Map<string, string>();

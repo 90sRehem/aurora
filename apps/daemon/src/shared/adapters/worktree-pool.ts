@@ -763,13 +763,12 @@ async function inspectIgnored(
 			});
 		}
 	}
-	const untrackedNested: string[] = [];
+	const statusNested: string[] = [];
 	for (const statusPath of statusPaths) {
-		if (!statusPath.endsWith("/")) continue;
 		const trimmed = statusPath.replace(/\/+$/, "");
 		if (trimmed === "") continue;
 		if (safeLstat(root, `${trimmed}/.git`) !== null) {
-			untrackedNested.push(`${trimmed}/.git`);
+			statusNested.push(`${trimmed}/.git`);
 		}
 	}
 	return {
@@ -779,7 +778,7 @@ async function inspectIgnored(
 		ignoredPaths,
 		disposableDirs: [...disposableSet].toSorted(),
 		entries: state.entries,
-		nestedRepositories: [...new Set([...state.nested, ...untrackedNested])].toSorted(),
+		nestedRepositories: [...new Set([...state.nested, ...statusNested])].toSorted(),
 		overflow: state.overflow,
 	};
 }
@@ -1829,7 +1828,7 @@ async function releaseCore(options: ReleaseOptions): Promise<ReleaseOutcome> {
 	const comparison = compareManifest(lease.ignoredManifest, common.inspection.entries);
 	const nested = common.inspection.nestedRepositories;
 	if (options.discardIgnored === true) {
-		if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+		if (common.inspection.overflow) {
 			return { kind: "preserved", reason: "ignored_files" };
 		}
 		if (comparison.changed.length > MAX_CONFIRM_DISCARD_IGNORED) {
@@ -1959,11 +1958,7 @@ export function createWorktreePool(): WorktreePool {
 			const comparison = compareManifest(lease.ignoredManifest, common.inspection.entries);
 			const nested = common.inspection.nestedRepositories;
 			if (options.discardIgnored === true) {
-				if (
-					common.inspection.overflow ||
-					comparison.overflow ||
-					comparison.manifestOverflow
-				) {
+				if (common.inspection.overflow) {
 					return { kind: "preserved", reason: "ignored_files" };
 				}
 				if (comparison.changed.length > MAX_CONFIRM_DISCARD_IGNORED) {
@@ -2007,8 +2002,7 @@ export function createWorktreePool(): WorktreePool {
 			if (common.kind === "error") {
 				return { kind: "discard_failed", reason: common.reason };
 			}
-			const comparison = compareManifest(options.lease.ignoredManifest, common.inspection.entries);
-			if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+			if (common.inspection.overflow) {
 				return { kind: "preserved", reason: "ignored_files" };
 			}
 			const body = buildDiscardBody({
@@ -2048,8 +2042,7 @@ export function createWorktreePool(): WorktreePool {
 			if (common.kind === "error") {
 				return { kind: "discard_failed", reason: common.reason };
 			}
-			const comparison = compareManifest(options.lease.ignoredManifest, common.inspection.entries);
-			if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+			if (common.inspection.overflow) {
 				return { kind: "preserved", reason: "ignored_files" };
 			}
 			const body = buildDiscardBody({

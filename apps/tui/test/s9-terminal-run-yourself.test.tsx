@@ -13,7 +13,7 @@ import type {
 	Session,
 	ThemePalette,
 } from "@aurora/contracts";
-import { TuiApp, type TuiAppProps } from "../src/app/index";
+import { startShellLifecycle, TuiApp, type TuiAppProps } from "../src/app/index";
 import { ApiRequestError } from "../src/shared/api";
 import type { AuroraClient, SseEvent } from "../src/shared/index";
 import type {
@@ -627,6 +627,50 @@ describe("S9 quick terminal drawer", () => {
 			await setup.dispose();
 		}
 	});
+
+	test("startup sweep skips a group when the leader pid was recycled", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "aurora-s9-sweep-recycled-"));
+		const statePath = join(dir, "tui-state.json");
+		const recordPath = join(dir, "tui-terminal.json");
+		writeFileSync(
+			recordPath,
+			JSON.stringify([
+				{ pgid: 7010, pid: 7010, starttime: "111", root: "/tmp/project" },
+			]),
+		);
+		const client = new S9FakeClient([makeSession()]);
+		const group = new FakeGroup();
+		group.aliveSet.add(7010);
+		let read = false;
+		let groupRead = false;
+		const props: Partial<TuiAppProps> = {
+			terminalProcessGroup: group,
+			readProcStarttime: (pid) => {
+				if (pid === 7010) read = true;
+				return Promise.resolve("222");
+			},
+			readGroupStarttime: () => {
+				groupRead = true;
+				return Promise.resolve("333");
+			},
+			sleep: () => Promise.resolve(),
+		};
+		const setup = await testRender(
+			<TuiApp client={client} initialCwd="/tmp/work" statePath={statePath} onQuit={() => {}} {...props} />,
+			opts,
+		);
+		try {
+			await waitFrame(setup, () => read);
+			await actNow(() => {}, 30);
+			expect(groupRead).toBe(false);
+			expect(group.signals.some((entry) => entry.pgid === 7010)).toBe(false);
+			expect(existsSync(recordPath)).toBe(true);
+			const records = JSON.parse(readFileSync(recordPath, "utf8")) as Array<{ pgid: number }>;
+			expect(records.map((record) => record.pgid)).toEqual([7010]);
+		} finally {
+			await setup.dispose();
+		}
+	});
 });
 
 describe("S9 Execute você mesmo card", () => {
@@ -817,6 +861,107 @@ describe("S9 Execute você mesmo card", () => {
 			expect(events).toContain("off:SIGINT");
 			expect(events).toContain("off:SIGQUIT");
 			expect(frame).toContain("exit 0");
+		} finally {
+			await setup.dispose();
+		}
+	});
+
+	test("lifecycle ignores SIGINT and SIGQUIT during run-yourself and shuts down after resume", async () => {
+		const client = runYourselfClient();
+		const clock = { ms: 1000 };
+		const prompts: string[] = [];
+		const pendingAnswer: { release: ((value: string) => void) | null } = { release: null };
+		const answerPromise = new Promise<string>((resolveAnswer) => {
+			pendingAnswer.release = resolveAnswer;
+		});
+		const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+		const processRef = {
+			on(event: string, listener: (...args: unknown[]) => void) {
+				handlers.set(event, [...(handlers.get(event) ?? []), listener]);
+				return processRef;
+			},
+			off(event: string, listener: (...args: unknown[]) => void) {
+				handlers.set(
+					event,
+					(handlers.get(event) ?? []).filter((item) => item !== listener),
+				);
+				return processRef;
+			},
+			emit(event: string) {
+				for (const listener of handlers.get(event) ?? []) listener(event);
+			},
+		};
+		const events: string[] = [];
+		let destroyed = false;
+		const lifecycle = startShellLifecycle({
+			renderer: {
+				width: 148,
+				height: 40,
+				destroy() {
+					destroyed = true;
+				},
+				closed: Promise.resolve(),
+				async suspend() {},
+				async resume() {},
+			},
+			client,
+			initialCwd: "/tmp/work",
+			statePath: null,
+			processRef: processRef as never,
+			createRootImpl: () => ({ render() {}, unmount() {} }),
+		});
+		const setup = await testRender(
+			<TuiApp
+				client={client}
+				initialCwd="/tmp/work"
+				statePath={null}
+				onQuit={() => {}}
+				now={() => clock.ms}
+				stdout={{ write: () => true }}
+				readLine={(prompt) => {
+					prompts.push(prompt);
+					return answerPromise;
+				}}
+				rendererControl={{
+					async suspend() {
+						events.push("suspend");
+					},
+					async resume() {
+						events.push("resume");
+					},
+				}}
+				processRef={processRef as never}
+				stdin={{
+					resume() {
+						events.push("stdin:resume");
+					},
+					pause() {
+						events.push("stdin:pause");
+					},
+				}}
+				sleep={() => Promise.resolve()}
+			/>,
+			opts,
+		);
+		try {
+			await waitFrame(setup, (text) => text.includes("Execute você mesmo"));
+			await actNow(() => setup.mockInput.pressEscape());
+			await waitFrame(setup, (text) => text.includes("NORMAL: i digitar"));
+			clock.ms += 500;
+			await actNow(() => setup.mockInput.pressKey("e"));
+			await waitFrame(setup, () => prompts.length === 1);
+			expect(events).toContain("suspend");
+			processRef.emit("SIGINT");
+			processRef.emit("SIGQUIT");
+			await actNow(() => {}, 20);
+			expect(destroyed).toBe(false);
+			pendingAnswer.release?.("n");
+			await waitFrame(setup, () => events.includes("resume"));
+			await waitFrame(setup, () => (handlers.get("SIGINT")?.length ?? 0) === 1);
+			processRef.emit("SIGINT");
+			const code = await lifecycle.done;
+			expect(code).toBe(1);
+			expect(destroyed).toBe(true);
 		} finally {
 			await setup.dispose();
 		}

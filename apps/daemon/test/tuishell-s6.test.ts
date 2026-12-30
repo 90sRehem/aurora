@@ -865,6 +865,97 @@ describe("S6 isolated fob worktrees", () => {
 		});
 	});
 
+	test("discard rejects a staged nested repository and preserves its history", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			const nested = join(session.worktree.path, "nested");
+			mkdirSync(nested, { recursive: true });
+			runGit(["init", "-q", "-b", "main"], nested);
+			writeFileSync(join(nested, "n.txt"), "nested\n");
+			runGit(["add", "n.txt"], nested);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "nested"],
+				nested,
+			);
+			const nestedHead = spawnSync("git", ["-C", nested, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			runGit(["add", "nested"], session.worktree.path);
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("dirty");
+			const discard = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({ requestId: `req-nested-staged-${Date.now()}` }),
+			});
+			expect(discard.status).toBe(409);
+			const body = (await discard.json()) as {
+				error: string;
+				nestedRepositories?: string[];
+			};
+			expect(body.error).toBe("nested_repository");
+			expect(body.nestedRepositories).toContain("nested/.git");
+			expect(existsSync(join(nested, ".git"))).toBe(true);
+			const headAfter = spawnSync("git", ["-C", nested, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(headAfter).toBe(nestedHead);
+		});
+	});
+
+	test("discard rejects a modified tracked gitlink and preserves its history", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			const sub = join(session.worktree.path, "sub");
+			mkdirSync(sub, { recursive: true });
+			runGit(["init", "-q", "-b", "main"], sub);
+			writeFileSync(join(sub, "s.txt"), "one\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-one"],
+				sub,
+			);
+			runGit(["add", "sub"], session.worktree.path);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "add-sub"],
+				session.worktree.path,
+			);
+			writeFileSync(join(sub, "s.txt"), "two\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-two"],
+				sub,
+			);
+			const subHead = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			const discard = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({ requestId: `req-gitlink-${Date.now()}` }),
+			});
+			expect(discard.status).toBe(409);
+			const body = (await discard.json()) as {
+				error: string;
+				nestedRepositories?: string[];
+			};
+			expect(body.error).toBe("nested_repository");
+			expect(body.nestedRepositories).toContain("sub/.git");
+			expect(existsSync(join(sub, ".git"))).toBe(true);
+			const headAfter = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(headAfter).toBe(subHead);
+		});
+	});
+
 	test("discard detects an untracked non-ignored nested repository and preserves its history", async () => {
 		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
 			const session = await createIsolated(daemon, projectId);
@@ -1028,6 +1119,32 @@ async function openServiceWorld(
 	};
 }
 
+async function seedOverflowedIgnoredSession(
+	world: ServiceWorld,
+): Promise<{ readonly id: string; readonly path: string }> {
+	const session = await world.service.createSession({
+		projectId: world.projectId,
+		worktree: "isolated",
+		modelRef: "faux/faux-1",
+	});
+	const path = session.worktree?.path ?? "";
+	mkdirSync(join(path, ".specs"), { recursive: true });
+	writeFileSync(join(path, ".specs", "a.txt"), "a\n");
+	writeFileSync(join(path, ".specs", "b.txt"), "b\n");
+	writeFileSync(join(path, ".specs", ".env.local"), "SECRET=1\n");
+	world.store.sqlite
+		.query("UPDATE session SET worktree_ignored_manifest = ? WHERE id = ?;")
+		.run('{"overflow":true}', session.id);
+	await world.service.closeSession(session.id);
+	await waitFor(() => {
+		const row = world.service.listSessions().find((item) => item.id === session.id);
+		return row?.worktree?.state === "preserved";
+	});
+	const row = world.service.listSessions().find((item) => item.id === session.id);
+	expect(row?.worktree?.reason).toBe("ignored_files");
+	return { id: session.id, path };
+}
+
 describe("S6 agent tool root fail-closed and worktree_lost", () => {
 	test("writes land in the worktree and never the project root; probe loss marks the row lost and aborts the turn", async () => {
 		const world = await openServiceWorld();
@@ -1103,6 +1220,105 @@ describe("S6 agent tool root fail-closed and worktree_lost", () => {
 				.query("SELECT error_reason FROM session_turn WHERE session_id = ? ORDER BY created_at DESC LIMIT 1;")
 				.get(session.id) as { error_reason: string };
 			expect(turn.error_reason).toBe("worktree_lost");
+		} finally {
+			world.cleanup();
+		}
+	});
+
+	test("discardIgnored confirms when only the stored ignored manifest overflowed", async () => {
+		const world = await openServiceWorld();
+		try {
+			const first = await seedOverflowedIgnoredSession(world);
+			let releaseError: unknown = null;
+			try {
+				await world.service.grantWorktreeRelease(first.id, { discardIgnored: true });
+			} catch (error) {
+				releaseError = error;
+			}
+			const releaseFailure = releaseError as {
+				code?: string;
+				details?: { nonDisposableCount?: number; digest?: string };
+			} | null;
+			expect(releaseFailure?.code).toBe("confirm_required");
+			expect(releaseFailure?.details?.nonDisposableCount).toBe(3);
+			await world.service.grantWorktreeRelease(first.id, {
+				discardIgnored: true,
+				confirmDigest: releaseFailure?.details?.digest ?? "",
+			});
+			await waitFor(
+				() =>
+					world.service.listSessions().find((item) => item.id === first.id)?.worktree?.state ===
+					"released",
+			);
+			expect(existsSync(join(first.path, ".specs", "a.txt"))).toBe(false);
+			const fobState = JSON.parse(
+				readFileSync(join(world.home, ".fake-fob", "state.json"), "utf8"),
+			) as Array<{ path: string }>;
+			expect(fobState.some((entry) => entry.path === first.path)).toBe(false);
+		} finally {
+			world.cleanup();
+		}
+	});
+
+	test("discard confirms when only the stored ignored manifest overflowed", async () => {
+		const world = await openServiceWorld();
+		try {
+			const second = await seedOverflowedIgnoredSession(world);
+			let discardError: unknown = null;
+			try {
+				await world.service.grantWorktreeDiscard(second.id, {
+					requestId: "req-overflow-discard",
+				});
+			} catch (error) {
+				discardError = error;
+			}
+			const discardFailure = discardError as {
+				code?: string;
+				details?: { ignoredCount?: number; digest?: string };
+			} | null;
+			expect(discardFailure?.code).toBe("confirm_required");
+			expect(discardFailure?.details?.ignoredCount).toBe(3);
+			const discarded = await world.service.grantWorktreeDiscard(second.id, {
+				requestId: "req-overflow-discard-confirm",
+				confirmPath: second.path,
+				confirmDigest: discardFailure?.details?.digest ?? "",
+			});
+			expect(discarded.session.worktree?.state).toBe("released");
+			expect(discarded.session.worktree?.reason).toBe("discarded");
+			expect(existsSync(join(second.path, ".specs", "a.txt"))).toBe(false);
+			const fobState = JSON.parse(
+				readFileSync(join(world.home, ".fake-fob", "state.json"), "utf8"),
+			) as Array<{ path: string }>;
+			expect(fobState.some((entry) => entry.path === second.path)).toBe(false);
+		} finally {
+			world.cleanup();
+		}
+	});
+
+	test("worktree.reconcile keeps an orphan worktree used by an open standalone session", async () => {
+		const baseNow = Date.now();
+		const futureNow = baseNow + 300_000;
+		const world = await openServiceWorld({ now: () => new Date(futureNow) });
+		try {
+			const profileTag = createHash("sha256").update(world.profileDir, "utf8").digest("hex").slice(0, 12);
+			const orphanPath = join(realpathSync(world.home), "orphan-shared-wt");
+			runGit(["worktree", "add", "--detach", orphanPath, "HEAD"], world.repo);
+			runGit(
+				["worktree", "lock", "--reason", `aurora:${profileTag}:orphan-shared`, orphanPath],
+				world.repo,
+			);
+			const standalone = await world.service.createSession({
+				cwd: orphanPath,
+				modelRef: "faux/faux-1",
+			});
+			expect(standalone.projectId).toBeNull();
+			expect(standalone.cwd).toBe(realpathSync(orphanPath));
+			await world.service.reconcileWorktrees();
+			expect(existsSync(orphanPath)).toBe(true);
+			const worktrees = spawnSync("git", ["-C", world.repo, "worktree", "list", "--porcelain"], {
+				encoding: "utf8",
+			});
+			expect(worktrees.stdout).toContain(orphanPath);
 		} finally {
 			world.cleanup();
 		}

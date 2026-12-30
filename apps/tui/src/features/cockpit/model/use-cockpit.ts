@@ -41,6 +41,7 @@ import {
 	type AuroraClient,
 } from "../../../shared/api";
 import { readUiState, writeUiState, type StoredUiState } from "../../../shared/state-file";
+import { suspendShellSignals } from "../../../shared/shell-signal-guard";
 import type { CockpitController, CockpitState, CockpitOverlay, PaletteItem } from "./types";
 import type { FocusPane, RightTab, ShellMode } from "./types-enums";
 import {
@@ -1871,6 +1872,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		runYourselfBusyRef.current = true;
 		let suspended = false;
 		let handlersInstalled = false;
+		let releaseSignalGuard: (() => void) | null = null;
 		const noop = (): void => {};
 		try {
 			let rootPath = "";
@@ -1886,6 +1888,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			processRef.on("SIGINT", noop);
 			processRef.on("SIGQUIT", noop);
 			handlersInstalled = true;
+			releaseSignalGuard = suspendShellSignals(processRef);
 			await rendererControl.suspend();
 			suspended = true;
 			stdoutRef.write(prompt);
@@ -1984,6 +1987,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				processRef.off("SIGINT", noop);
 				processRef.off("SIGQUIT", noop);
 			}
+			releaseSignalGuard?.();
 			runYourselfBusyRef.current = false;
 		}
 	}, [
@@ -2022,7 +2026,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				if (cancelled) return;
 				const currentStart = await readProcStarttimeImpl(record.pid);
 				let matches = currentStart === record.starttime;
-				if (!matches) {
+				if (!matches && currentStart === null) {
 					const groupStart = await readGroupStarttimeImpl(record.pgid);
 					matches =
 						groupStart !== null && startAtOrAfter(groupStart, record.starttime);
@@ -3057,6 +3061,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			const noop = (): void => {};
 			deps.processRef.on("SIGINT", noop);
 			deps.processRef.on("SIGQUIT", noop);
+			const releaseSignalGuard = suspendShellSignals(deps.processRef);
 			let suspended = false;
 			try {
 				await deps.rendererControl.suspend();
@@ -3096,6 +3101,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				}
 				deps.processRef.off("SIGINT", noop);
 				deps.processRef.off("SIGQUIT", noop);
+				releaseSignalGuard();
 			}
 		},
 		[client, setStatusMessage],

@@ -26,6 +26,7 @@ export {
 	type UpdateSessionInput,
 } from "./api";
 export { parseSseBlock, readSseStream, type SseEvent } from "./sse-parse";
+export { shellSignalsSuspended, suspendShellSignals } from "./shell-signal-guard";
 export {
 	defaultUiState,
 	parseUiState,

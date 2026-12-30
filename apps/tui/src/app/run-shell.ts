@@ -2,7 +2,7 @@ import type { CliRenderer } from "@opentui/core";
 import { createRoot, type Root } from "@opentui/react";
 import { createElement } from "react";
 import { TuiApp } from "./app";
-import type { AuroraClient } from "../shared";
+import { shellSignalsSuspended, type AuroraClient } from "../shared";
 
 export type RendererLike = Pick<CliRenderer, "destroy" | "closed" | "suspend" | "resume"> & {
 	readonly width: number;
@@ -46,6 +46,9 @@ export function startShellLifecycle(options: RunTuiSessionOptions): ShellLifecyc
 	});
 	let root: Root | null = null;
 	const onTerminate = (signal: NodeJS.Signals): void => {
+		if ((signal === "SIGINT" || signal === "SIGQUIT") && shellSignalsSuspended(processRef)) {
+			return;
+		}
 		void shutdown(1, `error signal: ${signal}`);
 	};
 	const onUncaught = (error: unknown): void => {

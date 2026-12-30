@@ -527,4 +527,91 @@ describe("S7 diff_card on confirmed turn", () => {
 			store.sqlite.close();
 		}
 	});
+
+	test("omits a renamed sensitive file from diff_card written paths", async () => {
+		const profileDir = join(testRoot(), `s7-card-rename-${Math.random().toString(16).slice(2)}`);
+		mkdirSync(profileDir, { recursive: true });
+		const store = openStore(join(profileDir, "aurora.sqlite"), composedMigrations().length);
+		runMigrations({ store, migrations: composedMigrations(), profileDir, instanceId: "s7" });
+		const executor = new CardExecutor();
+		const authority = createAuthority({ store });
+		const projectRepository = createProjectRepository();
+		const projectService = createRegisterProject({ store, authority });
+		const repo = makeRepo("s7-card-rename-repo");
+		const project = projectService.register({ name: `s7-card-rename-${Date.now()}`, rootPath: repo });
+		runGit(["mv", ".env", "notes.txt"], repo);
+		writeFileSync(
+			join(repo, "notes.txt"),
+			"TRACKED_SECRET=base\nC=3\nD=4\nE=5\nEXTRA=1\n",
+		);
+		const service = createPiSessionService({
+			store,
+			authority,
+			projectRepository,
+			executor,
+			redaction: createRedactor(),
+			profileDir,
+		});
+		try {
+			const session = service.createSession({ projectId: project.id, modelRef: "faux/faux-1" });
+			const sent = await service.sendMessage(session.id, {
+				requestId: `req-s7-card-rename-${Date.now()}`,
+				content: "edit notes",
+			});
+			expect(sent.status).toBe(202);
+			await waitFor(() => executor.sinks.length > 0);
+			service.updateSession(session.id, { permissionMode: "auto" });
+			const gate = await service.toolGate({
+				conversationRef: "conv_1",
+				taskRef: "task-rename",
+				callId: "call-s7-rename",
+				toolName: "edit",
+				arguments: { path: "notes.txt", oldText: "C=3", newText: "C=4" },
+			});
+			expect(gate.kind).toBe("allow");
+			const executed = await service.toolExecute({
+				conversationRef: "conv_1",
+				taskRef: "task-rename",
+				callId: "call-s7-rename",
+				toolName: "edit",
+				arguments: { path: "notes.txt", oldText: "C=3", newText: "C=4" },
+			});
+			expect(executed.isError).not.toBe(true);
+			executor.sinks[0]?.settled(sent.receipt.turnId, {
+				kind: "confirmed",
+				finalEntry: {
+					executorEntryId: "exec-1",
+					parts: [
+						{
+							role: "assistant",
+							kind: "message",
+							payload: { text: "done" },
+						},
+					],
+				},
+			});
+			await waitFor(
+				() =>
+					(
+						store.sqlite
+							.query("SELECT COUNT(*) AS count FROM session_entry WHERE kind = 'diff_card';")
+							.get() as { count: number }
+					).count === 1,
+			);
+			const row = store.sqlite
+				.query("SELECT payload_json FROM session_entry WHERE kind = 'diff_card' LIMIT 1;")
+				.get() as { payload_json: string };
+			const payload = JSON.parse(row.payload_json) as {
+				title: string;
+				diff: string;
+				truncated?: boolean;
+			};
+			expect(payload.title).toBe("1 arquivos alterados");
+			expect(payload.diff).not.toContain("TRACKED_SECRET");
+			expect(payload.diff).not.toContain("EXTRA=1");
+			expect(payload.diff).not.toContain("notes.txt");
+		} finally {
+			store.sqlite.close();
+		}
+	});
 });

@@ -157,8 +157,9 @@ function openBeneathRaw(
 	relPath: string,
 	flags: number,
 	mode: number,
+	resolveFlags: bigint = AT_RESOLVE,
 ): { fd: number; errno: number } {
-	const how = new BigUint64Array([BigInt(flags), BigInt(mode), AT_RESOLVE]);
+	const how = new BigUint64Array([BigInt(flags), BigInt(mode), resolveFlags]);
 	const pathBuffer = Buffer.from(`${relPath}\0`, "utf8");
 	const fd = Number(
 		libc.symbols.syscall(SYS_OPENAT2_X64, dirfd, pathBuffer, ptr(how), 24n),
@@ -231,7 +232,7 @@ function assertPermitFor(
 	}
 }
 
-function validateRelPath(relPath: string): void {
+export function validateRelPath(relPath: string): void {
 	if (relPath === "" || isAbsolute(relPath) || relPath.includes("\0")) {
 		throw new AppError(
 			"path_outside_workspace",
@@ -240,6 +241,9 @@ function validateRelPath(relPath: string): void {
 		);
 	}
 	const segments = relPath.split("/");
+	if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+		throw new AppError("path_denied", "The .git path is denied.", 403);
+	}
 	if (segments.includes("..") || segments.includes("") || segments.includes(".")) {
 		throw new AppError(
 			"path_outside_workspace",
@@ -247,6 +251,63 @@ function validateRelPath(relPath: string): void {
 			400,
 		);
 	}
+}
+
+export const OPEN_PATH_FLAG = 0x200000;
+const O_CLOEXEC_FLAG = 0x80000;
+
+export function openProcFdReadOnly(fd: number): number {
+	return openSync(
+		`/proc/self/fd/${fd}`,
+		fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC_FLAG,
+	);
+}
+
+export function openRootDirectory(path: string): { readonly fd: number; readonly errno: number } {
+	try {
+		const fd = openSync(
+			path,
+			fsConstants.O_RDONLY |
+				fsConstants.O_DIRECTORY |
+				fsConstants.O_NOFOLLOW |
+				O_CLOEXEC_FLAG,
+		);
+		return { fd, errno: 0 };
+	} catch (error) {
+		const errno =
+			typeof error === "object" && error !== null && "errno" in error
+				? Number((error as { errno?: unknown }).errno ?? 2)
+				: 2;
+		return { fd: -1, errno: Number.isFinite(errno) ? errno : 2 };
+	}
+}
+
+export function openBeneathConstrained(
+	rootFd: number,
+	relPath: string,
+	flags: number,
+	mode: number,
+	options: { readonly noSymlinks?: boolean; readonly disableOpenAt2?: boolean } = {},
+): { readonly fd: number; readonly errno: number } {
+	if (options.disableOpenAt2 === true || !openAt2Available({ resolveProject: () => null })) {
+		throw new AppError(
+			"workspace_fs_unsupported",
+			"This system does not support openat2 constrained opens.",
+			501,
+		);
+	}
+	if (libcState.kind !== "ok") {
+		throw new AppError(
+			"workspace_fs_unsupported",
+			"This system does not support openat2 constrained opens.",
+			501,
+		);
+	}
+	const resolveFlags =
+		options.noSymlinks === false
+			? RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV
+			: AT_RESOLVE;
+	return openBeneathRaw(libcState.libc, rootFd, relPath, flags, mode, resolveFlags);
 }
 
 function rootIdentityOf(stats: { readonly ino: bigint; readonly birthtimeNs: bigint }): string {

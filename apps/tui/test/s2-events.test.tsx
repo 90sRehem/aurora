@@ -275,6 +275,9 @@ function makeClientWithHandlers(
 		async getFilesContent(input) {
 			return { path: input.path, size: 0, binary: false, contentOmitted: null, truncated: false, text: "" };
 		},
+		async getSessionRoot() {
+			return { root: { kind: "project", path: "/tmp/project", label: "main" } };
+		},
 		async updateSession(id, input) {
 			world.updated.push({ id, input });
 			const found = world.sessions.find((session) => session.id === id) ?? makeSession({ id });

@@ -1,7 +1,17 @@
 // external: daemon HTTP and SSE streams, terminal keyboard/paste/resize, and tui-state.json
+import {
+	accessSync,
+	closeSync,
+	fstatSync,
+	lstatSync,
+	openSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
+import { spawn as nodeSpawn } from "node:child_process";
+import { basename, dirname, resolve } from "node:path";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { basename } from "node:path";
-import { useKeyboard, usePaste, useTerminalDimensions } from "@opentui/react";
+import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/react";
 import type { TextareaRenderable } from "@opentui/core";
 import {
 	sanitizeDisplay,
@@ -38,6 +48,10 @@ export type ReconnectTarget = {
 	readonly instanceId?: string | null;
 };
 
+export type CockpitSpawnedProcess = {
+	readonly once: (event: string, listener: (...args: unknown[]) => void) => unknown;
+};
+
 export type CockpitOptions = {
 	readonly client: AuroraClient;
 	readonly initialCwd: string;
@@ -50,6 +64,26 @@ export type CockpitOptions = {
 	readonly initialInstanceId?: string | null;
 	readonly rediscover?: () => Promise<ReconnectTarget | null>;
 	readonly createClient?: (target: ReconnectTarget) => AuroraClient;
+	readonly spawnProcess?: (
+		command: string,
+		args: readonly string[],
+		options: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: "inherit";
+		},
+	) => CockpitSpawnedProcess;
+	readonly rendererControl?: {
+		readonly suspend: () => Promise<void>;
+		readonly resume: () => Promise<void>;
+	};
+	readonly processRef?: {
+		readonly on: (event: string, listener: () => void) => unknown;
+		readonly off: (event: string, listener: () => void) => unknown;
+	};
+	readonly sleep?: (ms: number) => Promise<void>;
+	readonly env?: Record<string, string | undefined>;
+	readonly stdin?: { readonly resume: () => void; readonly pause: () => void };
 };
 
 function formatRetrySeconds(ms: number): string {
@@ -100,6 +134,24 @@ function keyCharOf(key: {
 		return key.name;
 	}
 	return null;
+}
+
+type FilesScope = "projects_root" | "project" | "session";
+
+type FilesTarget = { readonly scope: FilesScope; readonly id: string | null };
+
+function contextFilesTarget(state: CockpitState): FilesTarget {
+	const active = state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+	if (state.centerTab === "board") {
+		const filter = state.stored.boardFilter;
+		return filter === null
+			? { scope: "projects_root", id: null }
+			: { scope: "project", id: filter };
+	}
+	if (active !== null && active.projectId !== null) {
+		return { scope: "session", id: active.id };
+	}
+	return { scope: "projects_root", id: null };
 }
 
 function sortApprovals(approvals: readonly CockpitState["approvals"][number][]): CockpitState["approvals"] {
@@ -172,6 +224,10 @@ function replaceTurn(turns: readonly Turn[], turn: Turn): readonly Turn[] {
 	});
 }
 
+function joinPath(left: string, right: string): string {
+	return left.endsWith("/") ? `${left}${right}` : `${left}/${right}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -193,6 +249,23 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const statePath = options.statePath;
 	const writeState = options.writeState;
 	const rediscover = options.rediscover;
+	const spawnProcess =
+		options.spawnProcess ??
+		((command: string, args: readonly string[], spawnOptions: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: "inherit";
+		}) =>
+			nodeSpawn(command, [...args], {
+				cwd: spawnOptions.cwd,
+				env: spawnOptions.env as NodeJS.ProcessEnv,
+				stdio: spawnOptions.stdio,
+			}) as unknown as CockpitSpawnedProcess);
+	const processRef = options.processRef ?? process;
+	const sleepImpl =
+		options.sleep ?? ((ms: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, ms)));
+	const envRef = options.env ?? process.env;
+	const stdinRef = options.stdin ?? process.stdin;
 	const createClient =
 		options.createClient ??
 		((target: ReconnectTarget) =>
@@ -200,6 +273,13 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const nowRef = useRef(options.now ?? (() => Date.now()));
 	const now = nowRef.current;
 	const dimensions = useTerminalDimensions();
+	const defaultRenderer = useRenderer();
+	const rendererControl =
+		options.rendererControl ??
+		({
+			suspend: () => defaultRenderer.suspend(),
+			resume: () => defaultRenderer.resume(),
+		});
 	const composerRef = useRef<TextareaRenderable | null>(null);
 	const clientRef = useRef<AuroraClient>(options.client);
 	const [clientEpoch, setClientEpoch] = useState(0);
@@ -239,6 +319,30 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		rootId: null,
 		recentFiles: [],
 		skills: [],
+		files: {
+			root: null,
+			scope: null,
+			id: null,
+			path: "",
+			entries: [],
+			truncated: false,
+			selected: 0,
+			loading: false,
+			error: null,
+		},
+		editor: {
+			path: "",
+			text: "",
+			size: 0,
+			binary: false,
+			contentOmitted: null,
+			truncated: false,
+			loading: false,
+			error: null,
+			scroll: 0,
+		},
+		editorScope: null,
+		editorId: null,
 		turnSettleVersion: 0,
 		focusedApprovalId: null,
 		approvalNotice: null,
@@ -265,6 +369,23 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const approvalArmAtRef = useRef(0);
 	const lastResolveAtRef = useRef(0);
 	const focusBeforeApprovalRef = useRef<FocusPane>("chat");
+	const editorDepsRef = useRef({
+		spawnProcess,
+		processRef,
+		sleepImpl,
+		env: envRef,
+		stdin: stdinRef,
+		rendererControl,
+	});
+	editorDepsRef.current = {
+		spawnProcess,
+		processRef,
+		sleepImpl,
+		env: envRef,
+		stdin: stdinRef,
+		rendererControl,
+	};
+	const filesContextRef = useRef("");
 	const patch = useCallback((updater: (current: CockpitState) => CockpitState) => {
 		setState((current) => updater(current));
 	}, []);
@@ -1305,26 +1426,386 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		});
 	}, []);
 
-	const openEditorPath = useCallback(
-		(path: string) => {
-			setState((current) => {
-				const recent = [path, ...current.recentFiles.filter((entry) => entry !== path)].slice(0, 20);
-				return {
-					...current,
-					mode: "NORMAL",
-					focus: "editor",
-					centerTab: "editor",
-					overlay: { kind: "none" },
-					recentFiles: recent,
-					stored: {
-						...current.stored,
-						center: { ...current.stored.center, tab: "editor", editorPath: path },
+	const loadFilesInto = useCallback(
+		async (scope: FilesScope, id: string | null, path: string): Promise<void> => {
+			setState((prev) => ({
+				...prev,
+				files: { ...prev.files, loading: true, error: null, scope, id, path },
+			}));
+			try {
+				const res = await client.getFiles({
+					scope,
+					...(id === null ? {} : { id }),
+					path,
+				});
+				setState((prev) => ({
+					...prev,
+					files: {
+						root: res.root,
+						scope,
+						id,
+						path: res.path,
+						entries: res.entries,
+						truncated: res.truncated,
+						selected: 0,
+						loading: false,
+						error: null,
 					},
-				};
-			});
+				}));
+			} catch (error) {
+				const code = sanitizeDisplay(errorCodeOf(error));
+				setState((prev) => ({
+					...prev,
+					files: { ...prev.files, loading: false, error: code },
+				}));
+			}
 		},
-		[],
+		[client],
 	);
+
+	const activeForFiles =
+		state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+	const filesContextKey = `${state.rightTab === "files" ? "open" : "closed"}|${activeForFiles?.id ?? ""}|${activeForFiles?.projectId ?? ""}|${state.centerTab}|${state.stored.boardFilter ?? ""}`;
+	useEffect(() => {
+		if (state.rightTab !== "files") return;
+		if (filesContextRef.current === filesContextKey) return;
+		filesContextRef.current = filesContextKey;
+		const target = contextFilesTarget(stateRef.current);
+		void loadFilesInto(target.scope, target.id, "");
+	}, [state.rightTab, filesContextKey, loadFilesInto]);
+
+	const filesMove = useCallback((delta: number) => {
+		setState((prev) => {
+			const count = prev.files.entries.length;
+			if (count === 0) return prev;
+			const selected = Math.min(count - 1, Math.max(0, prev.files.selected + delta));
+			return { ...prev, files: { ...prev.files, selected } };
+		});
+	}, []);
+
+	const filesUp = useCallback(() => {
+		const files = stateRef.current.files;
+		if (files.scope === null) return;
+		if (files.path !== "") {
+			const parent = files.path.split("/").slice(0, -1).join("/");
+			void loadFilesInto(files.scope, files.id, parent);
+			return;
+		}
+		if (files.scope !== "projects_root") {
+			void loadFilesInto("projects_root", null, "");
+		}
+	}, [loadFilesInto]);
+
+	const closeEditor = useCallback(() => {
+		setState((prev) => ({
+			...prev,
+			focus: "chat",
+			centerTab: prev.centerTab === "editor" ? "chat" : prev.centerTab,
+			editor: {
+				path: "",
+				text: "",
+				size: 0,
+				binary: false,
+				contentOmitted: null,
+				truncated: false,
+				loading: false,
+				error: null,
+				scroll: 0,
+			},
+			editorScope: null,
+			editorId: null,
+			stored: {
+				...prev.stored,
+				center: {
+					...prev.stored.center,
+					editorPath: null,
+					tab: prev.centerTab === "editor" ? "chat" : prev.stored.center.tab,
+				},
+			},
+		}));
+	}, []);
+
+	const scrollEditor = useCallback((delta: number, absolute?: number | "bottom") => {
+		setState((prev) => {
+			const total = prev.editor.text === "" ? 0 : prev.editor.text.split("\n").length - 1;
+			const scroll =
+				absolute === "bottom"
+					? total
+					: absolute !== undefined
+						? absolute
+						: prev.editor.scroll + delta;
+			return {
+				...prev,
+				editor: { ...prev.editor, scroll: Math.max(0, Math.min(total, scroll)) },
+			};
+		});
+	}, []);
+
+	const openEditorFile = useCallback(
+		async (path: string, target?: FilesTarget): Promise<void> => {
+			const current = stateRef.current;
+			const contextTarget = contextFilesTarget(current);
+			const scope = target?.scope ?? current.files.scope ?? contextTarget.scope;
+			const id =
+				target !== undefined
+					? target.id
+					: current.files.scope !== null
+						? current.files.id
+						: contextTarget.id;
+			const split = dimensions.width >= 120;
+			setState((prev) => ({
+				...prev,
+				mode: "NORMAL",
+				focus: "editor",
+				centerTab: split ? "chat" : "editor",
+				overlay: { kind: "none" },
+				recentFiles: [path, ...prev.recentFiles.filter((entry) => entry !== path)].slice(0, 20),
+				editorScope: scope,
+				editorId: id,
+				editor: {
+					...prev.editor,
+					path,
+					text: "",
+					size: 0,
+					binary: false,
+					contentOmitted: null,
+					truncated: false,
+					loading: true,
+					error: null,
+					scroll: 0,
+				},
+				stored: {
+					...prev.stored,
+					center: {
+						...prev.stored.center,
+						editorPath: path,
+						tab: split ? "chat" : "editor",
+					},
+				},
+			}));
+			try {
+				const res = await client.getFilesContent({
+					scope,
+					...(id === null ? {} : { id }),
+					path,
+				});
+				setState((prev) => ({
+					...prev,
+					editor: {
+						path: res.path,
+						text: res.text,
+						size: res.size,
+						binary: res.binary,
+						contentOmitted: res.contentOmitted,
+						truncated: res.truncated,
+						loading: false,
+						error: null,
+						scroll: 0,
+					},
+				}));
+			} catch (error) {
+				const code = sanitizeDisplay(errorCodeOf(error));
+				setState((prev) => ({
+					...prev,
+					editor: { ...prev.editor, loading: false, error: code },
+				}));
+			}
+		},
+		[client, dimensions.width],
+	);
+
+	const openEditorPath = useCallback(
+		(path: string, target?: FilesTarget): void => {
+			void openEditorFile(path, target);
+		},
+		[openEditorFile],
+	);
+
+	const filesOpenSelected = useCallback(() => {
+		const files = stateRef.current.files;
+		const entry = files.entries[files.selected];
+		if (entry === undefined || files.scope === null) return;
+		const relPath = files.path === "" ? entry.name : `${files.path}/${entry.name}`;
+		if (entry.kind === "dir") {
+			if (files.scope === "projects_root" && files.root !== null) {
+				const fullPath = `${files.root.path}/${entry.name}`;
+				const project = stateRef.current.projects.find(
+					(candidate) =>
+						candidate.rootPath === fullPath ||
+						candidate.rootPath.endsWith(`/${entry.name}`),
+				);
+				if (project !== undefined) {
+					selectProjectContext(project.id);
+					return;
+				}
+			}
+			void loadFilesInto(files.scope, files.id, relPath);
+			return;
+		}
+		void openEditorFile(relPath, { scope: files.scope, id: files.id });
+	}, [loadFilesInto, openEditorFile, selectProjectContext]);
+
+	const launchEditor = useCallback(
+		async (relPathRaw: string, target?: FilesTarget): Promise<void> => {
+			const current = stateRef.current;
+			let relPath = relPathRaw;
+			if (relPath === "" && current.focus === "editor") {
+				relPath = current.editor.path;
+			}
+			if (relPath === "") return;
+			const scope =
+				target?.scope ?? current.editorScope ?? current.files.scope ?? "projects_root";
+			const id =
+				target !== undefined
+					? target.id
+					: (current.editorId ?? current.files.id ?? null);
+			let rootPathRaw = "";
+			try {
+				if (scope === "session" && id !== null) {
+					const response = await client.getSessionRoot(id);
+					rootPathRaw = response.root.path;
+				} else if (scope === "project" && id !== null) {
+					const response = await client.getFiles({ scope: "project", id, path: "" });
+					rootPathRaw = response.root.path;
+				} else {
+					const response = await client.getFiles({ scope: "projects_root", path: "" });
+					rootPathRaw = response.root.path;
+				}
+			} catch (error) {
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+				return;
+			}
+			let rootReal: string;
+			let fileReal: string;
+			try {
+				rootReal = realpathSync(rootPathRaw);
+				const candidate = resolve(rootReal, relPath);
+				if (!(candidate === rootReal || candidate.startsWith(`${rootReal}/`))) {
+					throw new Error("outside");
+				}
+				const parentReal = realpathSync(dirname(candidate));
+				if (!(parentReal === rootReal || parentReal.startsWith(`${rootReal}/`))) {
+					throw new Error("parent_outside");
+				}
+				const stats = lstatSync(candidate);
+				if (!stats.isFile() || stats.isSymbolicLink()) {
+					throw new Error("not_regular");
+				}
+				const opathFd = openSync(candidate, 0x200000 | 0x20000 | 0x80000);
+				try {
+					const opened = fstatSync(opathFd);
+					if (
+						!opened.isFile() ||
+						opened.ino !== stats.ino ||
+						opened.dev !== stats.dev
+					) {
+						throw new Error("changed");
+					}
+				} finally {
+					closeSync(opathFd);
+				}
+				fileReal = realpathSync(candidate);
+				if (!fileReal.startsWith(`${rootReal}/`)) {
+					throw new Error("outside");
+				}
+				accessSync(fileReal);
+			} catch (error) {
+				setStatusMessage(
+					`erro: ${sanitizeDisplay(
+						error instanceof Error && error.message !== ""
+							? error.message
+							: "editor_file_refused",
+					)}`,
+				);
+				return;
+			}
+			const deps = editorDepsRef.current;
+			const env = deps.env;
+			const editorCommand =
+				typeof env.EDITOR === "string" && env.EDITOR.trim() !== ""
+					? env.EDITOR
+					: typeof env.VISUAL === "string" && env.VISUAL.trim() !== ""
+						? env.VISUAL
+						: "vi";
+			const childEnv: Record<string, string | undefined> = {
+				...env,
+				EDITOR: editorCommand,
+			};
+			const firstWord = editorCommand.trim().split(/\s+/)[0] ?? "";
+			if (
+				firstWord === "nvim" &&
+				(childEnv.NVIM_APPNAME === undefined || childEnv.NVIM_APPNAME === "")
+			) {
+				const xdgConfig =
+					typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME !== ""
+						? env.XDG_CONFIG_HOME
+						: typeof env.HOME === "string"
+							? joinPath(env.HOME, ".config")
+							: null;
+				if (xdgConfig !== null) {
+					try {
+						if (statSync(joinPath(xdgConfig, "aurora-nvim")).isDirectory()) {
+							childEnv.NVIM_APPNAME = "aurora-nvim";
+						}
+					} catch {
+						// No aurora-nvim profile.
+					}
+				}
+			}
+			const noop = (): void => {};
+			deps.processRef.on("SIGINT", noop);
+			deps.processRef.on("SIGQUIT", noop);
+			let suspended = false;
+			try {
+				await deps.rendererControl.suspend();
+				suspended = true;
+				await new Promise<void>((resolveExit) => {
+					let settled = false;
+					const finish = (): void => {
+						if (settled) return;
+						settled = true;
+						resolveExit();
+					};
+					try {
+						const child = deps.spawnProcess(
+							"/bin/sh",
+							["-c", 'exec $EDITOR "$@"', "aurora-editor", "--", fileReal],
+							{ cwd: rootReal, env: childEnv, stdio: "inherit" },
+						);
+						child.once("close", finish);
+						child.once("exit", finish);
+						child.once("error", finish);
+					} catch {
+						finish();
+					}
+				});
+				deps.stdin.resume();
+				await deps.sleepImpl(50);
+				deps.stdin.pause();
+			} catch (error) {
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+			} finally {
+				if (suspended) {
+					try {
+						await deps.rendererControl.resume();
+					} catch {
+						// Resume errors must not trap the terminal.
+					}
+				}
+				deps.processRef.off("SIGINT", noop);
+				deps.processRef.off("SIGQUIT", noop);
+			}
+		},
+		[client, setStatusMessage],
+	);
+
+	const filesOpenInEditor = useCallback(() => {
+		const files = stateRef.current.files;
+		const entry = files.entries[files.selected];
+		if (entry === undefined || entry.kind !== "file" || files.scope === null) return;
+		const relPath = files.path === "" ? entry.name : `${files.path}/${entry.name}`;
+		void launchEditor(relPath, { scope: files.scope, id: files.id });
+	}, [launchEditor]);
 
 	const applyTheme = useCallback(
 		async (theme: ThemeName) => {
@@ -1833,6 +2314,25 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				case "filter":
 					cycleBoardFilter();
 					return;
+				case "up":
+					filesUp();
+					return;
+				case "open":
+					filesOpenSelected();
+					return;
+				case "open_editor":
+					if (stateRef.current.focus === "files") {
+						filesOpenInEditor();
+					}
+					return;
+				case "open_external":
+					if (stateRef.current.focus === "editor") {
+						void launchEditor("");
+					}
+					return;
+				case "close":
+					closeEditor();
+					return;
 				case "toggle_right_sidebar":
 					toggleRightSidebar();
 					return;
@@ -1916,9 +2416,14 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[
 			abortActive,
 			adjustSidebar,
+			closeEditor,
 			cycleBoardFilter,
 			cycleLeftSidebar,
+			filesOpenInEditor,
+			filesOpenSelected,
+			filesUp,
 			focusApprovals,
+			launchEditor,
 			openApprovalNote,
 			openApprovalSource,
 			openNewSessionForm,
@@ -1979,9 +2484,28 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				run: () => openBoard(project.id),
 			});
 		}
-		for (const path of state.recentFiles) {
+		const fileItems = new Set<string>();
+		for (const entry of state.files.entries) {
+			if (entry.kind !== "file") continue;
+			const path =
+				state.files.path === "" ? entry.name : `${state.files.path}/${entry.name}`;
+			fileItems.add(path);
 			items.push({
 				id: `file:${path}`,
+				label: path,
+				chord: "",
+				scope: "Arquivos",
+				run: () => {
+					if (state.files.scope !== null) {
+						openEditorPath(path, { scope: state.files.scope, id: state.files.id });
+					}
+				},
+			});
+		}
+		for (const path of state.recentFiles) {
+			if (fileItems.has(path)) continue;
+			items.push({
+				id: `recent:${path}`,
 				label: path,
 				chord: "",
 				scope: "Arquivos",
@@ -2063,6 +2587,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		openEditorPath,
 		selectProjectContext,
 		selectSession,
+		state.files,
 		state.projects,
 		state.recentFiles,
 		state.sessions,
@@ -2394,6 +2919,52 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		if (chord === null) {
 			return;
 		}
+		if (current.focus === "files") {
+			if (key.name === "j" || key.name === "down") {
+				key.preventDefault();
+				key.stopPropagation();
+				filesMove(1);
+				return;
+			}
+			if (key.name === "k" || key.name === "up") {
+				key.preventDefault();
+				key.stopPropagation();
+				filesMove(-1);
+				return;
+			}
+		}
+		if (current.focus === "editor") {
+			if (key.name === "j") {
+				key.preventDefault();
+				key.stopPropagation();
+				scrollEditor(1);
+				return;
+			}
+			if (key.name === "k") {
+				key.preventDefault();
+				key.stopPropagation();
+				scrollEditor(-1);
+				return;
+			}
+			if (key.ctrl === true && key.name === "d") {
+				key.preventDefault();
+				key.stopPropagation();
+				scrollEditor(10);
+				return;
+			}
+			if (key.ctrl === true && key.name === "u") {
+				key.preventDefault();
+				key.stopPropagation();
+				scrollEditor(-10);
+				return;
+			}
+			if (key.name === "g") {
+				key.preventDefault();
+				key.stopPropagation();
+				scrollEditor(0, key.shift === true ? "bottom" : 0);
+				return;
+			}
+		}
 		if (key.name === "space" && chord === "space") {
 			key.preventDefault();
 			key.stopPropagation();
@@ -2477,6 +3048,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		}
 		if (key.name === "escape") {
 			key.preventDefault();
+			if (current.focus === "editor" && current.editor.path !== "") {
+				closeEditor();
+				return;
+			}
 			if (current.rightDrawerOpen || current.leftDrawerOpen) {
 				setState((prev) => ({
 					...prev,

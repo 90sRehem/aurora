@@ -73,10 +73,12 @@ export function ShellFrame(props: ShellFrameProps) {
 	const rightMode = state.stored.right.mode;
 	const editorOpen = state.stored.center.editorPath !== null;
 	const splitOpen = editorOpen && controller.width >= 120;
+	const effectiveCenterTab =
+		editorOpen && controller.width < 120 ? "editor" : state.centerTab;
 	const layout: ComputedLayout = layoutFor(controller.width, {
 		left: { mode: leftMode, width: state.stored.left.width },
 		right: { mode: rightMode, width: state.stored.right.width },
-		center: { tab: state.centerTab },
+		center: { tab: effectiveCenterTab },
 		editor: { open: editorOpen, splitOpen },
 		editorSplitOpen: splitOpen,
 		smartZoneCollapsed: state.stored.smartZoneCollapsed,
@@ -169,8 +171,9 @@ export function ShellFrame(props: ShellFrameProps) {
 					sessionTitle={labels.sessionTitle}
 					focus={state.focus}
 					mode={state.mode}
-					centerTab={layout.center.tab}
+					centerTab={effectiveCenterTab}
 					width={layout.center.width}
+					height={controller.height}
 				/>
 				{showRight ? (
 					<RightPane

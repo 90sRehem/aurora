@@ -28,6 +28,12 @@ import {
 } from "../features/approval-queue";
 import { createDaemonEventsRoute } from "../features/daemon-events";
 import {
+	createWorkspaceFilesService,
+	fileContentRoute,
+	listFilesRoute,
+	sessionRootRoute,
+} from "../features/workspace-files";
+import {
 	abortSessionRoute,
 	closeSessionRoute,
 	createPiSessionService,
@@ -53,6 +59,7 @@ import {
 	type ProviderExecutor,
 	type ProviderRegistration,
 } from "../shared/provider-executor";
+import { initializeGitHardening } from "../shared/git";
 import { createRedactor } from "../shared/redaction";
 import { unitOfWork, type Migration, type Store } from "../shared/store";
 import type { DaemonPrepareContext, DaemonPrepared } from "./daemon-lifecycle";
@@ -103,6 +110,7 @@ export function createComposedPrepare(
 	composeOptions: ComposeOptions = {},
 ): (context: DaemonPrepareContext) => DaemonPrepared {
 	return function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
+		initializeGitHardening({ env: process.env, profileDir: context.paths.profileDir });
 		const redactor = createRedactor([context.token, ...environmentSecrets(process.env)]);
 		const logger = (line: string): void => {
 			context.logger(redactor.redact(line));
@@ -248,6 +256,13 @@ export function createComposedPrepare(
 			logger,
 		});
 		let lastPublishedConfigRevision = 0;
+		const filesService = createWorkspaceFilesService({
+			store: context.store,
+			redactor,
+			paths: context.paths,
+			getProjectsRoot: () => configService.getProjectsRoot(),
+			logger,
+		});
 		const unsubscribeConfig = configService.onSnapshot((snapshot) => {
 			if (snapshot.revision <= lastPublishedConfigRevision) {
 				return;
@@ -309,6 +324,9 @@ export function createComposedPrepare(
 					getSessionsSnapshot: () => piSessionService.listSnapshotSessions(),
 					countPendingApprovals: () => approvalQueueService.countPending(),
 				}),
+				listFilesRoute(filesService),
+				fileContentRoute(filesService),
+				sessionRootRoute(filesService),
 			],
 			redaction: {
 				redactText: (text) => redactor.redact(text),

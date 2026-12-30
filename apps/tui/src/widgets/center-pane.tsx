@@ -17,6 +17,7 @@ export type CenterPaneProps = {
 	readonly mode: ShellMode;
 	readonly centerTab: CenterTab;
 	readonly width: number;
+	readonly height: number;
 };
 
 function payloadText(entry: Entry): string {
@@ -30,10 +31,7 @@ function payloadText(entry: Entry): string {
 	if (entry.kind === "tool_result") {
 		return typeof payload.outputPreview === "string" ? payload.outputPreview : "";
 	}
-	if (entry.kind === "notice") {
-		return typeof payload.text === "string" ? payload.text : "";
-	}
-	if (entry.kind === "interrupt") {
+	if (entry.kind === "notice" || entry.kind === "interrupt") {
 		return typeof payload.text === "string" ? payload.text : "";
 	}
 	return "";
@@ -44,6 +42,95 @@ function entryGlyph(entry: Entry): string {
 	if (entry.role === "assistant") return "◆";
 	if (entry.role === "tool") return "⚙";
 	return "·";
+}
+
+function EditorPreview(props: {
+	readonly controller: CockpitController;
+	readonly palette: ThemePalette;
+	readonly background: string | undefined;
+	readonly borderColor: string;
+	readonly headerColor: string;
+	readonly visibleRows: number;
+	readonly fullWidth: boolean;
+}) {
+	const controller = props.controller;
+	const palette = props.palette;
+	const bg = props.background;
+	const editor = controller.state.editor;
+	const path = editor.path !== "" ? editor.path : (controller.state.stored.center.editorPath ?? "");
+	const focused = controller.state.focus === "editor";
+	let body: React.ReactNode;
+	if (editor.loading) {
+		body = (
+			<text fg={palette.fgDim} bg={bg}>
+				{"carregando…"}
+			</text>
+		);
+	} else if (editor.error !== null) {
+		body = (
+			<text fg={palette.error} bg={bg} wrapMode="word">
+				{sanitizeDisplay(editor.error)}
+			</text>
+		);
+	} else if (editor.contentOmitted === "sensitive") {
+		body = (
+			<text fg={palette.warning} bg={bg}>
+				{"conteúdo omitido (sensível)"}
+			</text>
+		);
+	} else if (editor.binary) {
+		body = (
+			<text fg={palette.fgMuted} bg={bg}>
+				{"arquivo binário"}
+			</text>
+		);
+	} else {
+		const lines = editor.text.split("\n");
+		const start = Math.max(0, Math.min(editor.scroll, Math.max(0, lines.length - 1)));
+		const visible = lines.slice(start, start + Math.max(1, props.visibleRows));
+		body = (
+			<box flexDirection="column" backgroundColor={bg}>
+				{visible.map((line, index) => {
+					const lineNumber = start + index + 1;
+					return (
+						<box key={`line-${lineNumber}`} flexDirection="row" backgroundColor={bg}>
+							<text fg={palette.fgDim} bg={bg}>
+								{`${String(lineNumber).padStart(4, " ")} `}
+							</text>
+							<text fg={palette.fg} bg={bg} wrapMode="none" truncate>
+								{sanitizeDisplay(line)}
+							</text>
+						</box>
+					);
+				})}
+				{editor.truncated ? (
+					<text fg={palette.fgDim} bg={bg}>
+						{"… truncado"}
+					</text>
+				) : null}
+			</box>
+		);
+	}
+	const title = `${sanitizeDisplay(path)} · somente leitura`;
+	return (
+		<box
+			flexGrow={1}
+			flexDirection="column"
+			border
+			borderStyle="single"
+			borderColor={focused ? props.headerColor : props.borderColor}
+			backgroundColor={bg}
+			overflow="hidden"
+		>
+			<text fg={focused ? props.headerColor : palette.fgMuted} bg={bg} wrapMode="none" truncate>
+				{title}
+			</text>
+			{body}
+			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+				{"j/k rolar · ctrl+d/u · g/G · e editor · q fechar"}
+			</text>
+		</box>
+	);
 }
 
 export function CenterPane(props: CenterPaneProps) {
@@ -57,9 +144,60 @@ export function CenterPane(props: CenterPaneProps) {
 		state.overlay.kind === "none" &&
 		state.form.kind === "none" &&
 		state.confirm.kind === "none";
-	const inputBg = bg;
 	const tabItems = ["1 Chat", "2 Board", "3 Editor"];
+	const activeLabel =
+		props.centerTab === "chat" ? "1 Chat" : props.centerTab === "board" ? "2 Board" : "3 Editor";
+	const tabsRow = (
+		<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+			{`${tabItems.map((label) => (label === activeLabel ? `[${label}]` : label)).join("  ")}  >_ Term`}
+		</text>
+	);
+	const chatBody = (
+		<>
+			<scrollbox
+				flexGrow={1}
+				flexDirection="column"
+				backgroundColor={bg}
+				stickyScroll
+				stickyStart="bottom"
+			>
+				{state.entries.map((entry) => (
+					<text key={`entry-${entry.seq}`} fg={palette.fg} bg={bg}>
+						{`${entryGlyph(entry)} ${sanitizeDisplay(payloadText(entry))}`}
+					</text>
+				))}
+				{state.fragment !== null ? (
+					<text fg={palette.fg} bg={bg}>
+						{`◆ ${sanitizeDisplay(state.fragment.text)}`}
+					</text>
+				) : null}
+			</scrollbox>
+			<box flexDirection="column" backgroundColor={bg} flexShrink={0}>
+				<textarea
+					key={state.composerRevision}
+					ref={controller.composerRef}
+					focused={composerFocused}
+					initialValue={state.draft}
+					placeholder="Digite sua mensagem…"
+					height={3}
+					textColor={palette.fg}
+					backgroundColor={bg}
+					placeholderColor={palette.fgDim}
+					cursorColor={palette.accent}
+					selectionBg={palette.selectionBg}
+					selectionFg={palette.selectionFg}
+					onContentChange={() => {
+						controller.actions.setDraft(controller.composerRef.current?.plainText ?? "");
+					}}
+				/>
+				<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+					{"Alt+Enter nova linha · Enter envia"}
+				</text>
+			</box>
+		</>
+	);
 	if (props.centerTab === "chat") {
+		const splitOpen = props.layout.center.splitOpen && state.stored.center.editorPath !== null;
 		return (
 			<box
 				flexGrow={1}
@@ -73,48 +211,24 @@ export function CenterPane(props: CenterPaneProps) {
 				<text fg={props.headerColor} bg={bg} wrapMode="none" truncate>
 					{`CHAT · ${sanitizeDisplay(props.projectLabel)} / ${sanitizeDisplay(props.sessionTitle)}`}
 				</text>
-				<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
-					{`${tabItems.map((label, index) => (index === 0 ? `[${label}]` : label)).join("  ")}  >_ Term`}
-				</text>
-				<scrollbox
-					flexGrow={1}
-					flexDirection="column"
-					backgroundColor={bg}
-					stickyScroll
-					stickyStart="bottom"
-				>
-					{state.entries.map((entry) => (
-						<text key={`entry-${entry.seq}`} fg={palette.fg} bg={bg}>
-							{`${entryGlyph(entry)} ${sanitizeDisplay(payloadText(entry))}`}
-						</text>
-					))}
-					{state.fragment !== null ? (
-						<text fg={palette.fg} bg={bg}>
-							{`◆ ${sanitizeDisplay(state.fragment.text)}`}
-						</text>
+				{tabsRow}
+				<box flexGrow={1} flexDirection="row" backgroundColor={bg}>
+					<box flexGrow={1} flexDirection="column" backgroundColor={bg}>
+						{chatBody}
+					</box>
+					{splitOpen ? (
+						<box flexGrow={1} backgroundColor={bg}>
+							<EditorPreview
+								controller={controller}
+								palette={palette}
+								background={bg}
+								borderColor={palette.borderMuted}
+								headerColor={props.headerColor}
+								visibleRows={Math.max(3, props.height - 12)}
+								fullWidth={false}
+							/>
+						</box>
 					) : null}
-				</scrollbox>
-				<box flexDirection="column" backgroundColor={bg} flexShrink={0}>
-					<textarea
-						key={state.composerRevision}
-						ref={controller.composerRef}
-						focused={composerFocused}
-						initialValue=""
-						placeholder="Digite sua mensagem…"
-						height={3}
-						textColor={palette.fg}
-						backgroundColor={inputBg}
-						placeholderColor={palette.fgDim}
-						cursorColor={palette.accent}
-						selectionBg={palette.selectionBg}
-						selectionFg={palette.selectionFg}
-						onContentChange={() => {
-							controller.actions.setDraft(controller.composerRef.current?.plainText ?? "");
-						}}
-					/>
-					<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
-						{"Alt+Enter nova linha · Enter envia"}
-					</text>
 				</box>
 			</box>
 		);
@@ -138,6 +252,7 @@ export function CenterPane(props: CenterPaneProps) {
 				<text fg={props.headerColor} bg={bg} wrapMode="none" truncate>
 					{"▤ Board"}
 				</text>
+				{tabsRow}
 				<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
 					{`${pills
 						.map((pill) => (pill.id === activeFilter ? `[${pill.label}]` : pill.label))
@@ -162,12 +277,16 @@ export function CenterPane(props: CenterPaneProps) {
 			backgroundColor={bg}
 			overflow="hidden"
 		>
-			<text fg={props.headerColor} bg={bg} wrapMode="none" truncate>
-				{`3 Editor · ${sanitizeDisplay(state.stored.center.editorPath ?? "")}`}
-			</text>
-			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
-				{"somente leitura"}
-			</text>
+			{tabsRow}
+			<EditorPreview
+				controller={controller}
+				palette={palette}
+				background={bg}
+				borderColor={props.borderColor}
+				headerColor={props.headerColor}
+				visibleRows={Math.max(3, props.height - 10)}
+				fullWidth
+			/>
 		</box>
 	);
 }

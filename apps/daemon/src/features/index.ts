@@ -17,6 +17,15 @@ export {
 } from "./grant-authority/index";
 export { createDaemonEventsRoute, type DaemonEventsDeps } from "./daemon-events/index";
 export {
+	createWorkspaceFilesService,
+	fileContentRoute,
+	listFilesRoute,
+	sessionRootRoute,
+	isSensitivePath,
+	type WorkspaceFilesDeps,
+	type WorkspaceFilesService,
+} from "./workspace-files/index";
+export {
 	CONFIG_FILE_MAX_BYTES,
 	OMARCHY_AURORA_TEMPLATE,
 	OMARCHY_MANIFEST_MAX_BYTES,

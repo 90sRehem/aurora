@@ -2,6 +2,7 @@ export {
 	useCockpit,
 	applyStoredPatch,
 	type CockpitOptions,
+	type CockpitSpawnedProcess,
 	type ReconnectTarget,
 } from "./model/use-cockpit";
 export {

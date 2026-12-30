@@ -1,5 +1,9 @@
 import type { AuroraClient } from "../shared";
-import { useCockpit, type ReconnectTarget } from "../features/cockpit";
+import {
+	useCockpit,
+	type CockpitSpawnedProcess,
+	type ReconnectTarget,
+} from "../features/cockpit";
 import { ShellFrame } from "../widgets";
 
 export type TuiAppProps = {
@@ -11,6 +15,26 @@ export type TuiAppProps = {
 	readonly initialInstanceId?: string | null;
 	readonly rediscover?: () => Promise<ReconnectTarget | null>;
 	readonly createClient?: (target: ReconnectTarget) => AuroraClient;
+	readonly spawnProcess?: (
+		command: string,
+		args: readonly string[],
+		options: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: "inherit";
+		},
+	) => CockpitSpawnedProcess;
+	readonly rendererControl?: {
+		readonly suspend: () => Promise<void>;
+		readonly resume: () => Promise<void>;
+	};
+	readonly processRef?: {
+		readonly on: (event: string, listener: () => void) => unknown;
+		readonly off: (event: string, listener: () => void) => unknown;
+	};
+	readonly sleep?: (ms: number) => Promise<void>;
+	readonly env?: Record<string, string | undefined>;
+	readonly stdin?: { readonly resume: () => void; readonly pause: () => void };
 };
 
 export function TuiApp(props: TuiAppProps) {
@@ -23,6 +47,12 @@ export function TuiApp(props: TuiAppProps) {
 		...(props.initialInstanceId === undefined ? {} : { initialInstanceId: props.initialInstanceId }),
 		...(props.rediscover === undefined ? {} : { rediscover: props.rediscover }),
 		...(props.createClient === undefined ? {} : { createClient: props.createClient }),
+		...(props.spawnProcess === undefined ? {} : { spawnProcess: props.spawnProcess }),
+		...(props.rendererControl === undefined ? {} : { rendererControl: props.rendererControl }),
+		...(props.processRef === undefined ? {} : { processRef: props.processRef }),
+		...(props.sleep === undefined ? {} : { sleep: props.sleep }),
+		...(props.env === undefined ? {} : { env: props.env }),
+		...(props.stdin === undefined ? {} : { stdin: props.stdin }),
 	});
 	return <ShellFrame controller={controller} />;
 }

@@ -127,6 +127,9 @@ class ApprovalFakeClient implements AuroraClient {
 	async getFilesContent(input: { path: string }) {
 		return { path: input.path, size: 0, binary: false, contentOmitted: null, truncated: false, text: "" };
 	}
+	async getSessionRoot() {
+		return { root: { kind: "project", path: "/tmp/project", label: "main" } };
+	}
 	async updateSession(id: string, input: UpdateSessionInput): Promise<Session> {
 		return { ...(this.sessions.find((session) => session.id === id) ?? makeSession()), ...input };
 	}

@@ -61,6 +61,36 @@ export type ConfirmState =
 			readonly error: string | null;
 	  };
 
+export type FilesViewState = {
+	readonly root: { readonly kind: string; readonly label: string; readonly path: string } | null;
+	readonly scope: "projects_root" | "project" | "session" | null;
+	readonly id: string | null;
+	readonly path: string;
+	readonly entries: readonly {
+		readonly name: string;
+		readonly kind: "file" | "dir" | "symlink" | "other";
+		readonly size: number;
+		readonly git: "M" | "A" | "?" | null;
+		readonly sensitive: boolean;
+	}[];
+	readonly truncated: boolean;
+	readonly selected: number;
+	readonly loading: boolean;
+	readonly error: string | null;
+};
+
+export type EditorViewState = {
+	readonly path: string;
+	readonly text: string;
+	readonly size: number;
+	readonly binary: boolean;
+	readonly contentOmitted: string | null;
+	readonly truncated: boolean;
+	readonly loading: boolean;
+	readonly error: string | null;
+	readonly scroll: number;
+};
+
 export type CockpitState = {
 	readonly booted: boolean;
 	readonly config: ConfigView | null;
@@ -99,6 +129,10 @@ export type CockpitState = {
 	readonly focusedApprovalId: string | null;
 	readonly approvalNotice: { readonly approvalId: string; readonly text: string } | null;
 	readonly noteField: { readonly approvalId: string; readonly text: string; readonly error: string | null } | null;
+	readonly files: FilesViewState;
+	readonly editor: EditorViewState;
+	readonly editorScope: "projects_root" | "project" | "session" | null;
+	readonly editorId: string | null;
 	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;

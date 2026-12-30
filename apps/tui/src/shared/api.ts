@@ -89,6 +89,7 @@ export type AuroraClient = {
 	createProject(input: { readonly name: string; readonly rootPath: string }): Promise<Project>;
 	getFiles(input: { readonly scope: FilesScope; readonly id?: string; readonly path?: string }): Promise<FilesResponse>;
 	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
+	getSessionRoot(sessionId: string): Promise<{ readonly root: { readonly kind: string; readonly path: string; readonly label: string } }>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
 	resolveApproval(id: string, input: {
 		readonly action: "approve" | "deny" | "reply";
@@ -232,6 +233,12 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 			if (input.id !== undefined) params.set("id", input.id);
 			params.set("path", input.path);
 			return await request<FileContentResponse>("GET", `/api/files/content?${params.toString()}`);
+		},
+		async getSessionRoot(sessionId) {
+			return await request<{ root: { kind: string; path: string; label: string } }>(
+				"GET",
+				`/api/sessions/${encodeURIComponent(sessionId)}/root`,
+			);
 		},
 		async updateSession(id, input) {
 			const body = await request<{ session: Session }>(

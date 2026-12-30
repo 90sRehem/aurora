@@ -203,6 +203,9 @@ class S3FakeClient implements AuroraClient {
 		const text = this.skillContent.get(input.path) ?? "";
 		return { path: input.path, size: text.length, binary: false, contentOmitted: null, truncated: false, text };
 	}
+	async getSessionRoot() {
+		return { root: { kind: "project", path: "/tmp/project", label: "main" } };
+	}
 	async updateSession(id: string, input: UpdateSessionInput): Promise<Session> {
 		const found = this.sessions.find((session) => session.id === id) ?? makeSession({ id });
 		return { ...found, ...input };
@@ -579,8 +582,11 @@ describe("S3 layout, focus and keyboard", () => {
 			const skillsFrame = await waitRealFrame(setup, (text) => text.includes("aurora-nvim"));
 			expect(skillsFrame).toContain("Skills");
 			await actNow(() => setup.mockInput.pressEnter());
-			const editor = await setup.waitForFrame((text) => text.includes("3 Editor"));
-			expect(editor).toContain(".agents/skills/aurora-nvim/SKILL.md");
+			const editor = await waitRealFrame(setup, (text) =>
+				text.includes("somente leitura"),
+			);
+			expect(editor).toContain("3 Editor");
+			expect(editor).toContain("name: aurora-nvim");
 		} finally {
 			await setup.dispose();
 		}

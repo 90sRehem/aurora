@@ -161,8 +161,68 @@ export function RightPane(props: RightPaneProps) {
 			) : null}
 			{props.tab === "files" ? (
 				<box flexDirection="column" backgroundColor={bg} flexGrow={1}>
-					<text fg={palette.fgDim} bg={bg}>
-						{"Files"}
+					{props.controller.state.files.root !== null ? (
+						<text fg={palette.fg} bg={bg} wrapMode="none" truncate>
+							{sanitizeDisplay(props.controller.state.files.root.path)}
+						</text>
+					) : null}
+					{props.controller.state.files.path !== "" ? (
+						<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+							{`/${sanitizeDisplay(props.controller.state.files.path)}`}
+						</text>
+					) : null}
+					{props.controller.state.files.error !== null ? (
+						<text fg={palette.error} bg={bg} wrapMode="word">
+							{sanitizeDisplay(props.controller.state.files.error)}
+						</text>
+					) : (
+						<scrollbox flexDirection="column" backgroundColor={bg} flexGrow={1}>
+							{props.controller.state.files.entries.map((entry, index) => {
+								const selected = index === props.controller.state.files.selected;
+								const root = props.controller.state.files.root;
+								const fullPath =
+									root === null
+										? ""
+										: props.controller.state.files.path === ""
+											? `${root.path}/${entry.name}`
+											: `${root.path}/${props.controller.state.files.path}/${entry.name}`;
+								const project =
+									props.controller.state.files.scope === "projects_root" &&
+									entry.kind === "dir"
+										? (props.projects.find(
+												(candidate) =>
+													candidate.rootPath === fullPath ||
+													candidate.rootPath.endsWith(`/${entry.name}`),
+											) ?? null)
+										: null;
+								const suffix = entry.kind === "dir" ? "/" : "";
+								const git = entry.git === null ? "" : ` ${entry.git}`;
+								const sensitive = entry.sensitive ? " [sensível]" : "";
+								const marker = project === null ? "" : " (projeto)";
+								const prefix = entry.kind === "symlink" ? "↪ " : entry.kind === "other" ? "• " : "";
+								return (
+									<text
+										key={`${entry.name}-${index}`}
+										fg={selected ? palette.accent : palette.fg}
+										bg={bg}
+										wrapMode="none"
+										truncate
+									>
+										{`${selected ? "›" : " "} ${prefix}${sanitizeDisplay(entry.name)}${suffix}${git}${sensitive}${marker}`}
+									</text>
+								);
+							})}
+						</scrollbox>
+					)}
+					{props.controller.state.files.scope !== null &&
+					props.controller.state.files.scope !== "projects_root" &&
+					props.controller.state.files.path === "" ? (
+						<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+							{"[u] ~/Projects"}
+						</text>
+					) : null}
+					<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+						{"j/k mover · enter abrir · u subir · e editor"}
 					</text>
 				</box>
 			) : null}

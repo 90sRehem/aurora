@@ -41,8 +41,11 @@ import {
 	forkSessionRoute,
 	listSessionsRoute,
 	recoverApprovalsBeforeBind,
+	recoverHandoffsBeforeBind,
 	recoverSessionsBeforeBind,
 	sendMessageRoute,
+	handoffSessionRoute,
+	listModelsRoute,
 	sessionEventsRoute,
 	updateSessionRoute,
 	diffSessionRoute,
@@ -85,6 +88,7 @@ export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
 			const authority = createAuthority({ store });
 			authority.recoverReserved();
 			recoverSessionsBeforeBind(store, authority);
+			recoverHandoffsBeforeBind(store, authority);
 			recoverApprovalsBeforeBind(store, authority);
 		},
 	];
@@ -183,8 +187,26 @@ export function createComposedPrepare(
 					if (active === null || active.id !== turnId || active.status !== "running") {
 						return false;
 					}
+					if (session.handoffTurnId === turnId) {
+						return false;
+					}
 					const turn = findTurnById(tx, turnId);
 					return turn !== null && turn.status === "running";
+				});
+			},
+			ineligibilityReason(query: {
+				readonly sessionId: string | null;
+				readonly turnId: string | null;
+				readonly generation: string | null;
+			}) {
+				if (query.sessionId === null || query.turnId === null) return null;
+				const sessionId = query.sessionId;
+				const turnId = query.turnId;
+				return unitOfWork(context.store, (tx) => {
+					const session = findSessionById(tx, sessionId);
+					return session !== null && session.handoffTurnId === turnId
+						? "handoff_tools_disabled"
+						: null;
 				});
 			},
 		};
@@ -319,6 +341,8 @@ export function createComposedPrepare(
 				updateSessionRoute(piSessionService),
 				abortSessionRoute(piSessionService),
 				closeSessionRoute(piSessionService),
+				handoffSessionRoute(piSessionService),
+				listModelsRoute(piSessionService),
 				forkSessionRoute(piSessionService),
 				worktreeReleaseRoute(piSessionService),
 				worktreeDiscardRoute(piSessionService),

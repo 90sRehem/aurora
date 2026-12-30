@@ -15,6 +15,7 @@ import {
 	AbortRequestSchema as abortRequestSchema,
 	CreateSessionRequestSchema as createSessionSchema,
 	ForkRequestSchema as forkRequestSchema,
+	HandoffRequestSchema as handoffRequestSchema,
 	UpdateSessionRequestSchema as updateSessionSchema,
 	WorktreeReleaseRequestSchema as worktreeReleaseRequestSchema,
 	WorktreeDiscardRequestSchema as worktreeDiscardRequestSchema,
@@ -24,6 +25,8 @@ import {
 	SESSION_MODEL_REF_PATTERN,
 	type CreateSessionRequest,
 	type Entry,
+	type HandoffRequest,
+	type ModelInfo,
 	type EntryKind,
 	type EntryPayload,
 	type EntryRole,
@@ -60,6 +63,9 @@ import {
 	appendSessionEntry,
 	bumpSessionRev,
 	bumpSessionRevQuiet,
+	claimHandoffMarker,
+	clearHandoffMarker,
+	closeSessionForHandoff,
 	compareAndSetWorktreeState,
 	countActiveSessionRows,
 	countUserEntriesInTurnBefore,
@@ -178,6 +184,9 @@ type ToolState = {
 	readonly rev: number;
 };
 
+export const HANDOFF_PROMPT =
+	"Prepare this session for a clean handoff. Summarize the goal, what was done, what is still open, the key files and decisions, and the next concrete steps. Do not run tools; reply with the summary text only.";
+
 type RuntimeState = {
 	activeTurnId: string | null;
 	lastActivityAt: string | null;
@@ -231,6 +240,8 @@ export type PiSessionService = {
 	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
 	abortSession(id: string): Promise<{ readonly aborted: true }>;
 	closeSession(id: string): Promise<SessionDto>;
+	handoffSession(id: string, input: HandoffRequest): Promise<{ readonly turnId: string }>;
+	listModels(): readonly ModelInfo[];
 	grantWorktreeRelease(id: string, input: WorktreeReleaseRequest): Promise<SessionDto>;
 	grantWorktreeDiscard(
 		id: string,
@@ -1063,6 +1074,28 @@ function capDiffSection(
 }
 
 
+function handoffSummaryText(
+	finalEntry: ExecutorEntryInput | undefined,
+	redaction: Redactor,
+): string {
+	if (finalEntry === undefined) {
+		return "";
+	}
+	let summary = "";
+	for (const part of finalEntry.parts) {
+		if (part.role !== "assistant" || part.kind !== "message") continue;
+		const payload = part.payload;
+		if (
+			payload !== null &&
+			typeof payload === "object" &&
+			typeof (payload as { readonly text?: unknown }).text === "string"
+		) {
+			summary = (payload as { readonly text: string }).text;
+		}
+	}
+	return redaction.redact(summary).slice(0, 8000);
+}
+
 export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionService {
 	const { store, authority, projectRepository, executor, redaction } = deps;
 	const now = deps.now ?? (() => new Date());
@@ -1590,6 +1623,26 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					});
 					const updatedQueued = findTurnById(tx, queued.id);
 					if (updatedQueued !== null) turns.push(updatedQueued);
+				}
+				const lostSessionRow = findSessionById(tx, sessionId);
+				if (lostSessionRow !== null && lostSessionRow.handoffTurnId !== null) {
+					const handoffFailed = appendSessionEntry(ctx, tx, {
+						sessionId,
+						turnId: null,
+						role: "system",
+						kind: "notice",
+						partial: false,
+						payloadJson: JSON.stringify({
+							code: "handoff_failed",
+							reason: "turn_failed",
+							text: "Handoff falhou (worktree_lost); nada foi criado.",
+						}),
+						createdAt,
+						minRev,
+					});
+					entries.push(handoffFailed.entry);
+					minRev = Math.max(minRev, handoffFailed.sessionRev);
+					clearHandoffMarker(ctx, tx, sessionId, lostSessionRow.handoffTurnId);
 				}
 				const changed = compareAndSetWorktreeState(ctx, tx, sessionId, {
 					fromStates: ["leased", "releasing", "discarding", "preserved"],
@@ -2248,6 +2301,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		const createdAt = isoNow(now);
 		const minRev = runtime.transientRev;
 		const modelRef = turn.modelRef;
+		const turnExecutorGeneration = turn.executorGeneration;
+		const sessionHandoffTurnId = session.handoffTurnId;
 
 		function interruptQueuedInTx(
 			ctx: EffectContext,
@@ -2330,6 +2385,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				applyFailure("provider_failed");
 				return;
 			}
+			const summaryText = handoffSummaryText(finalEntry, redaction);
 			const projects = projectEntry(finalEntry);
 			const outcome = authority.run(
 				"session.record",
@@ -2429,6 +2485,17 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			clearTurnRuntime(sessionId, turnId);
 			runtime.acceptedStatus.delete(turnId);
+			const liveHandoff =
+				sessionHandoffTurnId === turnId &&
+				turnExecutorGeneration !== null &&
+				turnExecutorGeneration === executor.generation();
+			if (liveHandoff) {
+				void completeHandoff(sessionId, turnId, summaryText).catch((error: unknown) => {
+					logLine(
+						`handoff_complete_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			}
 			const writtenPaths = turnWrittenFiles.get(turnId);
 			turnWrittenFiles.delete(turnId);
 			if (writtenPaths !== undefined && writtenPaths.size > 0) {
@@ -2487,6 +2554,25 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						failure.code,
 					);
 					expireApprovalsForTurn(tx, turnId, "turn_ended");
+					const currentSession = findSessionById(tx, sessionId);
+					if (currentSession !== null && currentSession.handoffTurnId === turnId) {
+						const handoffFailed = appendSessionEntry(ctx, tx, {
+							sessionId,
+							turnId: null,
+							role: "system",
+							kind: "notice",
+							partial: false,
+							payloadJson: JSON.stringify({
+								code: "handoff_failed",
+								reason: "turn_failed",
+								text: `Handoff falhou (${errorReason}); nada foi criado.`,
+							}),
+							createdAt,
+							minRev: queuedOutcome.minNext,
+						});
+						entries.push(handoffFailed.entry);
+						clearHandoffMarker(ctx, tx, sessionId, turnId);
+					}
 					return {
 						turn: updated,
 						turnRev,
@@ -2614,7 +2700,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (session === null || session.status !== "open" || turn === null || turn.status !== "running") {
 				return;
 			}
-			ensureSessionDefaultGrant(args.sessionId);
+			if (session.handoffTurnId !== args.turnId) {
+				ensureSessionDefaultGrant(args.sessionId);
+			}
 			let executorRef = session.executorRef;
 			if (executorRef === null) {
 				const opened = await executor.openConversation({
@@ -2857,6 +2945,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						lastSeq = entry.seq;
 						return jsonSseFrame(redaction, "entry", toEntryDto(entry), {
 							rev: entry.rev,
+							replay: true,
 						});
 					}
 					phase = 1;
@@ -3326,6 +3415,25 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 								finishedAt: createdAt,
 								rev,
 							});
+							const currentSession = findSessionById(tx, sessionId);
+							if (currentSession !== null && currentSession.handoffTurnId === next.id) {
+								const handoffNotice = appendSessionEntry(ctx, tx, {
+									sessionId,
+									turnId: null,
+									role: "system",
+									kind: "notice",
+									partial: false,
+									payloadJson: JSON.stringify({
+										code: "handoff_failed",
+										reason: "turn_failed",
+										text: "Handoff falhou antes de iniciar; nada foi criado.",
+									}),
+									createdAt,
+									minRev: rev,
+								});
+								entries.push(handoffNotice.entry);
+								clearHandoffMarker(ctx, tx, sessionId, next.id);
+							}
 							return { entries, turn: findTurnById(tx, next.id) };
 						},
 						undefined,
@@ -3451,6 +3559,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			if (existing.status === "closed") {
 				throw new AppError("session_closed", "The session is closed.", 409);
+			}
+			if (existing.handoffTurnId !== null) {
+				throw new AppError(
+					"handoff_in_progress",
+					"A handoff is in progress for this session.",
+					409,
+				);
 			}
 			if (existing.executorState === "diverged") {
 				throw new AppError(
@@ -3997,6 +4112,26 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							turns.push(updatedQueued);
 						}
 					}
+					const abortSessionRow = findSessionById(tx, id);
+					if (abortSessionRow !== null && abortSessionRow.handoffTurnId !== null) {
+						const handoffFailed = appendSessionEntry(ctx, tx, {
+							sessionId: id,
+							turnId: null,
+							role: "system",
+							kind: "notice",
+							partial: false,
+							payloadJson: JSON.stringify({
+								code: "handoff_failed",
+								reason: "turn_failed",
+								text: "Handoff falhou (turn_failed); nada foi criado.",
+							}),
+							createdAt,
+							minRev,
+						});
+						entries.push(handoffFailed.entry);
+						minRev = Math.max(minRev, handoffFailed.sessionRev);
+						clearHandoffMarker(ctx, tx, id, abortSessionRow.handoffTurnId);
+					}
 					expireApprovalsForSession(tx, id, "session_aborted");
 					return {
 						turn: null,
@@ -4368,6 +4503,388 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		hub.closeAll();
 	}
 
+
+	function listModels(): readonly ModelInfo[] {
+		return executor.listModels().map((model) => ({
+			ref: model.ref,
+			name: model.name,
+			provider: model.provider,
+			contextWindow: model.contextWindow,
+			reasoning: model.reasoning,
+			thinkingLevels: model.thinkingLevels.filter(
+				(level): level is "low" | "medium" | "high" => level !== "off",
+			),
+			available: model.available,
+		}));
+	}
+
+	async function failHandoffLocked(
+		sessionId: string,
+		turnId: string,
+		reason: string,
+	): Promise<void> {
+		const createdAt = isoNow(now);
+		const entry = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx): SessionEntryRecord | null => {
+				const current = findSessionById(tx, sessionId);
+				if (current === null || current.handoffTurnId !== turnId) return null;
+				const appended = appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId: null,
+					role: "system",
+					kind: "notice",
+					partial: false,
+					payloadJson: JSON.stringify({
+						code: "handoff_failed",
+						reason,
+						text: `Handoff falhou (${reason}); nada foi criado.`,
+					}),
+					createdAt,
+					minRev: runtimeFor(sessionId).transientRev,
+				});
+				clearHandoffMarker(ctx, tx, sessionId, turnId);
+				return appended.entry;
+			},
+			undefined,
+		);
+		if (entry === null) return;
+		touchRuntimeRev(sessionId, entry.rev);
+		publishEntry(sessionId, entry);
+		broadcastSession(sessionId);
+	}
+
+	async function completeHandoff(
+		sessionId: string,
+		turnId: string,
+		summary: string,
+	): Promise<void> {
+		await withSessionLock(sessionId, async () => {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+			if (
+				session === null ||
+				session.status !== "open" ||
+				session.handoffTurnId !== turnId
+			) {
+				return;
+			}
+			await waitForSessionShells(sessionId, 5000);
+			if ((sessionShellWork.get(sessionId)?.size ?? 0) > 0) {
+				await failHandoffLocked(sessionId, turnId, "shell_running");
+				return;
+			}
+			const createdAt = isoNow(now);
+			const newSessionId = newPrefixedId("ses");
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId },
+				(
+					ctx,
+					tx,
+				):
+					| { readonly kind: "state_changed" }
+					| {
+							readonly kind: "created";
+							readonly newEntry: SessionEntryRecord;
+							readonly sourceEntry: SessionEntryRecord;
+					  } => {
+					const current = findSessionById(tx, sessionId);
+					if (
+						current === null ||
+						current.status !== "open" ||
+						current.handoffTurnId !== turnId
+					) {
+						return { kind: "state_changed" };
+					}
+					if (
+						findActiveTurn(tx, sessionId) !== null ||
+						listQueuedTurns(tx, sessionId).length > 0
+					) {
+						return { kind: "state_changed" };
+					}
+					const isolated = current.worktreeProvider !== null;
+					if (
+						isolated &&
+						(current.worktreeState !== "leased" || current.worktreeLeaseId === null)
+					) {
+						return { kind: "state_changed" };
+					}
+					const changes = closeSessionForHandoff(ctx, tx, {
+						sessionId,
+						turnId,
+						createdAt,
+						leaseId: isolated ? current.worktreeLeaseId : null,
+					});
+					if (changes !== 1) {
+						return { kind: "state_changed" };
+					}
+					expireApprovalsForSession(tx, sessionId, "session_closed");
+					authority.endSessionIn(tx, sessionId);
+					const newRecord: SessionRecord = {
+						id: newSessionId,
+						projectId: current.projectId,
+						cwd: current.cwd,
+						title: "",
+						modelRef: current.modelRef,
+						thinkingLevel: current.thinkingLevel,
+						permissionMode: "ask",
+						status: "open",
+						executorRef: null,
+						executorState: "ready",
+						forkedFromSessionId: null,
+						forkedAtSeq: null,
+						rev: 0,
+						lastActiveAt: createdAt,
+						createdAt,
+						closedAt: null,
+						worktreeProvider: current.worktreeProvider,
+						worktreePath: current.worktreePath,
+						worktreeLabel: current.worktreeLabel,
+						worktreeLeaseId: current.worktreeLeaseId,
+						worktreeLeaseHolder: current.worktreeLeaseHolder,
+						worktreeRootIdentity: current.worktreeRootIdentity,
+						worktreeGitDir: current.worktreeGitDir,
+						worktreeCommonDir: current.worktreeCommonDir,
+						worktreeBaseSha: current.worktreeBaseSha,
+						worktreeIgnoredManifest: current.worktreeIgnoredManifest,
+						worktreeState: current.worktreeProvider !== null ? "leased" : null,
+						worktreeReason: null,
+						handoffTurnId: null,
+						handoffRequestId: null,
+						handoffRequestedAt: null,
+						settledAt: null,
+					};
+					insertSession(ctx, tx, newRecord);
+					const summaryText = summary.slice(0, 8000);
+					const newEntry = appendSessionEntry(ctx, tx, {
+						sessionId: newSessionId,
+						turnId: null,
+						role: "system",
+						kind: "notice",
+						partial: false,
+						payloadJson: JSON.stringify({
+							code: "handoff_summary",
+							text: summaryText,
+							fromSessionId: sessionId,
+							summary: summaryText,
+						}),
+						createdAt,
+						minRev: 0,
+					}).entry;
+					const sourceEntry = appendSessionEntry(ctx, tx, {
+						sessionId,
+						turnId: null,
+						role: "system",
+						kind: "notice",
+						partial: false,
+						payloadJson: JSON.stringify({
+							code: "handoff_to",
+							text: `→ sessão ${newSessionId}`,
+							sessionId: newSessionId,
+							requestId: current.handoffRequestId ?? "",
+						}),
+						createdAt,
+						minRev: runtimeFor(sessionId).transientRev,
+					}).entry;
+					return { kind: "created", newEntry, sourceEntry };
+				},
+				undefined,
+			);
+			if (outcome.kind !== "created") {
+				await failHandoffLocked(sessionId, turnId, "state_changed");
+				return;
+			}
+			touchRuntimeRev(newSessionId, outcome.newEntry.rev);
+			publishEntry(newSessionId, outcome.newEntry);
+			touchRuntimeRev(sessionId, outcome.sourceEntry.rev);
+			publishEntry(sessionId, outcome.sourceEntry);
+			broadcastSession(newSessionId);
+			broadcastSession(sessionId);
+		});
+	}
+
+	async function handoffSession(
+		id: string,
+		input: HandoffRequest,
+	): Promise<{ readonly turnId: string }> {
+		return withSessionLock(id, async () => {
+			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (existing === null) throw sessionNotFound();
+			if (existing.handoffRequestId === input.requestId) {
+				if (existing.handoffTurnId !== null) {
+					return { turnId: existing.handoffTurnId };
+				}
+				const replay = unitOfWork(store, (tx) =>
+					findEntryByRequestId(tx, id, input.requestId),
+				);
+				if (replay !== null && replay.turnId !== null) {
+					return { turnId: replay.turnId };
+				}
+			}
+			if (existing.status === "closed") {
+				throw new AppError("session_closed", "The session is closed.", 409);
+			}
+			if (existing.handoffTurnId !== null) {
+				throw new AppError(
+					"handoff_in_progress",
+					"A handoff is in progress for this session.",
+					409,
+				);
+			}
+			if (
+				existing.worktreeProvider !== null &&
+				(existing.worktreeState !== "leased" || existing.status !== "open")
+			) {
+				throw new AppError(
+					"worktree_unavailable",
+					"The session worktree is not available.",
+					409,
+				);
+			}
+			const activeNow = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			const queuedNow = unitOfWork(store, (tx) => listQueuedTurns(tx, id));
+			const pendingApprovals = unitOfWork(store, (tx) =>
+				listPendingApprovalsBySource(tx, "session", id),
+			);
+			if (activeNow !== null || queuedNow.length > 0 || pendingApprovals.length > 0) {
+				throw new AppError("turn_active", "The session has active work.", 409);
+			}
+			await awaitExecutorReady();
+			const createdAt = isoNow(now);
+			const turnId = newPrefixedId("trn");
+			const execKey = newPrefixedId("exe");
+			const runtime = runtimeFor(id);
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId: id },
+				(
+					ctx,
+					tx,
+				):
+					| { readonly replayTurnId: string }
+					| {
+							readonly replayTurnId: null;
+							readonly entry: SessionEntryRecord;
+							readonly turn: SessionTurnRecord;
+							readonly turnRev: number;
+					  } => {
+					const current = findSessionById(tx, id);
+					if (current === null) throw sessionNotFound();
+					if (current.status !== "open") {
+						throw new AppError("session_closed", "The session is closed.", 409);
+					}
+					if (current.handoffRequestId === input.requestId) {
+						if (current.handoffTurnId !== null) {
+							return { replayTurnId: current.handoffTurnId };
+						}
+						const replay = findEntryByRequestId(tx, id, input.requestId);
+						if (replay !== null && replay.turnId !== null) {
+							return { replayTurnId: replay.turnId };
+						}
+					}
+					if (current.handoffTurnId !== null) {
+						throw new AppError(
+							"handoff_in_progress",
+							"A handoff is in progress for this session.",
+							409,
+						);
+					}
+					if (current.worktreeProvider !== null && current.worktreeState !== "leased") {
+						throw new AppError(
+							"worktree_unavailable",
+							"The session worktree is not available.",
+							409,
+						);
+					}
+					if (
+						findActiveTurn(tx, id) !== null ||
+						listQueuedTurns(tx, id).length > 0 ||
+						listPendingApprovalsBySource(tx, "session", id).length > 0
+					) {
+						throw new AppError("turn_active", "The session has active work.", 409);
+					}
+					const existingEntry = findEntryByRequestId(tx, id, input.requestId);
+					if (existingEntry !== null) {
+						throw new AppError(
+							"request_id_conflict",
+							"The requestId was already used with a different request.",
+							409,
+						);
+					}
+					const changes = claimHandoffMarker(ctx, tx, {
+						sessionId: id,
+						turnId,
+						requestId: input.requestId,
+						requestedAt: createdAt,
+					});
+					if (changes !== 1) {
+						throw new AppError(
+							"handoff_in_progress",
+							"A handoff is in progress for this session.",
+							409,
+						);
+					}
+					insertTurn(ctx, tx, {
+						id: turnId,
+						sessionId: id,
+						status: "queued",
+						modelRef: current.modelRef,
+						thinkingLevel: current.thinkingLevel,
+						providerCalls: 0,
+						errorReason: null,
+						executorGeneration: null,
+						executorRef: current.executorRef,
+						usageJson: null,
+						rev: 0,
+						createdAt,
+						startedAt: null,
+						finishedAt: null,
+					});
+					const appended = appendSessionEntry(ctx, tx, {
+						sessionId: id,
+						turnId,
+						role: "user",
+						kind: "message",
+						partial: false,
+						payloadJson: JSON.stringify({ text: HANDOFF_PROMPT }),
+						execKey,
+						requestId: input.requestId,
+						createdAt,
+						minRev: runtime.transientRev,
+					});
+					const turnRev = bumpSessionRev(
+						ctx,
+						tx,
+						id,
+						createdAt,
+						Math.max(runtime.transientRev, appended.sessionRev),
+					);
+					updateTurn(ctx, tx, turnId, { rev: turnRev });
+					const turn = findTurnById(tx, turnId);
+					if (turn === null) {
+						throw new AppError("invalid_request", "The turn could not be recorded.", 400);
+					}
+					return { replayTurnId: null, entry: appended.entry, turn, turnRev };
+				},
+				undefined,
+			);
+			if (outcome.replayTurnId !== null) {
+				return { turnId: outcome.replayTurnId };
+			}
+			turnSessions.set(turnId, id);
+			runtime.acceptedStatus.set(turnId, "queued");
+			touchRuntimeRev(id, outcome.turnRev);
+			publishEntry(id, outcome.entry);
+			publishTurn(id, outcome.turn);
+			void promoteQueued(id).catch((error: unknown) => {
+				logLine(
+					`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+			return { turnId };
+		});
+	}
 
 	async function closeSession(id: string): Promise<SessionDto> {
 		return withSessionLock(id, async () => {
@@ -5267,6 +5784,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			active.executorGeneration !== executor.generation()
 		) {
 			return { ok: false, reason: "session_not_eligible" };
+		}
+		if (session.handoffTurnId === active.id) {
+			return { ok: false, reason: "handoff_tools_disabled" };
 		}
 		return { ok: true, session, turn: active, project };
 	}
@@ -6897,6 +7417,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		openSessionEvents,
 		abortSession,
 		closeSession,
+		handoffSession,
+		listModels,
 		grantWorktreeRelease,
 		grantWorktreeDiscard,
 		probeSessionLease,
@@ -6937,6 +7459,32 @@ export function listSessionsRoute(service: PiSessionService): RouteDefinition {
 		method: "GET",
 		path: "/api/sessions",
 		handler: () => jsonResponse(200, { sessions: service.listSessions() }),
+	};
+}
+
+export function listModelsRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "GET",
+		path: "/api/models",
+		handler: () => jsonResponse(200, { models: service.listModels() }),
+	};
+}
+
+export function handoffSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/handoff",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return handoffRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: async ({ params, body }) => {
+			const input = body as HandoffRequest;
+			const result = await service.handoffSession(params.id ?? "", input);
+			return jsonResponse(202, result);
+		},
 	};
 }
 
@@ -7141,6 +7689,39 @@ export function diffSessionRoute(service: PiSessionService): RouteDefinition {
 			return jsonResponse(200, diff);
 		},
 	};
+}
+
+export function recoverHandoffsBeforeBind(store: Store, authority: Authority): void {
+	const createdAt = new Date().toISOString();
+	const withMarkers = unitOfWork(store, (tx) =>
+		listSessionRecords(tx).filter((session) => session.handoffTurnId !== null),
+	);
+	for (const session of withMarkers) {
+		authority.run(
+			"session.recover",
+			{ origin: "system", sessionId: session.id },
+			(ctx, tx) => {
+				const current = findSessionById(tx, session.id);
+				if (current === null || current.handoffTurnId === null) return;
+				appendSessionEntry(ctx, tx, {
+					sessionId: session.id,
+					turnId: null,
+					role: "system",
+					kind: "notice",
+					partial: false,
+					payloadJson: JSON.stringify({
+						code: "handoff_failed",
+						reason: "daemon_restart",
+						text: "Handoff falhou (daemon_restart); nada foi criado.",
+					}),
+					createdAt,
+					minRev: 0,
+				});
+				clearHandoffMarker(ctx, tx, session.id, current.handoffTurnId);
+			},
+			undefined,
+		);
+	}
 }
 
 export function recoverSessionsBeforeBind(store: Store, authority: Authority): void {

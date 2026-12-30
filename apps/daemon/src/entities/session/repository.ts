@@ -369,6 +369,113 @@ export function compareAndSetWorktreeState(
 	return changesOf(result);
 }
 
+export function claimHandoffMarker(
+	ctx: EffectContext,
+	tx: TxScope,
+	input: {
+		readonly sessionId: string;
+		readonly turnId: string;
+		readonly requestId: string;
+		readonly requestedAt: string;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const result = tx.db
+		.update(session)
+		.set({
+			handoffTurnId: input.turnId,
+			handoffRequestId: input.requestId,
+			handoffRequestedAt: input.requestedAt,
+		})
+		.where(
+			and(
+				eq(session.id, input.sessionId),
+				eq(session.status, "open"),
+				sql`handoff_turn_id IS NULL`,
+			),
+		)
+		.run();
+	return changesOf(result);
+}
+
+export function closeSessionForHandoff(
+	ctx: EffectContext,
+	tx: TxScope,
+	input: {
+		readonly sessionId: string;
+		readonly turnId: string;
+		readonly createdAt: string;
+		readonly leaseId: string | null;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const conditions = [
+		eq(session.id, input.sessionId),
+		eq(session.status, "open"),
+		eq(session.handoffTurnId, input.turnId),
+	];
+	if (input.leaseId !== null) {
+		conditions.push(eq(session.worktreeState, "leased"));
+		conditions.push(eq(session.worktreeLeaseId, input.leaseId));
+	}
+	const result = tx.db
+		.update(session)
+		.set({
+			status: "closed",
+			closedAt: input.createdAt,
+			worktreeState: "released",
+			worktreeReason: "handed_off",
+			handoffTurnId: null,
+		})
+		.where(and(...conditions))
+		.run();
+	return changesOf(result);
+}
+
+export function clearHandoffMarker(
+	ctx: EffectContext,
+	tx: TxScope,
+	sessionId: string,
+	expectedTurnId: string,
+): number {
+	assertEffectContextOpen(ctx);
+	const result = tx.db
+		.update(session)
+		.set({
+			handoffTurnId: null,
+			handoffRequestId: null,
+			handoffRequestedAt: null,
+		})
+		.where(
+			and(
+				eq(session.id, sessionId),
+				eq(session.handoffTurnId, expectedTurnId),
+			),
+		)
+		.run();
+	return changesOf(result);
+}
+
+export function countEntriesForTurnKind(
+	tx: TxScope,
+	sessionId: string,
+	turnId: string,
+	kind: EntryKind,
+): number {
+	const row = tx.db
+		.select({ count: sql<number>`COUNT(*)` })
+		.from(sessionEntry)
+		.where(
+			and(
+				eq(sessionEntry.sessionId, sessionId),
+				eq(sessionEntry.turnId, turnId),
+				eq(sessionEntry.kind, kind),
+			),
+		)
+		.get();
+	return row?.count ?? 0;
+}
+
 export function findLatestEntryAt(tx: TxScope, sessionId: string): string | null {
 	const row = tx.db
 		.select({ createdAt: sql<string>`MAX(created_at)` })

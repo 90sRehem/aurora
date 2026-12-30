@@ -4,6 +4,7 @@ import type {
 	ConfigView,
 	Entry,
 	MessageReceipt,
+	ModelInfo,
 	Project,
 	Session,
 	Turn,
@@ -11,10 +12,28 @@ import type {
 import type { StoredUiState } from "../../../shared/state-file";
 import type { CenterTab, FocusPane, RightTab, ShellMode } from "./types-enums";
 
+export type ModelPickerState = {
+	readonly models: readonly ModelInfo[];
+	readonly selectedModel: number;
+	readonly selectedThinking: number;
+	readonly selectedPermission: "ask" | "auto";
+	readonly loading: boolean;
+	readonly error: string | null;
+};
+
+export type HandoffSwitchState = {
+	readonly requestId: string;
+	readonly fromSessionId: string;
+	readonly fromTitle: string;
+	readonly newSessionId: string;
+	readonly draft: string;
+};
+
 export type CockpitOverlay =
 	| { readonly kind: "none" }
 	| { readonly kind: "leader" }
 	| { readonly kind: "next" }
+	| { readonly kind: "model_picker"; readonly picker: ModelPickerState }
 	| {
 			readonly kind: "palette";
 			readonly query: string;
@@ -152,6 +171,8 @@ export type CockpitState = {
 	readonly editor: EditorViewState;
 	readonly editorScope: "projects_root" | "project" | "session" | null;
 	readonly editorId: string | null;
+	readonly focusedCardSeq: number | null;
+	readonly handoffSwitch: HandoffSwitchState | null;
 	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;
@@ -178,7 +199,10 @@ export type CockpitActions = {
 	readonly openOverlay: (overlay: CockpitOverlay) => void;
 	readonly closeOverlay: () => void;
 	readonly setStatusMessage: (message: string | null) => void;
-	readonly handleSessionEvent: (event: { readonly event: string; readonly data: unknown }) => void;
+	readonly triggerHandoff: () => void;
+	readonly openModelPicker: () => void;
+	readonly toggleSmartZone: () => void;
+	readonly handleSessionEvent: (event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => void;
 	readonly handleDaemonEvent: (event: { readonly event: string; readonly data: unknown }) => void;
 	readonly handleApprovalEvent: (event: { readonly event: string; readonly data: unknown }) => void;
 	readonly onQuit: () => void;

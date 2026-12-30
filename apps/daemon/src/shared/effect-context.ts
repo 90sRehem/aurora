@@ -29,6 +29,7 @@ export type EffectEligibilityQuery = {
 
 export type EffectEligibility = {
 	isEligible(query: EffectEligibilityQuery): boolean;
+	ineligibilityReason?(query: EffectEligibilityQuery): string | null;
 };
 
 export type OperationCapability = EffectCapability | "none";

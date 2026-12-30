@@ -2,10 +2,12 @@ export type SseEvent = {
 	readonly event: string;
 	readonly data: unknown;
 	readonly rawData: string;
+	readonly replay?: boolean;
 };
 
 export function parseSseBlock(block: string): SseEvent | null {
 	let event = "message";
+	let replay = false;
 	const dataLines: string[] = [];
 	for (const line of block.split(/\r?\n/)) {
 		if (line === "" || line.startsWith(":")) {
@@ -13,6 +15,10 @@ export function parseSseBlock(block: string): SseEvent | null {
 		}
 		if (line.startsWith("event:")) {
 			event = line.slice("event:".length).trim();
+			continue;
+		}
+		if (line.startsWith("x-replay:")) {
+			replay = line.slice("x-replay:".length).trim() === "1";
 			continue;
 		}
 		if (line.startsWith("data:")) {
@@ -30,7 +36,7 @@ export function parseSseBlock(block: string): SseEvent | null {
 	} catch {
 		data = rawData;
 	}
-	return { event, data, rawData };
+	return replay ? { event, data, rawData, replay: true } : { event, data, rawData };
 }
 
 export async function readSseStream(

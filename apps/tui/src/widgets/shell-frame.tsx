@@ -3,7 +3,7 @@ import type { CockpitController } from "../features/cockpit";
 import { focusedBorderColor, panelBackground, paletteOf } from "../shared";
 import { CenterPane } from "./center-pane";
 import { LeftSidebar } from "./left-sidebar";
-import { ConfirmOverlay, FormOverlay, LeaderOverlay, PaletteOverlay } from "./overlays";
+import { ConfirmOverlay, FormOverlay, LeaderOverlay, ModelPickerOverlay, PaletteOverlay } from "./overlays";
 import { RightPane } from "./right-pane";
 import { StatusBar } from "./status-bar";
 import { TopBar } from "./top-bar";
@@ -244,6 +244,12 @@ export function ShellFrame(props: ShellFrameProps) {
 				width={controller.width}
 			/>
 			<PaletteOverlay
+				controller={controller}
+				palette={palette}
+				width={controller.width}
+				height={controller.height}
+			/>
+			<ModelPickerOverlay
 				controller={controller}
 				palette={palette}
 				width={controller.width}

@@ -68,6 +68,64 @@ function entryGlyph(entry: Entry): string {
 	return "·";
 }
 
+function isRecordPayload(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function smartZoneSegments(percent: number): readonly string[] {
+	const width = 20;
+	const clamped = Math.max(0, Math.min(100, percent));
+	const filled = Math.floor((clamped * width) / 100);
+	const total = Array.from({ length: width }, (_unused, index) => (index < filled ? "█" : "░"));
+	return [total.slice(0, 8).join(""), total.slice(8, 14).join(""), total.slice(14, 20).join("")];
+}
+
+function smartZoneColor(palette: ThemePalette, zone: "smart" | "warm" | "dumb"): string {
+	if (zone === "smart") return palette.success;
+	if (zone === "warm") return palette.warning;
+	return palette.error;
+}
+
+function SmartZone(props: {
+	readonly palette: ThemePalette;
+	readonly bg: string | undefined;
+	readonly session: { readonly context: { readonly tokens: number; readonly window: number; readonly percent: number; readonly zone: "smart" | "warm" | "dumb" } | null } | null;
+	readonly collapsed: boolean;
+}) {
+	const palette = props.palette;
+	const bg = props.bg;
+	const context = props.session?.context ?? null;
+	if (context === null) {
+		return (
+			<text fg={palette.fgDim} bg={bg} wrapMode="none">
+				{"🧠 —"}
+			</text>
+		);
+	}
+	const icon = context.zone === "smart" ? "🧠" : context.zone === "warm" ? "⚠️" : "🧟";
+	const zoneColor = smartZoneColor(palette, context.zone);
+	if (props.collapsed) {
+		return (
+			<text fg={zoneColor} bg={bg} wrapMode="none">
+				{icon}
+			</text>
+		);
+	}
+	const [first, second, third] = smartZoneSegments(context.percent);
+	return (
+		<box flexDirection="row" backgroundColor={bg} flexShrink={0}>
+			<text fg={palette.success} bg={bg} wrapMode="none">{first ?? ""}</text>
+			<text fg={palette.fgDim} bg={bg} wrapMode="none">{"│"}</text>
+			<text fg={palette.warning} bg={bg} wrapMode="none">{second ?? ""}</text>
+			<text fg={palette.fgDim} bg={bg} wrapMode="none">{"│"}</text>
+			<text fg={palette.error} bg={bg} wrapMode="none">{third ?? ""}</text>
+			<text fg={zoneColor} bg={bg} wrapMode="none">
+				{` ${icon} ${context.zone} ${Math.max(0, 100 - context.percent)}% left`}
+			</text>
+		</box>
+	);
+}
+
 function EditorPreview(props: {
 	readonly controller: CockpitController;
 	readonly palette: ThemePalette;
@@ -186,6 +244,49 @@ export function CenterPane(props: CenterPaneProps) {
 				stickyStart="bottom"
 			>
 				{state.entries.map((entry) => {
+					if (entry.kind === "run_yourself") {
+						const payload = (isRecordPayload(entry.payload) ? entry.payload : {}) as Record<string, unknown>;
+						const command = typeof payload.command === "string" ? payload.command : "";
+						const explanation =
+							typeof payload.explanation === "string" ? payload.explanation : "";
+						const focused = state.focusedCardSeq === entry.seq;
+						return (
+							<box key={`entry-${entry.seq}`} flexDirection="column" backgroundColor={bg} flexShrink={0}>
+								<text
+									fg={focused ? palette.accent : palette.fg}
+									bg={bg}
+									wrapMode="none"
+									truncate
+								>
+									{"Execute você mesmo  [y] copiar · [e] executar"}
+								</text>
+								{explanation !== "" ? (
+									<text fg={palette.fgMuted} bg={bg} wrapMode="word">
+										{sanitizeDisplay(explanation)}
+									</text>
+								) : null}
+								<text fg={palette.fg} bg={bg} wrapMode="none" truncate>
+									{`$ ${sanitizeDisplay(command)}`}
+								</text>
+							</box>
+						);
+					}
+					if (entry.kind === "notice" && isRecordPayload(entry.payload)) {
+						const payload = entry.payload as Record<string, unknown>;
+						if (payload.code === "handoff_to") {
+							const targetId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+							const targetSession = state.sessions.find((candidate) => candidate.id === targetId);
+							const targetTitle =
+								targetSession === undefined || targetSession.title === ""
+									? "Nova sessão"
+									: targetSession.title;
+							return (
+								<text key={`entry-${entry.seq}`} fg={palette.accent} bg={bg} wrapMode="none" truncate>
+									{`→ sessão ${sanitizeDisplay(targetTitle)}`}
+								</text>
+							);
+						}
+					}
 					if (entry.kind === "diff_card") {
 						const card = diffCardOf(entry);
 						const expanded = state.expandedDiffSeqs.includes(entry.seq);
@@ -256,6 +357,54 @@ export function CenterPane(props: CenterPaneProps) {
 						controller.actions.setDraft(controller.composerRef.current?.plainText ?? "");
 					}}
 				/>
+				<box flexDirection="column" backgroundColor={bg} flexShrink={0}>
+					<box flexDirection="row" backgroundColor={bg} flexShrink={0}>
+						<SmartZone
+							palette={palette}
+							bg={bg}
+							session={state.sessions.find((session) => session.id === state.activeSessionId) ?? null}
+							collapsed={props.layout.smartZone === "icon"}
+						/>
+						{(() => {
+							const active =
+								state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+							const zone = active?.context?.zone ?? null;
+							if (zone !== "warm" && zone !== "dumb") return null;
+							return (
+								<text
+									fg={zone === "warm" ? palette.warning : palette.error}
+									bg={bg}
+									wrapMode="none"
+								>
+									{"  ↻ [H] Handoff"}
+								</text>
+							);
+						})()}
+						{(() => {
+							const queued = state.turns.filter((turn) => turn.status === "queued").length;
+							if (queued === 0) return null;
+							return (
+								<text fg={palette.warning} bg={bg} wrapMode="none">
+									{`  fila: ${queued}`}
+								</text>
+							);
+						})()}
+						<box flexGrow={1} backgroundColor={bg} />
+					</box>
+					<box flexDirection="row" backgroundColor={bg} flexShrink={0}>
+						<box flexGrow={1} backgroundColor={bg} />
+						{(() => {
+							const active =
+								state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+							if (active === null) return null;
+							return (
+								<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+									{`${active.permissionMode} · ${active.modelRef} · ${active.thinkingLevel}`}
+								</text>
+							);
+						})()}
+					</box>
+				</box>
 				<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
 					{"Alt+Enter nova linha · Enter envia"}
 				</text>

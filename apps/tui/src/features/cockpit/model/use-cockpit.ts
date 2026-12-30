@@ -232,6 +232,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function latestCardSeq(entries: readonly Entry[]): number | null {
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index];
+		if (entry === undefined) continue;
+		if (entry.kind === "diff_card" || entry.kind === "run_yourself") return entry.seq;
+	}
+	return null;
+}
+
+function handoffSummaryOf(
+	entries: readonly Entry[],
+	fromSessionId: string | null,
+): string | null {
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index];
+		if (entry === undefined || entry.kind !== "notice") continue;
+		if (!isRecord(entry.payload)) continue;
+		const payload = entry.payload as Record<string, unknown>;
+		if (payload.code !== "handoff_summary") continue;
+		if (
+			fromSessionId !== null &&
+			typeof payload.fromSessionId === "string" &&
+			payload.fromSessionId !== fromSessionId
+		) {
+			continue;
+		}
+		const summary = typeof payload.summary === "string" ? payload.summary : null;
+		if (summary !== null) return summary;
+	}
+	return null;
+}
+
+function handoffDraftText(title: string, summary: string, draft: string): string {
+	const header = `Contexto da sessão anterior (${title}):\n${summary}`;
+	return draft === "" ? header : `${header}\n${draft}`;
+}
+
 const INSERT_ACTIONS: ReadonlySet<string> = new Set([
 	"send",
 	"newline",
@@ -353,6 +390,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		},
 		editorScope: null,
 		editorId: null,
+		focusedCardSeq: null,
+		handoffSwitch: null,
 		turnSettleVersion: 0,
 		focusedApprovalId: null,
 		approvalNotice: null,
@@ -379,6 +418,13 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const approvalArmAtRef = useRef(0);
 	const lastResolveAtRef = useRef(0);
 	const focusBeforeApprovalRef = useRef<FocusPane>("chat");
+	const pendingHandoffRef = useRef<{
+		readonly requestId: string;
+		readonly sessionId: string;
+		readonly fromTitle: string;
+		readonly draft: string;
+	} | null>(null);
+	const focusedCardArmAtRef = useRef(0);
 	const editorDepsRef = useRef({
 		spawnProcess,
 		processRef,
@@ -429,7 +475,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const applySessionEvent = useCallback(
-		(sessionId: string, event: { readonly event: string; readonly data: unknown }) => {
+		(sessionId: string, event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			const data = event.data;
 			if (event.event === "resync" && isRecord(data)) {
 				const session = isRecord(data.session) ? (data.session as unknown as Session) : null;
@@ -441,22 +487,110 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 							text: typeof data.fragment.text === "string" ? data.fragment.text : "",
 						}
 					: null;
-				setState((current) => ({
-					...current,
-					sessions: session === null ? current.sessions : replaceSession(current.sessions, session),
-					entries: [...entries].toSorted((left, right) => left.seq - right.seq),
-					turns,
-					fragment: fragmentValue,
-					lastSeq:
-						typeof data.headSeq === "number" && Number.isFinite(data.headSeq)
-							? data.headSeq
-							: current.lastSeq,
-					activeSessionId: current.activeSessionId === sessionId ? sessionId : current.activeSessionId,
-				}));
+				focusedCardArmAtRef.current = now() + 400;
+				setState((current) => {
+					const switchState = current.handoffSwitch;
+					let nextDraft = current.draft;
+					let nextComposerRevision = current.composerRevision;
+					let nextHandoffSwitch = current.handoffSwitch;
+					if (switchState !== null && switchState.newSessionId === sessionId) {
+						const summary = handoffSummaryOf(entries, switchState.fromSessionId);
+						if (summary !== null) {
+							nextDraft = handoffDraftText(
+								switchState.fromTitle,
+								summary,
+								switchState.draft,
+							);
+							nextComposerRevision = current.composerRevision + 1;
+							nextHandoffSwitch = null;
+						}
+					}
+					return {
+						...current,
+						sessions: session === null ? current.sessions : replaceSession(current.sessions, session),
+						entries: [...entries].toSorted((left, right) => left.seq - right.seq),
+						turns,
+						fragment: fragmentValue,
+						lastSeq:
+							typeof data.headSeq === "number" && Number.isFinite(data.headSeq)
+								? data.headSeq
+								: current.lastSeq,
+						activeSessionId: current.activeSessionId === sessionId ? sessionId : current.activeSessionId,
+						focusedCardSeq: latestCardSeq(entries),
+						draft: nextDraft,
+						composerRevision: nextComposerRevision,
+						handoffSwitch: nextHandoffSwitch,
+					};
+				});
 				return;
 			}
 			if (event.event === "entry" && isRecord(data)) {
 				const entry = data as unknown as Entry;
+				const payload = (isRecord(entry.payload) ? entry.payload : {}) as Record<string, unknown>;
+				const pending = pendingHandoffRef.current;
+				const activeNow = stateRef.current;
+				if (
+					entry.kind === "notice" &&
+					payload.code === "handoff_to" &&
+					event.replay !== true &&
+					pending !== null &&
+					payload.requestId === pending.requestId &&
+					pending.sessionId === sessionId &&
+					activeNow.activeSessionId === sessionId &&
+					typeof payload.sessionId === "string" &&
+					payload.sessionId !== ""
+				) {
+					const newSessionId = payload.sessionId;
+					const unsentDraft = composerRef.current?.plainText ?? activeNow.draft;
+					pendingHandoffRef.current = null;
+					setState((current) => ({
+						...current,
+						activeSessionId: newSessionId,
+						activeProjectId:
+							current.sessions.find((candidate) => candidate.id === sessionId)?.projectId ??
+							current.activeProjectId,
+						entries: [],
+						turns: [],
+						fragment: null,
+						lastSeq: 0,
+						centerTab: "chat",
+						focus: "chat",
+						mode: "INSERT",
+						overlay: { kind: "none" },
+						focusedCardSeq: null,
+						handoffSwitch: {
+							requestId: pending.requestId,
+							fromSessionId: sessionId,
+							fromTitle: pending.fromTitle,
+							newSessionId,
+							draft: unsentDraft,
+						},
+						stored: {
+							...current.stored,
+							activeSessionId: newSessionId,
+							center: { ...current.stored.center, tab: "chat" },
+						},
+					}));
+					void clientRef.current
+						.getSessions()
+						.then((sessions) => {
+							setState((current) => ({
+								...current,
+								sessions: sessions.some((candidate) => candidate.id === current.activeSessionId)
+									? sessions
+									: current.sessions,
+								activeProjectId:
+									sessions.find((candidate) => candidate.id === current.activeSessionId)
+										?.projectId ?? current.activeProjectId,
+							}));
+							return undefined;
+						})
+						.catch(() => undefined);
+					return;
+				}
+				if (entry.kind === "run_yourself") {
+					focusedCardArmAtRef.current = now() + 400;
+				}
 				setState((current) => {
 					const nextFragment =
 						current.fragment !== null &&
@@ -466,12 +600,37 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						!entry.partial
 							? null
 							: current.fragment;
-					return {
+					let next = {
 						...current,
 						entries: replaceEntry(current.entries, entry),
 						fragment: nextFragment,
 						lastSeq: Math.max(current.lastSeq, entry.seq),
 					};
+					if (entry.kind === "diff_card" || entry.kind === "run_yourself") {
+						next = { ...next, focusedCardSeq: entry.seq };
+					}
+					const switchState = current.handoffSwitch;
+					if (
+						entry.kind === "notice" &&
+						payload.code === "handoff_summary" &&
+						switchState !== null &&
+						switchState.newSessionId === sessionId &&
+						(typeof payload.fromSessionId !== "string" ||
+							payload.fromSessionId === switchState.fromSessionId) &&
+						typeof payload.summary === "string"
+					) {
+						next = {
+							...next,
+							draft: handoffDraftText(
+								switchState.fromTitle,
+								payload.summary,
+								switchState.draft,
+							),
+							composerRevision: current.composerRevision + 1,
+							handoffSwitch: null,
+						};
+					}
+					return next;
 				});
 				return;
 			}
@@ -511,7 +670,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const applyDaemonEvent = useCallback(
-		(event: { readonly event: string; readonly data: unknown }) => {
+		(event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			const data = event.data;
 			if (event.event === "snapshot" && isRecord(data)) {
 				const config = isRecord(data.config) ? (data.config as unknown as ConfigView) : null;
@@ -565,7 +724,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const applyApprovalEvent = useCallback(
-		(event: { readonly event: string; readonly data: unknown }) => {
+		(event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			const data = event.data;
 			if (event.event === "snapshot" && isRecord(data)) {
 				const approvals = Array.isArray(data.approvals) ? data.approvals : [];
@@ -622,7 +781,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const handleSessionEvent = useCallback(
-		(event: { readonly event: string; readonly data: unknown }) => {
+		(event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			const sessionId = stateRef.current.activeSessionId;
 			if (sessionId !== null) {
 				applySessionEvent(sessionId, event);
@@ -632,14 +791,14 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const handleDaemonEvent = useCallback(
-		(event: { readonly event: string; readonly data: unknown }) => {
+		(event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			applyDaemonEvent(event);
 		},
 		[applyDaemonEvent],
 	);
 
 	const handleApprovalEvent = useCallback(
-		(event: { readonly event: string; readonly data: unknown }) => {
+		(event: { readonly event: string; readonly data: unknown; readonly replay?: boolean }) => {
 			applyApprovalEvent(event);
 		},
 		[applyApprovalEvent],
@@ -1153,22 +1312,44 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					activeProjectId: created.projectId,
 				}));
 			}
-			const receipt = await client.sendMessage(sessionId, {
+			const sentSessionId: string = sessionId;
+			const receipt = await client.sendMessage(sentSessionId, {
 				requestId: requestId("msg"),
 				content,
 			});
-			setState((prev) => ({
-				...prev,
-				activeSessionId: sessionId,
-				draft: "",
-				composerRevision: prev.composerRevision + 1,
-				sessions: prev.sessions.map((session) =>
-					session.id === sessionId
-						? { ...session, activeTurnId: session.activeTurnId ?? receipt.turnId }
-						: session,
-				),
-				statusMessage: null,
-			}));
+			setState((prev) => {
+				const session = prev.sessions.find((candidate) => candidate.id === sentSessionId);
+				const queuedTurn: Turn | null =
+					receipt.acceptedStatus === "queued"
+						? {
+								id: receipt.turnId,
+								sessionId: sentSessionId,
+								status: "queued",
+								modelRef: session?.modelRef ?? "",
+								thinkingLevel: session?.thinkingLevel ?? "high",
+								providerCalls: 0,
+								errorReason: null,
+								usage: null,
+								rev: 0,
+								createdAt: new Date(now()).toISOString(),
+								startedAt: null,
+								finishedAt: null,
+						  }
+						: null;
+				return {
+					...prev,
+					activeSessionId: sentSessionId,
+					draft: "",
+					composerRevision: prev.composerRevision + 1,
+					sessions: prev.sessions.map((candidate) =>
+						candidate.id === sentSessionId
+							? { ...candidate, activeTurnId: candidate.activeTurnId ?? receipt.turnId }
+							: candidate,
+					),
+					turns: queuedTurn === null ? prev.turns : replaceTurn(prev.turns, queuedTurn),
+					statusMessage: null,
+				};
+			});
 		} catch (error) {
 			const code = sanitizeDisplay(errorCodeOf(error));
 			const disconnected = error instanceof ApiRequestError && error.status === 0;
@@ -1178,7 +1359,40 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				statusMessage: disconnected ? "sem conexão - mensagem não enviada" : `erro: ${code}`,
 			}));
 		}
-	}, [client, initialCwd, setStatusMessage]);
+	}, [client, initialCwd, now, setStatusMessage]);
+
+	const steerDraft = useCallback(async () => {
+		const current = stateRef.current;
+		const content = composerRef.current?.plainText ?? current.draft;
+		if (content.trim() === "") {
+			return;
+		}
+		const active = current.sessions.find((session) => session.id === current.activeSessionId);
+		if (active === undefined || active.activeTurnId === null) {
+			setStatusMessage("nada em execução para direcionar");
+			return;
+		}
+		try {
+			await client.sendMessage(active.id, {
+				requestId: requestId("str"),
+				content,
+				mode: "steer",
+				turnId: active.activeTurnId,
+			});
+			setState((prev) => ({
+				...prev,
+				draft: "",
+				composerRevision: prev.composerRevision + 1,
+				statusMessage: null,
+			}));
+		} catch (error) {
+			if (error instanceof ApiRequestError && error.code === "turn_not_running") {
+				setStatusMessage("nada em execução para direcionar");
+				return;
+			}
+			setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+		}
+	}, [client, setStatusMessage]);
 
 	const abortActive = useCallback(async () => {
 		const current = stateRef.current;
@@ -1315,6 +1529,211 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
 		}
 	}, [client, setStatusMessage]);
+
+	const toggleSmartZone = useCallback(() => {
+		setStored((stored) => ({
+			...stored,
+			smartZoneCollapsed: !stored.smartZoneCollapsed,
+		}));
+	}, [setStored]);
+
+	const triggerHandoff = useCallback(() => {
+		const current = stateRef.current;
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		if (active === null) {
+			setStatusMessage("nenhuma sessão ativa");
+			return;
+		}
+		if (client.handoffSession === undefined) {
+			setStatusMessage("handoff indisponível");
+			return;
+		}
+		const req = requestId("hnd");
+		pendingHandoffRef.current = {
+			requestId: req,
+			sessionId: active.id,
+			fromTitle: active.title === "" ? "Nova sessão" : active.title,
+			draft: composerRef.current?.plainText ?? current.draft,
+		};
+		void client
+			.handoffSession(active.id, { requestId: req })
+			.then(() => {
+				setStatusMessage(null);
+				return undefined;
+			})
+			.catch((error: unknown) => {
+				pendingHandoffRef.current = null;
+				const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+				setStatusMessage(`erro: ${sanitizeDisplay(code)}`);
+			});
+	}, [client, setStatusMessage]);
+
+	const openModelPicker = useCallback(() => {
+		const current = stateRef.current;
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		const thinkingIndex =
+			active?.thinkingLevel === "low" ? 0 : active?.thinkingLevel === "medium" ? 1 : 2;
+		setState((prev) => ({
+			...prev,
+			overlay: {
+				kind: "model_picker",
+				picker: {
+					models: [],
+					selectedModel: 0,
+					selectedThinking: thinkingIndex,
+					selectedPermission: active?.permissionMode === "auto" ? "auto" : "ask",
+					loading: true,
+					error: null,
+				},
+			},
+			statusMessage: null,
+		}));
+		if (client.getModels === undefined) {
+			setState((prev) =>
+				prev.overlay.kind !== "model_picker"
+					? prev
+					: {
+							...prev,
+							overlay: {
+								kind: "model_picker",
+								picker: { ...prev.overlay.picker, loading: false, error: "modelos indisponíveis" },
+							},
+						},
+			);
+			return;
+		}
+		void client
+			.getModels()
+			.then((response) => {
+				const models = [...response.models].toSorted(
+					(left, right) => Number(right.available) - Number(left.available),
+				);
+				setState((prev) => {
+					if (prev.overlay.kind !== "model_picker") return prev;
+					const picker = prev.overlay.picker;
+					const foundIndex = models.findIndex((model) => model.ref === active?.modelRef);
+					const selectedModel = foundIndex >= 0 ? foundIndex : 0;
+					const chosen = models[selectedModel];
+					let selectedThinking = picker.selectedThinking;
+					if (chosen !== undefined && chosen.thinkingLevels.length > 0) {
+						const currentLevel =
+							active?.thinkingLevel === "off" ? "high" : active?.thinkingLevel;
+						const levelIndex =
+							currentLevel === undefined ? -1 : chosen.thinkingLevels.indexOf(currentLevel);
+						selectedThinking =
+							levelIndex >= 0
+								? levelIndex
+								: Math.min(picker.selectedThinking, chosen.thinkingLevels.length - 1);
+					}
+					return {
+						...prev,
+						overlay: {
+							kind: "model_picker",
+							picker: { ...picker, models, selectedModel, selectedThinking, loading: false },
+						},
+					};
+				});
+				return undefined;
+			})
+			.catch((error: unknown) => {
+				setState((prev) =>
+					prev.overlay.kind !== "model_picker"
+						? prev
+						: {
+								...prev,
+								overlay: {
+									kind: "model_picker",
+									picker: {
+										...prev.overlay.picker,
+										loading: false,
+										error: sanitizeDisplay(errorCodeOf(error)),
+									},
+								},
+							},
+				);
+			});
+	}, [client]);
+
+	const settleModelPicker = useCallback(async () => {
+		const current = stateRef.current;
+		if (current.overlay.kind !== "model_picker") return;
+		const picker = current.overlay.picker;
+		const model = picker.models[picker.selectedModel];
+		if (model === undefined) return;
+		const thinkingLevel = model.thinkingLevels[picker.selectedThinking] ?? "high";
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		try {
+			if (active !== null) {
+				const updated = await client.updateSession(active.id, {
+					modelRef: model.ref,
+					thinkingLevel,
+					permissionMode: picker.selectedPermission,
+				});
+				setState((prev) => ({
+					...prev,
+					sessions: replaceSession(prev.sessions, updated),
+					overlay: { kind: "none" },
+					statusMessage: null,
+				}));
+				return;
+			}
+			setState((prev) => ({ ...prev, overlay: { kind: "none" } }));
+		} catch (error) {
+			const message = sanitizeDisplay(errorCodeOf(error));
+			setState((prev) =>
+				prev.overlay.kind !== "model_picker"
+					? prev
+					: {
+							...prev,
+							overlay: {
+								kind: "model_picker",
+								picker: { ...prev.overlay.picker, error: message },
+							},
+						},
+			);
+		}
+	}, [client]);
+
+	const openHandoffLink = useCallback((sessionId: string) => {
+		setState((current) => {
+			const session = current.sessions.find((candidate) => candidate.id === sessionId);
+			const activeProjectId = session?.projectId ?? current.activeProjectId;
+			if (current.activeSessionId === sessionId) {
+				return {
+					...current,
+					centerTab: "chat",
+					focus: "chat",
+					mode: "INSERT",
+					stored: {
+						...current.stored,
+						activeSessionId: sessionId,
+						center: { ...current.stored.center, tab: "chat" },
+					},
+				};
+			}
+			return {
+				...current,
+				activeSessionId: sessionId,
+				activeProjectId,
+				entries: [],
+				turns: [],
+				fragment: null,
+				lastSeq: 0,
+				centerTab: "chat",
+				focus: "chat",
+				mode: "INSERT",
+				overlay: { kind: "none" },
+				stored: {
+					...current.stored,
+					activeSessionId: sessionId,
+					center: { ...current.stored.center, tab: "chat" },
+				},
+			};
+		});
+	}, []);
 
 	const adjustSidebar = useCallback(
 		(delta: number) => {
@@ -2578,16 +2997,15 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					}));
 					return;
 				case "select_model":
-					setStatusMessage("modelo: em breve");
-					patch((current) => ({ ...current, overlay: { kind: "none" } }));
+					openModelPicker();
 					return;
 				case "toggle_terminal":
 					setStatusMessage("terminal da worktree: em breve");
 					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 					return;
 				case "handoff":
-					setStatusMessage("handoff indisponível");
 					patch((current) => ({ ...current, overlay: { kind: "none" } }));
+					triggerHandoff();
 					return;
 				case "next_attention":
 					jumpNextAttention();
@@ -2608,12 +3026,14 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			focusApprovals,
 			jumpNextAttention,
 			openBoard,
+			openModelPicker,
 			openPalette,
 			openRightPane,
 			patch,
 			setStatusMessage,
 			setStored,
 			toggleRightSidebar,
+			triggerHandoff,
 		],
 	);
 
@@ -2650,7 +3070,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					composerRef.current?.insertText("\n");
 					return;
 				case "steer":
-					setStatusMessage("nada em execução para direcionar");
+					void steerDraft();
+					return;
+				case "handoff":
+					triggerHandoff();
 					return;
 				case "focus_approvals":
 					focusApprovals();
@@ -2751,7 +3174,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					openPalette();
 					return;
 				case "select_model":
-					setStatusMessage("modelo: em breve");
+					openModelPicker();
 					return;
 				case "toggle_terminal":
 					setStatusMessage("terminal da worktree: em breve");
@@ -2827,6 +3250,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			launchEditor,
 			openApprovalNote,
 			openApprovalSource,
+			openModelPicker,
 			openNewSessionForm,
 			openPalette,
 			openRegisterProjectForm,
@@ -2834,6 +3258,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			quit,
 			runLeaderAction,
 			sendApprovalResolution,
+			steerDraft,
+			triggerHandoff,
 			requestDiscardWorktree,
 			requestReleaseDiscardIgnored,
 			requestReleaseWorktree,
@@ -3185,6 +3611,81 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			}
 			return;
 		}
+		if (current.overlay.kind === "model_picker") {
+			key.preventDefault();
+			key.stopPropagation();
+			const picker = current.overlay.picker;
+			if (key.name === "escape") {
+				closeOverlay();
+				return;
+			}
+			if (key.name === "enter" || key.name === "return") {
+				void settleModelPicker();
+				return;
+			}
+			const chosen = picker.models[picker.selectedModel];
+			if (key.name === "up" || key.name === "down") {
+				if (picker.models.length === 0) return;
+				const delta = key.name === "up" ? -1 : 1;
+				const selectedModel =
+					(((picker.selectedModel + delta) % picker.models.length) + picker.models.length) %
+					picker.models.length;
+				const model = picker.models[selectedModel];
+				const selectedThinking =
+					model === undefined || model.thinkingLevels.length === 0
+						? 0
+						: Math.min(picker.selectedThinking, model.thinkingLevels.length - 1);
+				setState((prev) =>
+					prev.overlay.kind !== "model_picker"
+						? prev
+						: {
+								...prev,
+								overlay: {
+									kind: "model_picker",
+									picker: { ...picker, selectedModel, selectedThinking },
+								},
+							},
+				);
+				return;
+			}
+			if (key.name === "left" || key.name === "right") {
+				if (chosen === undefined || chosen.thinkingLevels.length === 0) return;
+				const delta = key.name === "left" ? -1 : 1;
+				const count = chosen.thinkingLevels.length;
+				const selectedThinking = (((picker.selectedThinking + delta) % count) + count) % count;
+				setState((prev) =>
+					prev.overlay.kind !== "model_picker"
+						? prev
+						: {
+								...prev,
+								overlay: {
+									kind: "model_picker",
+									picker: { ...picker, selectedThinking },
+								},
+							},
+				);
+				return;
+			}
+			if (key.name === "tab" || key.name === "space") {
+				setState((prev) =>
+					prev.overlay.kind !== "model_picker"
+						? prev
+						: {
+								...prev,
+								overlay: {
+									kind: "model_picker",
+									picker: {
+										...picker,
+										selectedPermission:
+											picker.selectedPermission === "ask" ? "auto" : "ask",
+									},
+								},
+							},
+				);
+				return;
+			}
+			return;
+		}
 		if (current.overlay.kind === "palette") {
 			key.preventDefault();
 			key.stopPropagation();
@@ -3395,36 +3896,58 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				return;
 			}
 		}
-		const latestDiffCard = current.entries
-			.toReversed()
-			.find((entry) => entry.kind === "diff_card");
-		if (current.focus === "chat" && current.mode === "NORMAL" && latestDiffCard !== undefined) {
-			if (key.name === "enter" || key.name === "return") {
+		const focusedEntry =
+			current.focusedCardSeq === null
+				? undefined
+				: current.entries.find((entry) => entry.seq === current.focusedCardSeq);
+		const chatCardOf = (entry: Entry): boolean => {
+			if (entry.kind === "diff_card" || entry.kind === "run_yourself") return true;
+			if (entry.kind !== "notice" || !isRecord(entry.payload)) return false;
+			return (entry.payload as Record<string, unknown>).code === "handoff_to";
+		};
+		const cardEntry =
+			focusedEntry !== undefined && chatCardOf(focusedEntry)
+				? focusedEntry
+				: current.entries.toReversed().find(chatCardOf);
+		if (current.focus === "chat" && current.mode === "NORMAL" && cardEntry !== undefined) {
+			const payload = (isRecord(cardEntry.payload) ? cardEntry.payload : {}) as Record<string, unknown>;
+			const isHandoffLink = cardEntry.kind === "notice" && payload.code === "handoff_to";
+			if (isHandoffLink && (key.name === "enter" || key.name === "return")) {
 				key.preventDefault();
 				key.stopPropagation();
-				toggleDiffCard(latestDiffCard.seq);
-				return;
-			}
-			if (key.name === "o") {
-				key.preventDefault();
-				key.stopPropagation();
-				openRightPane("diff", "diff");
-				return;
-			}
-			if (key.name === "e") {
-				key.preventDefault();
-				key.stopPropagation();
-				const payload = latestDiffCard.payload as { readonly diff?: unknown };
-				const diffText = typeof payload.diff === "string" ? payload.diff : "";
-				const match = /^\+\+\+ b\/(.+)$/m.exec(diffText);
-				const firstPath = match?.[1]?.trim() ?? "";
-				if (firstPath !== "" && current.activeSessionId !== null) {
-					void openEditorFile(firstPath, {
-						scope: "session",
-						id: current.activeSessionId,
-					});
+				if (typeof payload.sessionId === "string" && payload.sessionId !== "") {
+					openHandoffLink(payload.sessionId);
 				}
 				return;
+			}
+			if (cardEntry.kind === "diff_card") {
+				if (key.name === "enter" || key.name === "return") {
+					key.preventDefault();
+					key.stopPropagation();
+					toggleDiffCard(cardEntry.seq);
+					return;
+				}
+				if (key.name === "o") {
+					key.preventDefault();
+					key.stopPropagation();
+					openRightPane("diff", "diff");
+					return;
+				}
+				if (key.name === "e") {
+					key.preventDefault();
+					key.stopPropagation();
+					const diffPayload = cardEntry.payload as { readonly diff?: unknown };
+					const diffText = typeof diffPayload.diff === "string" ? diffPayload.diff : "";
+					const match = /^\+\+\+ b\/(.+)$/m.exec(diffText);
+					const firstPath = match?.[1]?.trim() ?? "";
+					if (firstPath !== "" && current.activeSessionId !== null) {
+						void openEditorFile(firstPath, {
+							scope: "session",
+							id: current.activeSessionId,
+						});
+					}
+					return;
+				}
 			}
 		}
 		if (key.name === "space" && chord === "space") {
@@ -3634,6 +4157,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		openOverlay,
 		closeOverlay,
 		setStatusMessage,
+		triggerHandoff,
+		openModelPicker,
+		toggleSmartZone,
 		handleSessionEvent,
 		handleDaemonEvent,
 		handleApprovalEvent,

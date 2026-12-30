@@ -3,6 +3,7 @@ import type {
 	ConfigView,
 	HealthResponse,
 	MessageReceipt,
+	ModelInfo,
 	Project,
 	Session,
 	ThinkingLevel,
@@ -110,6 +111,8 @@ export type AuroraClient = {
 	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
 	getSessionRoot(sessionId: string): Promise<{ readonly root: { readonly kind: string; readonly path: string; readonly label: string } }>;
 	getSessionDiff?(sessionId: string): Promise<DiffResponse>;
+	getModels?(): Promise<{ readonly models: readonly ModelInfo[] }>;
+	handoffSession?(sessionId: string, input: { readonly requestId: string }): Promise<{ readonly turnId: string }>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
 	releaseWorktree?(
 		id: string,
@@ -276,6 +279,16 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 			return await request<DiffResponse>(
 				"GET",
 				`/api/sessions/${encodeURIComponent(sessionId)}/diff`,
+			);
+		},
+		async getModels() {
+			return await request<{ readonly models: readonly ModelInfo[] }>("GET", "/api/models");
+		},
+		async handoffSession(sessionId, input) {
+			return await request<{ readonly turnId: string }>(
+				"POST",
+				`/api/sessions/${encodeURIComponent(sessionId)}/handoff`,
+				input,
 			);
 		},
 		async updateSession(id, input) {

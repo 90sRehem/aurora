@@ -431,6 +431,28 @@ export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
 export const SessionResponseSchema = z.strictObject({ session: SessionSchema });
 export const SessionListResponseSchema = z.strictObject({ sessions: z.array(SessionSchema) });
 
+export const HandoffRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+});
+export type HandoffRequest = z.infer<typeof HandoffRequestSchema>;
+
+export const HandoffResponseSchema = z.strictObject({ turnId: z.string().min(1) });
+export type HandoffResponse = z.infer<typeof HandoffResponseSchema>;
+
+export const ModelInfoSchema = z.strictObject({
+	ref: z.string().min(1),
+	name: z.string(),
+	provider: z.string().min(1),
+	contextWindow: z.number().int().positive(),
+	reasoning: z.boolean(),
+	thinkingLevels: z.array(z.enum(["low", "medium", "high"])),
+	available: z.boolean(),
+});
+export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+export const ModelListResponseSchema = z.strictObject({ models: z.array(ModelInfoSchema) });
+export type ModelListResponse = z.infer<typeof ModelListResponseSchema>;
+
 export const WorktreeReleaseRequestSchema = z.strictObject({
 	discardIgnored: z.boolean().optional(),
 	confirmDigest: z.string().min(1).optional(),
@@ -538,7 +560,15 @@ export const InterruptPayloadSchema = z.strictObject({
 	text: z.string(),
 	partial: z.literal(true),
 });
-export const NoticePayloadSchema = z.strictObject({ code: z.string(), text: z.string() });
+export const NoticePayloadSchema = z.strictObject({
+	code: z.string(),
+	text: z.string(),
+	reason: z.string().optional(),
+	sessionId: z.string().optional(),
+	requestId: z.string().optional(),
+	fromSessionId: z.string().optional(),
+	summary: z.string().optional(),
+});
 export const DiffCardPayloadSchema = z.strictObject({
 	title: z.string(),
 	diff: z.string(),

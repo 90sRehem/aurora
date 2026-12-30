@@ -82,6 +82,91 @@ export function PaletteOverlay(props: PaletteOverlayProps) {
 	);
 }
 
+export type ModelPickerOverlayProps = {
+	readonly controller: CockpitController;
+	readonly palette: ThemePalette;
+	readonly width: number;
+	readonly height: number;
+};
+
+export function ModelPickerOverlay(props: ModelPickerOverlayProps) {
+	const { controller, palette } = props;
+	const overlay = controller.state.overlay;
+	if (overlay.kind !== "model_picker") return null;
+	const picker = overlay.picker;
+	const bg = palette.surfaceAlt;
+	const chosen = picker.models[picker.selectedModel];
+	const width = Math.min(84, Math.max(48, props.width - 24));
+	return (
+		<box
+			position="absolute"
+			left={Math.max(1, Math.floor((props.width - width) / 2))}
+			top={4}
+			width={width}
+			height={Math.min(22, Math.max(10, props.height - 10))}
+			zIndex={65}
+			border
+			borderStyle="single"
+			borderColor={palette.accent}
+			backgroundColor={bg}
+			flexDirection="column"
+			overflow="hidden"
+		>
+			<text fg={palette.info} bg={bg} wrapMode="none" truncate>
+				{"⚡ Modelo, Thinking & Modo (Ctrl+M)"}
+			</text>
+			{picker.loading ? (
+				<text fg={palette.fgDim} bg={bg}>
+					{"carregando…"}
+				</text>
+			) : picker.models.length === 0 ? (
+				<text fg={palette.fgDim} bg={bg}>
+					{"Nenhum modelo disponível"}
+				</text>
+			) : (
+				picker.models.map((model, index) => {
+					const selected = index === picker.selectedModel;
+					return (
+						<text
+							key={`${model.ref}-${index}`}
+							fg={selected ? palette.accent : model.available ? palette.fg : palette.fgDim}
+							bg={bg}
+							wrapMode="none"
+							truncate
+						>
+							{`${selected ? "›" : " "} ${model.ref} (${model.provider})${model.available ? "" : " · indisponível"}`}
+						</text>
+					);
+				})
+			)}
+			<box flexGrow={1} backgroundColor={bg} />
+			<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+				{picker.models.length === 0
+					? "Thinking: —"
+					: `Thinking: ${(chosen?.thinkingLevels ?? [])
+							.map((level, index) =>
+								index === picker.selectedThinking ? `[${level}]` : level,
+							)
+							.join(" ")}`}
+			</text>
+			<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+				{`Edits: ${picker.selectedPermission === "ask" ? "[ask]" : "ask"} / ${picker.selectedPermission === "auto" ? "[auto-edits]" : "auto-edits"}`}
+			</text>
+			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+				{"shell: sempre once por chamada"}
+			</text>
+			{picker.error !== null ? (
+				<text fg={palette.error} bg={bg} wrapMode="word">
+					{sanitizeDisplay(picker.error)}
+				</text>
+			) : null}
+			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+				{"↑/↓ modelo · ←/→ thinking · Tab edits · Enter aplicar · Esc fechar"}
+			</text>
+		</box>
+	);
+}
+
 export type LeaderOverlayProps = {
 	readonly controller: CockpitController;
 	readonly palette: ThemePalette;

@@ -8,6 +8,7 @@ export type SseFrame = {
 	readonly rev?: number;
 	readonly fragmentTurnId?: string;
 	readonly exemptFrameCap?: boolean;
+	readonly replay?: boolean;
 };
 
 export type SseInitialSource = {
@@ -37,6 +38,7 @@ export function rawSseFrame(
 		readonly rev?: number;
 		readonly fragmentTurnId?: string;
 		readonly exemptFrameCap?: boolean;
+		readonly replay?: boolean;
 	} = {},
 ): SseFrame {
 	return {
@@ -46,6 +48,7 @@ export function rawSseFrame(
 		rev: meta.rev,
 		fragmentTurnId: meta.fragmentTurnId,
 		exemptFrameCap: meta.exemptFrameCap,
+		replay: meta.replay,
 	};
 }
 
@@ -57,10 +60,12 @@ export function jsonSseFrame(
 		readonly rev?: number;
 		readonly fragmentTurnId?: string;
 		readonly exemptFrameCap?: boolean;
+		readonly replay?: boolean;
 	} = {},
 ): SseFrame {
 	const json = JSON.stringify(redactor.redactValue(data));
-	const text = `event: ${event}\ndata: ${json}\n\n`;
+	const replayLine = meta.replay === true ? "x-replay: 1\n" : "";
+	const text = `${replayLine}event: ${event}\ndata: ${json}\n\n`;
 	return rawSseFrame(text, event, meta);
 }
 

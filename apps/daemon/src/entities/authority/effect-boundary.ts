@@ -623,22 +623,24 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 			);
 		}
 		if (input.origin === "session" && effectEligibility !== undefined) {
+			const query = {
+				sessionId: typeof input.sessionId === "string" ? input.sessionId : null,
+				turnId: typeof input.turnId === "string" ? input.turnId : null,
+				generation: typeof input.generation === "string" ? input.generation : null,
+			};
 			const eligible =
-				typeof input.sessionId === "string" &&
-				typeof input.turnId === "string" &&
-				typeof input.generation === "string" &&
-				effectEligibility.isEligible({
-					sessionId: input.sessionId,
-					turnId: input.turnId,
-					generation: input.generation,
-				});
+				query.sessionId !== null &&
+				query.turnId !== null &&
+				query.generation !== null &&
+				effectEligibility.isEligible(query);
 			if (!eligible) {
+				const reason = effectEligibility.ineligibilityReason?.(query) ?? "session_not_eligible";
 				refuseImmediately(
 					operationName,
 					input,
 					definition,
 					new BoundaryRefusal(
-						"session_not_eligible",
+						reason,
 						"The session turn is no longer eligible for effects.",
 						409,
 					),

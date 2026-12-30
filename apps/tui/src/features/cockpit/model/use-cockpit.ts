@@ -1,17 +1,26 @@
 // external: daemon HTTP and SSE streams, terminal keyboard/paste/resize, and tui-state.json
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { basename } from "node:path";
 import { useKeyboard, usePaste, useTerminalDimensions } from "@opentui/react";
 import type { TextareaRenderable } from "@opentui/core";
 import {
 	sanitizeDisplay,
 	chordFromKeyEvent,
 	layoutFor,
+	rankPaletteItems,
 	resolveKeymap,
 	KEYBIND_SCOPES,
 	type KeybindMap,
 	type KeybindScope,
 } from "@aurora/domain";
-import type { ConfigView, Entry, Session, Turn } from "@aurora/contracts";
+import type {
+	BackgroundSetting,
+	ConfigView,
+	Entry,
+	Session,
+	ThemeName,
+	Turn,
+} from "@aurora/contracts";
 import {
 	ApiRequestError,
 	createHttpAuroraClient,
@@ -19,7 +28,7 @@ import {
 	type AuroraClient,
 } from "../../../shared/api";
 import { readUiState, writeUiState, type StoredUiState } from "../../../shared/state-file";
-import type { CockpitController, CockpitState, CockpitOverlay } from "./types";
+import type { CockpitController, CockpitState, CockpitOverlay, PaletteItem } from "./types";
 import type { FocusPane, RightTab, ShellMode } from "./types-enums";
 
 export type ReconnectTarget = {
@@ -53,6 +62,43 @@ function configBannerOf(config: ConfigView | null): string | null {
 	const first = config.errors[0];
 	if (first === undefined || first.code !== "config_invalid") return null;
 	return formatConfigError(config);
+}
+
+function singleLineText(text: string): string {
+	let output = "";
+	for (const character of text) {
+		const code = character.codePointAt(0) ?? 0;
+		if (code < 0x20 || code === 0x7f) {
+			output += " ";
+		} else {
+			output += character;
+		}
+	}
+	return output;
+}
+
+function keyCharOf(key: {
+	readonly name: string;
+	readonly sequence?: string;
+	readonly ctrl?: boolean;
+	readonly meta?: boolean;
+}): string | null {
+	if (key.ctrl === true || key.meta === true) return null;
+	if (key.name === "space") return " ";
+	if (key.sequence !== undefined && key.sequence !== "") {
+		const chars = Array.from(key.sequence);
+		const first = chars[0];
+		if (chars.length === 1 && first !== undefined) {
+			const code = first.codePointAt(0) ?? 0;
+			if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
+				return first;
+			}
+		}
+	}
+	if (key.name.length === 1 && /[!-~]/.test(key.name)) {
+		return key.name;
+	}
+	return null;
 }
 
 function errorCodeOf(error: unknown): string {
@@ -175,6 +221,16 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		banner: null,
 		connectionBanner: null,
 		connected: true,
+		leftDrawerOpen: false,
+		rightDrawerOpen: false,
+		rootLabel: null,
+		rootPath: null,
+		rootKind: null,
+		rootScope: null,
+		rootId: null,
+		recentFiles: [],
+		skills: [],
+		turnSettleVersion: 0,
 		instanceId: options.initialInstanceId ?? null,
 		daemonVersion: 2,
 		lastSeq: 0,
@@ -290,6 +346,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						...current,
 						turns: replaceTurn(current.turns, turn),
 						fragment: clearFragment ? null : current.fragment,
+						...(terminal ? { turnSettleVersion: current.turnSettleVersion + 1 } : {}),
 						sessions: current.sessions.map((session) =>
 							session.id === turn.sessionId && terminal
 								? { ...session, activeTurnId: session.activeTurnId === turn.id ? null : session.activeTurnId }
@@ -723,6 +780,137 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		};
 	}, []);
 
+	const activeSessionForRoot = state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+	const boardFilterState = state.stored.boardFilter;
+
+	useEffect(() => {
+		let cancelled = false;
+		const boardActive = state.centerTab === "board";
+		const projectId = boardActive
+			? boardFilterState
+			: (activeSessionForRoot?.projectId ?? null);
+		let scope: "projects_root" | "project" | "session";
+		let id: string | undefined;
+		if (boardActive) {
+			if (projectId === null) {
+				scope = "projects_root";
+			} else {
+				scope = "project";
+				id = projectId;
+			}
+		} else if (activeSessionForRoot !== null && activeSessionForRoot.projectId !== null) {
+			scope = "session";
+			id = activeSessionForRoot.id;
+		} else {
+			scope = "projects_root";
+		}
+		const run = async (): Promise<void> => {
+			try {
+				const files = await client.getFiles({ scope, id, path: "" });
+				if (cancelled) return;
+				setState((current) => ({
+					...current,
+					rootLabel: files.root.label,
+					rootPath: files.root.path,
+					rootKind: files.root.kind,
+					rootScope: scope,
+					rootId: id ?? null,
+				}));
+			} catch {
+				if (cancelled) return;
+				setState((current) => ({
+					...current,
+					rootLabel: null,
+					rootPath: null,
+					rootKind: null,
+					rootScope: scope,
+					rootId: id ?? null,
+				}));
+			}
+		};
+		void run();
+		return () => {
+			cancelled = true;
+		};
+	}, [
+		client,
+		state.activeSessionId,
+		activeSessionForRoot?.projectId,
+		state.centerTab,
+		boardFilterState,
+		state.turnSettleVersion,
+		state.sessionListVersion,
+	]);
+
+	const paletteScopeKey =
+		state.overlay.kind === "palette" ? state.overlay.scopeIndex : -1;
+	useEffect(() => {
+		if (paletteScopeKey !== 0 && paletteScopeKey !== 6) {
+			return;
+		}
+		let cancelled = false;
+		const current = stateRef.current;
+		const active = current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		const boardActive = current.centerTab === "board";
+		const projectId = boardActive ? current.stored.boardFilter : (active?.projectId ?? null);
+		let scope: "projects_root" | "project" | "session";
+		let id: string | undefined;
+		if (boardActive) {
+			if (projectId === null) {
+				scope = "projects_root";
+			} else {
+				scope = "project";
+				id = projectId;
+			}
+		} else if (active !== null && active.projectId !== null) {
+			scope = "session";
+			id = active.id;
+		} else {
+			scope = "projects_root";
+		}
+		const run = async (): Promise<void> => {
+			try {
+				const listing = await client.getFiles({ scope, id, path: ".agents/skills" });
+				if (cancelled) return;
+				const skills: Array<{ name: string; path: string }> = [];
+				for (const entry of listing.entries) {
+					const skillPath =
+						entry.kind === "dir"
+							? `.agents/skills/${entry.name}/SKILL.md`
+							: `.agents/skills/${entry.name}`;
+					try {
+						const content = await client.getFilesContent({ scope, id, path: skillPath });
+						if (cancelled) return;
+						const match = /^name:\s*(.+)$/m.exec(content.text);
+						const name = match?.[1]?.trim() ?? entry.name;
+						skills.push({ name, path: skillPath });
+					} catch {
+						// A directory without a readable SKILL.md is not a skill.
+					}
+				}
+				if (!cancelled) {
+					setState((prev) => ({ ...prev, skills }));
+				}
+			} catch {
+				if (!cancelled) {
+					setState((prev) => ({ ...prev, skills: [] }));
+				}
+			}
+		};
+		void run();
+		return () => {
+			cancelled = true;
+		};
+	}, [
+		client,
+		paletteScopeKey,
+		state.activeSessionId,
+		state.activeProjectId,
+		state.stored.boardFilter,
+		state.centerTab,
+		state.sessionListVersion,
+	]);
+
 	const keymap = useMemo<KeybindMap>(() => {
 		const fallback = resolveKeymap();
 		if (state.config === null) {
@@ -827,13 +1015,23 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		setStatusMessage("nada em execução · q sai");
 	}, [client, setStatusMessage]);
 
-	const selectSession = useCallback(
-		(id: string) => {
-			const session = stateRef.current.sessions.find((candidate) => candidate.id === id);
-			if (session === undefined) {
-				return;
+	const selectSession = useCallback((id: string) => {
+		const session = stateRef.current.sessions.find((candidate) => candidate.id === id);
+		if (session === undefined) {
+			return;
+		}
+		setState((current) => {
+			if (current.activeSessionId === id) {
+				return {
+					...current,
+					activeProjectId: session.projectId,
+					centerTab: "chat",
+					focus: "chat",
+					mode: "INSERT",
+					overlay: { kind: "none" },
+				};
 			}
-			setState((current) => ({
+			return {
 				...current,
 				activeSessionId: id,
 				activeProjectId: session.projectId,
@@ -844,18 +1042,23 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				centerTab: "chat",
 				mode: "INSERT",
 				focus: "chat",
+				overlay: { kind: "none" },
 				stored: { ...current.stored, activeSessionId: id },
-			}));
-		},
-		[],
-	);
+			};
+		});
+	}, []);
 
-	const selectProjectContext = useCallback(
-		(id: string | null) => {
-			setState((current) => ({ ...current, activeProjectId: id, centerTab: "board" }));
-		},
-		[],
-	);
+	const selectProjectContext = useCallback((id: string | null) => {
+		setState((current) => ({
+			...current,
+			activeProjectId: id,
+			centerTab: "board",
+			focus: "board",
+			mode: "NORMAL",
+			overlay: { kind: "none" },
+			stored: { ...current.stored, boardFilter: id },
+		}));
+	}, []);
 
 	const setMode = useCallback((mode: ShellMode) => {
 		setState((current) => ({ ...current, mode, focus: mode === "INSERT" ? "chat" : current.focus }));
@@ -880,6 +1083,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	);
 
 	const cycleLeftSidebar = useCallback(() => {
+		if (dimensions.width < 120) {
+			setState((current) => ({ ...current, leftDrawerOpen: !current.leftDrawerOpen }));
+			return;
+		}
 		setStored((stored) => {
 			const next =
 				stored.left.mode === "expanded"
@@ -889,18 +1096,22 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						: "expanded";
 			return { ...stored, left: { ...stored.left, mode: next } };
 		});
-	}, [setStored]);
+	}, [dimensions.width, setStored]);
 
 	const toggleLeftSidebar = useCallback(() => {
 		cycleLeftSidebar();
 	}, [cycleLeftSidebar]);
 
 	const toggleRightSidebar = useCallback(() => {
+		if (dimensions.width < 120) {
+			setState((current) => ({ ...current, rightDrawerOpen: !current.rightDrawerOpen }));
+			return;
+		}
 		setStored((stored) => ({
 			...stored,
 			right: { ...stored.right, mode: stored.right.mode === "hidden" ? "expanded" : "hidden" },
 		}));
-	}, [setStored]);
+	}, [dimensions.width, setStored]);
 
 	const toggleSettle = useCallback(async () => {
 		const current = stateRef.current;
@@ -1000,15 +1211,232 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		patch((current) => ({ ...current, overlay: { kind: "none" } }));
 	}, [patch]);
 
+	const openPalette = useCallback(() => {
+		patch((current) => ({
+			...current,
+			overlay: { kind: "palette", query: "", scopeIndex: 0, selected: 0 },
+			statusMessage: null,
+		}));
+	}, [patch]);
+
+	const openBoard = useCallback(
+		(projectId: string | null) => {
+			setState((current) => ({
+				...current,
+				centerTab: "board",
+				focus: "board",
+				mode: "NORMAL",
+				overlay: { kind: "none" },
+				activeProjectId: projectId,
+				stored: {
+					...current.stored,
+					boardFilter: projectId,
+					center: { ...current.stored.center, tab: "board" },
+				},
+			}));
+		},
+		[],
+	);
+
+	const cycleBoardFilter = useCallback(() => {
+		setState((current) => {
+			const choices: Array<string | null> = [null, ...current.projects.map((project) => project.id)];
+			const index = choices.indexOf(current.stored.boardFilter);
+			const next = choices[(index + 1) % choices.length] ?? null;
+			return {
+				...current,
+				activeProjectId: next,
+				stored: { ...current.stored, boardFilter: next },
+			};
+		});
+	}, []);
+
+	const openEditorPath = useCallback(
+		(path: string) => {
+			setState((current) => {
+				const recent = [path, ...current.recentFiles.filter((entry) => entry !== path)].slice(0, 20);
+				return {
+					...current,
+					mode: "NORMAL",
+					focus: "editor",
+					centerTab: "editor",
+					overlay: { kind: "none" },
+					recentFiles: recent,
+					stored: {
+						...current.stored,
+						center: { ...current.stored.center, tab: "editor", editorPath: path },
+					},
+				};
+			});
+		},
+		[],
+	);
+
+	const applyTheme = useCallback(
+		async (theme: ThemeName) => {
+			const rawMode = stateRef.current.config?.background.mode ?? "theme";
+			const backgroundMode: BackgroundSetting =
+				rawMode === "off" || rawMode === "theme" || /^#[0-9a-fA-F]{6}$/.test(rawMode)
+					? (rawMode as BackgroundSetting)
+					: "theme";
+			try {
+				await client.updateTheme({ theme, backgroundMode });
+			} catch (error) {
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+			}
+		},
+		[client, setStatusMessage],
+	);
+
+	const openNewSessionForm = useCallback(() => {
+		const current = stateRef.current;
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		const projectId = current.activeProjectId ?? active?.projectId ?? null;
+		setState((prev) => ({
+			...prev,
+			mode: "NORMAL",
+			overlay: { kind: "none" },
+			form: {
+				kind: "new_session",
+				projectId,
+				title: "",
+				isolated: false,
+				field: "title",
+				error: null,
+			},
+		}));
+	}, []);
+
+	const openRegisterProjectForm = useCallback(() => {
+		setState((prev) => ({
+			...prev,
+			mode: "NORMAL",
+			overlay: { kind: "none" },
+			form: {
+				kind: "register_project",
+				rootPath: initialCwd,
+				name: basename(initialCwd),
+				field: "name",
+				error: null,
+			},
+		}));
+	}, [initialCwd]);
+
+	const submitNewSessionForm = useCallback(async () => {
+		const current = stateRef.current;
+		if (current.form.kind !== "new_session") return;
+		const form = current.form;
+		const input: {
+			cwd?: string;
+			projectId?: string;
+			title?: string;
+			worktree?: "none" | "isolated";
+		} = form.projectId === null ? { cwd: initialCwd } : { projectId: form.projectId };
+		if (form.title.trim() !== "") input.title = form.title.trim();
+		if (form.isolated) input.worktree = "isolated";
+		try {
+			const created = await client.createSession(input);
+			setState((prev) => ({
+				...prev,
+				sessions: replaceSession(prev.sessions, created),
+				activeSessionId: created.id,
+				activeProjectId: created.projectId,
+				entries: [],
+				turns: [],
+				fragment: null,
+				lastSeq: 0,
+				centerTab: "chat",
+				focus: "chat",
+				mode: "INSERT",
+				form: { kind: "none" },
+				stored: {
+					...prev.stored,
+					activeSessionId: created.id,
+					center: { ...prev.stored.center, tab: "chat" },
+				},
+			}));
+		} catch (error) {
+			const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+			const diagnostic =
+				error instanceof ApiRequestError && typeof error.body.diagnostic === "string"
+					? error.body.diagnostic
+					: error instanceof ApiRequestError
+						? error.message
+						: String(error);
+			const message =
+				code === "invalid_project_path"
+					? "caminho não é a raiz de um repositório git"
+					: `${code}: ${diagnostic}`;
+			setState((prev) => ({
+				...prev,
+				form: { ...form, error: sanitizeDisplay(message) },
+			}));
+		}
+	}, [client, initialCwd]);
+
+	const submitRegisterProjectForm = useCallback(async () => {
+		const current = stateRef.current;
+		if (current.form.kind !== "register_project") return;
+		const form = current.form;
+		try {
+			const project = await client.createProject({
+				rootPath: form.rootPath.trim(),
+				name: form.name.trim(),
+			});
+			setState((prev) => ({
+				...prev,
+				projects: [...prev.projects, project],
+				form: { kind: "none" },
+			}));
+		} catch (error) {
+			const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+			const diagnostic =
+				error instanceof ApiRequestError && typeof error.body.diagnostic === "string"
+					? error.body.diagnostic
+					: error instanceof ApiRequestError
+						? error.message
+						: String(error);
+			const message =
+				code === "invalid_project_path"
+					? "caminho não é a raiz de um repositório git"
+					: `${code}: ${diagnostic}`;
+			setState((prev) => ({
+				...prev,
+				form: { ...form, error: sanitizeDisplay(message) },
+			}));
+		}
+	}, [client]);
+
+	const openRightPane = useCallback(
+		(tab: RightTab, focus: FocusPane) => {
+			setState((current) => ({
+				...current,
+				rightTab: tab,
+				focus,
+				mode: "NORMAL",
+				overlay: { kind: "none" },
+				...(dimensions.width < 120 ? { rightDrawerOpen: true } : {}),
+				stored: {
+					...current.stored,
+					right: { ...current.stored.right, tab },
+				},
+			}));
+		},
+		[dimensions.width],
+	);
+
 	const runLeaderAction = useCallback(
 		(action: string) => {
 			switch (action) {
 				case "toggle_left_sidebar":
 				case "cycle_left_sidebar":
 					cycleLeftSidebar();
+					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 					return;
 				case "toggle_right_sidebar":
 					toggleRightSidebar();
+					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 					return;
 				case "focus_chat":
 				case "center_chat":
@@ -1018,53 +1446,43 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						focus: "chat",
 						mode: "INSERT",
 						overlay: { kind: "none" },
+						stored: {
+							...current.stored,
+							center: { ...current.stored.center, tab: "chat" },
+						},
+					}));
+					return;
+				case "focus_editor":
+				case "center_editor":
+					setState((current) => ({
+						...current,
+						centerTab: "editor",
+						focus: "editor",
+						mode: "NORMAL",
+						overlay: { kind: "none" },
+						stored: {
+							...current.stored,
+							center: { ...current.stored.center, tab: "editor" },
+						},
 					}));
 					return;
 				case "focus_approvals":
-					setState((current) => ({
-						...current,
-						rightTab: "needs",
-						focus: "needs",
-						mode: "NORMAL",
-						overlay: { kind: "none" },
-					}));
+					openRightPane("needs", "needs");
 					return;
 				case "focus_files":
-					setState((current) => ({
-						...current,
-						rightTab: "files",
-						focus: "files",
-						mode: "NORMAL",
-						overlay: { kind: "none" },
-					}));
+					openRightPane("files", "files");
 					return;
 				case "open_diff":
-					setState((current) => ({
-						...current,
-						rightTab: "diff",
-						focus: "diff",
-						mode: "NORMAL",
-						overlay: { kind: "none" },
-					}));
+					openRightPane("diff", "diff");
 					return;
 				case "open_limits":
-					setState((current) => ({
-						...current,
-						rightTab: "limits",
-						focus: "limits",
-						mode: "NORMAL",
-						overlay: { kind: "none" },
-					}));
+					openRightPane("limits", "limits");
 					return;
 				case "center_board":
+					openBoard(stateRef.current.activeProjectId);
+					return;
 				case "open_board":
-					setState((current) => ({
-						...current,
-						centerTab: "board",
-						focus: "board",
-						mode: "NORMAL",
-						overlay: { kind: "none" },
-					}));
+					openBoard(null);
 					return;
 				case "focus_sessions":
 					setState((current) => ({
@@ -1100,16 +1518,25 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					return;
 				case "toggle_smart_zone":
 					setStored((stored) => ({ ...stored, smartZoneCollapsed: !stored.smartZoneCollapsed }));
+					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 					return;
 				case "command_bar":
-					setStatusMessage("paleta: em breve");
-					patch((current) => ({ ...current, overlay: { kind: "none" } }));
+					openPalette();
 					return;
 				default:
 					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 			}
 		},
-		[cycleLeftSidebar, patch, setStatusMessage, setStored, toggleRightSidebar],
+		[
+			cycleLeftSidebar,
+			openBoard,
+			openPalette,
+			openRightPane,
+			patch,
+			setStatusMessage,
+			setStored,
+			toggleRightSidebar,
+		],
 	);
 
 	const dispatchAction = useCallback(
@@ -1125,6 +1552,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						focus: "chat",
 						mode: "INSERT",
 						centerTab: "chat",
+						stored: {
+							...current.stored,
+							center: { ...current.stored.center, tab: "chat" },
+						},
 					}));
 					return;
 				case "abort":
@@ -1144,12 +1575,19 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					setStatusMessage("nada em execução para direcionar");
 					return;
 				case "focus_approvals":
-					setState((current) => ({
-						...current,
-						rightTab: "needs",
-						focus: "needs",
-						mode: "NORMAL",
-					}));
+					openRightPane("needs", "needs");
+					return;
+				case "focus_files":
+					openRightPane("files", "files");
+					return;
+				case "open_diff":
+					openRightPane("diff", "diff");
+					return;
+				case "open_limits":
+					openRightPane("limits", "limits");
+					return;
+				case "filter":
+					cycleBoardFilter();
 					return;
 				case "toggle_right_sidebar":
 					toggleRightSidebar();
@@ -1175,7 +1613,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					}));
 					return;
 				case "command_bar":
-					setStatusMessage("paleta: em breve");
+					openPalette();
 					return;
 				case "select_model":
 					setStatusMessage("modelo: em breve");
@@ -1198,10 +1636,34 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				case "sidebar_widen":
 					adjustSidebar(2);
 					return;
-				case "toggle_section":
 				case "new_session":
+					openNewSessionForm();
+					return;
 				case "register_project":
-					setStatusMessage(null);
+					openRegisterProjectForm();
+					return;
+				case "toggle_section":
+					setState((current) => {
+						if (current.focus === "projects") {
+							return {
+								...current,
+								stored: {
+									...current.stored,
+									left: { ...current.stored.left, projectsOpen: !current.stored.left.projectsOpen },
+								},
+							};
+						}
+						return {
+							...current,
+							stored: {
+								...current.stored,
+								left: { ...current.stored.left, sessionsOpen: !current.stored.left.sessionsOpen },
+							},
+						};
+					});
+					return;
+				case "open_palette":
+					openPalette();
 					return;
 				default:
 					runLeaderAction(action);
@@ -1210,7 +1672,12 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[
 			abortActive,
 			adjustSidebar,
+			cycleBoardFilter,
 			cycleLeftSidebar,
+			openNewSessionForm,
+			openPalette,
+			openRegisterProjectForm,
+			openRightPane,
 			quit,
 			runLeaderAction,
 			setStatusMessage,
@@ -1221,12 +1688,336 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		],
 	);
 
+	const paletteScopes = useMemo(
+		() => ["Tudo", "Sessões", "Projetos", "Board", "Arquivos", "Ações", "Skills", "Temas"],
+		[],
+	);
+
+	const paletteCatalog = useMemo<readonly PaletteItem[]>(() => {
+		const items: PaletteItem[] = [];
+		const chordOf = (scope: KeybindScope, action: string): string =>
+			keymap[scope]?.[action]?.[0] ?? "";
+		for (const session of state.sessions) {
+			items.push({
+				id: `session:${session.id}`,
+				label: session.title === "" ? "Nova sessão" : session.title,
+				chord: "",
+				scope: "Sessões",
+				run: () => selectSession(session.id),
+			});
+		}
+		for (const project of state.projects) {
+			items.push({
+				id: `project:${project.id}`,
+				label: project.name,
+				chord: "",
+				scope: "Projetos",
+				run: () => selectProjectContext(project.id),
+			});
+		}
+		items.push({
+			id: "board:todos",
+			label: "Abrir Board Unificado (Todos os projetos)",
+			chord: "",
+			scope: "Board",
+			run: () => openBoard(null),
+		});
+		for (const project of state.projects) {
+			items.push({
+				id: `board:${project.id}`,
+				label: `Board (${project.name})`,
+				chord: "",
+				scope: "Board",
+				run: () => openBoard(project.id),
+			});
+		}
+		for (const path of state.recentFiles) {
+			items.push({
+				id: `file:${path}`,
+				label: path,
+				chord: "",
+				scope: "Arquivos",
+				run: () => openEditorPath(path),
+			});
+		}
+		const actionSpecs: Array<{
+			scope: KeybindScope;
+			action: string;
+			label: string;
+			runAction: string;
+		}> = [
+			{ scope: "navigation", action: "new_session", label: "Nova sessão", runAction: "new_session" },
+			{ scope: "navigation", action: "register_project", label: "Registrar projeto", runAction: "register_project" },
+			{ scope: "navigation", action: "settle", label: "Assentar sessão", runAction: "settle" },
+			{ scope: "navigation", action: "toggle_settled", label: "Mostrar assentadas", runAction: "toggle_settled" },
+			{ scope: "navigation", action: "release_worktree", label: "Liberar worktree", runAction: "release_worktree" },
+			{ scope: "navigation", action: "discard_worktree", label: "Descartar worktree", runAction: "discard_worktree" },
+			{ scope: "navigation", action: "release_discard_ignored", label: "Liberar descartando ignorados", runAction: "release_discard_ignored" },
+			{ scope: "chat", action: "handoff", label: "Handoff", runAction: "handoff" },
+			{ scope: "leader", action: "select_model", label: "Trocar modelo", runAction: "select_model" },
+			{ scope: "leader", action: "toggle_terminal", label: "Terminal da worktree", runAction: "toggle_terminal" },
+			{ scope: "leader", action: "next_attention", label: "Salto de frota", runAction: "next_attention" },
+			{ scope: "leader", action: "command_bar", label: "Abrir Command Palette", runAction: "command_bar" },
+			{ scope: "leader", action: "focus_sessions", label: "Focar Sessions", runAction: "focus_sessions" },
+			{ scope: "leader", action: "focus_projects", label: "Focar Projects", runAction: "focus_projects" },
+			{ scope: "leader", action: "open_board", label: "Abrir Board Unificado (Todos os projetos)", runAction: "open_board" },
+			{ scope: "leader", action: "focus_chat", label: "Focar Chat", runAction: "focus_chat" },
+			{ scope: "leader", action: "focus_editor", label: "Focar Editor", runAction: "focus_editor" },
+			{ scope: "leader", action: "select_model", label: "Trocar Modelo / Modo", runAction: "select_model" },
+			{ scope: "leader", action: "toggle_terminal", label: "Terminal da Worktree", runAction: "toggle_terminal" },
+			{ scope: "leader", action: "handoff", label: "Handoff (nova sessão limpa)", runAction: "handoff" },
+			{ scope: "leader", action: "toggle_smart_zone", label: "Colapsar/Expandir 🧠", runAction: "toggle_smart_zone" },
+			{ scope: "leader", action: "cycle_left_sidebar", label: "Alternar sidebar esquerda", runAction: "cycle_left_sidebar" },
+			{ scope: "leader", action: "toggle_right_sidebar", label: "Alternar sidebar direita", runAction: "toggle_right_sidebar" },
+			{ scope: "leader", action: "focus_approvals", label: "Abrir Needs You", runAction: "focus_approvals" },
+			{ scope: "leader", action: "focus_files", label: "Abrir Files", runAction: "focus_files" },
+			{ scope: "leader", action: "open_diff", label: "Abrir Diff na direita", runAction: "open_diff" },
+			{ scope: "leader", action: "open_limits", label: "Abrir Limits", runAction: "open_limits" },
+			{ scope: "leader", action: "center_chat", label: "Abrir Chat", runAction: "center_chat" },
+			{ scope: "leader", action: "center_board", label: "Painel central", runAction: "center_board" },
+			{ scope: "leader", action: "center_editor", label: "Abrir Editor", runAction: "center_editor" },
+		];
+		for (const spec of actionSpecs) {
+			items.push({
+				id: `action:${spec.scope}:${spec.action}:${spec.label}`,
+				label: spec.label,
+				chord: chordOf(spec.scope, spec.action),
+				scope: "Ações",
+				run: () => dispatchAction(spec.runAction),
+			});
+		}
+		for (const skill of state.skills) {
+			items.push({
+				id: `skill:${skill.path}`,
+				label: skill.name,
+				chord: "",
+				scope: "Skills",
+				run: () => openEditorPath(skill.path),
+			});
+		}
+		for (const themeName of ["catppuccin-mocha", "catppuccin-latte", "kanagawa-wave", "omarchy"] as const) {
+			items.push({
+				id: `theme:${themeName}`,
+				label: themeName,
+				chord: "",
+				scope: "Temas",
+				run: () => {
+					void applyTheme(themeName);
+				},
+			});
+		}
+		return items;
+	}, [
+		applyTheme,
+		dispatchAction,
+		keymap,
+		openBoard,
+		openEditorPath,
+		selectProjectContext,
+		selectSession,
+		state.projects,
+		state.recentFiles,
+		state.sessions,
+		state.skills,
+	]);
+
+	const paletteVisibleItems = useMemo(() => {
+		if (state.overlay.kind !== "palette") return [];
+		const scopeName = paletteScopes[state.overlay.scopeIndex] ?? "Tudo";
+		const scoped =
+			state.overlay.scopeIndex === 0
+				? paletteCatalog
+				: paletteCatalog.filter((item) => item.scope === scopeName);
+		return rankPaletteItems(scoped, state.overlay.query);
+	}, [paletteCatalog, paletteScopes, state.overlay]);
+
+	const formEditText = useCallback(
+		(field: "title" | "name" | "rootPath", text: string) => {
+			setState((current) => {
+				if (current.form.kind === "new_session") {
+					return { ...current, form: { ...current.form, title: text, error: null } };
+				}
+				if (current.form.kind === "register_project") {
+					return {
+						...current,
+						form: {
+							...current.form,
+							...field === "rootPath" ? { rootPath: text } : { name: text },
+							error: null,
+						},
+					};
+				}
+				return current;
+			});
+		},
+		[],
+	);
+
 	useKeyboard((key) => {
 		if (key.eventType === "release") {
 			return;
 		}
 		const current = stateRef.current;
 		const chord = chordFromKeyEvent(key);
+		if (current.form.kind !== "none") {
+			key.preventDefault();
+			key.stopPropagation();
+			const form = current.form;
+			if (key.name === "escape") {
+				patch((prev) => ({ ...prev, form: { kind: "none" } }));
+				return;
+			}
+			if (key.name === "enter" || key.name === "return") {
+				if (form.kind === "new_session") {
+					void submitNewSessionForm();
+				} else {
+					void submitRegisterProjectForm();
+				}
+				return;
+			}
+			if (key.name === "tab") {
+				setState((prev) => {
+					if (prev.form.kind === "new_session") {
+						const order: Array<"title" | "project" | "isolated"> = ["title", "project", "isolated"];
+						const index = order.indexOf(prev.form.field);
+						const delta = key.shift === true ? -1 : 1;
+						const field = order[(index + delta + order.length) % order.length] ?? "title";
+						return { ...prev, form: { ...prev.form, field } };
+					}
+					if (prev.form.kind === "register_project") {
+						const order: Array<"name" | "rootPath"> = ["name", "rootPath"];
+						const index = order.indexOf(prev.form.field);
+						const delta = key.shift === true ? -1 : 1;
+						const field = order[(index + delta + order.length) % order.length] ?? "name";
+						return { ...prev, form: { ...prev.form, field } };
+					}
+					return prev;
+				});
+				return;
+			}
+			if (form.kind === "new_session") {
+				if (form.field === "project") {
+					if (key.name === "left" || key.name === "right") {
+						setState((prev) => {
+							if (prev.form.kind !== "new_session") return prev;
+							const choices: Array<string | null> = [
+								null,
+								...prev.projects.map((project) => project.id),
+							];
+							const index = choices.indexOf(prev.form.projectId);
+							const delta = key.name === "left" ? -1 : 1;
+							const projectId =
+								choices[(index + delta + choices.length) % choices.length] ?? null;
+							return { ...prev, form: { ...prev.form, projectId, error: null } };
+						});
+					}
+					return;
+				}
+				if (form.field === "isolated") {
+					const toggled =
+						key.name === "y"
+							? true
+							: key.name === "n"
+								? false
+								: key.name === "space" || key.name === "left" || key.name === "right"
+									? !form.isolated
+									: null;
+					if (toggled !== null) {
+						setState((prev) => ({
+							...prev,
+							form: { ...form, isolated: toggled, error: null },
+						}));
+					}
+					return;
+				}
+				if (key.name === "backspace") {
+					formEditText("title", form.title.slice(0, -1));
+					return;
+				}
+				const character = keyCharOf(key);
+				if (character !== null) {
+					formEditText("title", `${form.title}${character}`);
+				}
+				return;
+			}
+			if (form.kind === "register_project") {
+				if (key.name === "backspace") {
+					const next =
+						form.field === "name"
+							? form.name.slice(0, -1)
+							: form.rootPath.slice(0, -1);
+					formEditText(form.field, next);
+					return;
+				}
+				const character = keyCharOf(key);
+				if (character !== null) {
+					const field = form.field;
+					const currentText = field === "name" ? form.name : form.rootPath;
+					formEditText(field, `${currentText}${character}`);
+				}
+				return;
+			}
+			return;
+		}
+		if (current.overlay.kind === "palette") {
+			key.preventDefault();
+			key.stopPropagation();
+			const overlay = current.overlay;
+			if (key.name === "escape") {
+				closeOverlay();
+				return;
+			}
+			if (key.name === "tab") {
+				const delta = key.shift === true ? -1 : 1;
+				const count = paletteScopes.length;
+				const scopeIndex =
+					(((overlay.scopeIndex + delta) % count) + count) % count;
+				patch((prev) => ({
+					...prev,
+					overlay: { ...overlay, scopeIndex, selected: 0 },
+				}));
+				return;
+			}
+			if (key.name === "up" || key.name === "down") {
+				const count = paletteVisibleItems.length;
+				if (count === 0) return;
+				const delta = key.name === "up" ? -1 : 1;
+				const selected =
+					(((overlay.selected + delta) % count) + count) % count;
+				patch((prev) => ({
+					...prev,
+					overlay: { ...overlay, selected },
+				}));
+				return;
+			}
+			if (key.name === "backspace") {
+				patch((prev) => ({
+					...prev,
+					overlay: { ...overlay, query: overlay.query.slice(0, -1), selected: 0 },
+				}));
+				return;
+			}
+			if (key.name === "enter" || key.name === "return") {
+				const chosen = paletteVisibleItems[overlay.selected] ?? paletteVisibleItems[0];
+				if (chosen !== undefined) {
+					patch((prev) => ({ ...prev, overlay: { kind: "none" } }));
+					chosen.run();
+				}
+				return;
+			}
+			const character = keyCharOf(key);
+			if (character !== null) {
+				patch((prev) => ({
+					...prev,
+					overlay: {
+						...overlay,
+						query: `${overlay.query}${character}`,
+						selected: 0,
+					},
+				}));
+			}
+			return;
+		}
 		if (current.overlay.kind === "leader") {
 			key.preventDefault();
 			key.stopPropagation();
@@ -1350,22 +2141,32 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 								? "board"
 								: current.focus === "chat"
 									? "chat"
-									: current.focus === "sessions" || current.focus === "projects"
-										? "navigation"
-										: current.focus === "terminal"
-											? "terminal"
-											: null;
+									: current.focus === "terminal"
+										? "terminal"
+										: null;
 		const scopedActions = focusScope === null ? [] : actionsForKeymap(keymap, focusScope, chord);
-		if (scopedActions.length > 0) {
-			const onlyCommandBar =
-				focusScope === "board" && scopedActions.includes("filter");
-			if (onlyCommandBar) {
-				key.preventDefault();
-				key.stopPropagation();
-				setStatusMessage("filtro do board");
-				return;
-			}
-			const action = scopedActions[0];
+		if (focusScope === "board" && scopedActions.includes("filter")) {
+			key.preventDefault();
+			key.stopPropagation();
+			dispatchAction("filter");
+			return;
+		}
+		const sidebarFocused =
+			current.focus === "sessions" ||
+			current.focus === "projects" ||
+			current.focus === "needs" ||
+			current.focus === "files" ||
+			current.focus === "diff" ||
+			current.focus === "limits";
+		const navigationActions = sidebarFocused
+			? actionsForKeymap(keymap, "navigation", chord)
+			: [];
+		const combinedActions = [
+			...scopedActions,
+			...navigationActions.filter((action) => !scopedActions.includes(action)),
+		];
+		if (combinedActions.length > 0) {
+			const action = combinedActions[0];
 			if (action !== undefined) {
 				key.preventDefault();
 				key.stopPropagation();
@@ -1391,18 +2192,89 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		}
 		if (key.name === "escape") {
 			key.preventDefault();
-			closeOverlay();
+			if (current.rightDrawerOpen || current.leftDrawerOpen) {
+				setState((prev) => ({
+					...prev,
+					rightDrawerOpen: false,
+					leftDrawerOpen: false,
+					focus:
+						prev.centerTab === "board"
+							? "board"
+							: prev.centerTab === "editor"
+								? "editor"
+								: "chat",
+				}));
+			} else {
+				closeOverlay();
+			}
 		}
 	});
 
 	usePaste((event) => {
 		const current = stateRef.current;
+		const rawText = new TextDecoder().decode(event.bytes);
+		if (current.overlay.kind === "palette") {
+			const overlay = current.overlay;
+			patch((prev) => ({
+				...prev,
+				overlay: {
+					...overlay,
+					query: `${overlay.query}${singleLineText(rawText)}`,
+					selected: 0,
+				},
+			}));
+			return;
+		}
+		if (current.form.kind === "new_session" && current.form.field === "title") {
+			formEditText("title", `${current.form.title}${singleLineText(rawText)}`);
+			return;
+		}
+		if (current.form.kind === "register_project") {
+			const field = current.form.field;
+			const value = field === "name" ? current.form.name : current.form.rootPath;
+			formEditText(field, `${value}${singleLineText(rawText).replaceAll(" ", "")}`);
+			return;
+		}
 		if (current.mode !== "INSERT" || current.focus !== "chat" || current.overlay.kind !== "none") {
 			return;
 		}
-		const text = new TextDecoder().decode(event.bytes);
-		composerRef.current?.insertText(text);
+		composerRef.current?.insertText(rawText);
 	});
+
+	const leaderLabels: Readonly<Record<string, string>> = {
+		focus_sessions: "Sessions",
+		focus_projects: "Projects",
+		open_board: "Board (Todos)",
+		focus_chat: "Focar Chat",
+		focus_editor: "Focar Editor",
+		select_model: "Trocar Modelo / Modo",
+		toggle_terminal: "Terminal da Worktree",
+		next_attention: "Próx. sessão pendente (]a)",
+		handoff: "Handoff (nova sessão limpa)",
+		toggle_smart_zone: "Colapsar/Expandir 🧠",
+		cycle_left_sidebar: "Alternar sidebar esquerda",
+		toggle_right_sidebar: "Alternar sidebar direita",
+		command_bar: "Command Palette",
+		focus_approvals: "Needs You",
+		focus_files: "Files",
+		open_diff: "Diff",
+		open_limits: "Limits",
+		center_chat: "Chat",
+		center_board: "Board",
+		center_editor: "Editor",
+	};
+	const leaderHelp = useMemo(
+		() =>
+			Object.entries(keymap.leader ?? {})
+				.filter(([, chords]) => chords.length > 0)
+				.map(([action, chords]) => ({
+					action,
+					chord: chords[0] ?? "",
+					label: leaderLabels[action] ?? action,
+				})),
+		[keymap],
+	);
+	const leaderUi = state.config?.ui?.leaderUi ?? "both";
 
 	const stateSnapshot: CockpitState = {
 		...state,
@@ -1440,6 +2312,11 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		width: dimensions.width,
 		height: dimensions.height,
 		composerRef,
+		paletteScopes,
+		paletteItems: paletteCatalog,
+		paletteVisibleItems,
+		leaderHelp,
+		leaderUi,
 	};
 }
 

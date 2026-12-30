@@ -11,6 +11,7 @@ export {
 	type CockpitState,
 	type ConfirmState,
 	type FormState,
+	type PaletteItem,
 	type ReceiptSummary,
 } from "./model/types";
 export type {

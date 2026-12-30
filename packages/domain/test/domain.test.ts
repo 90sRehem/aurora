@@ -443,3 +443,33 @@ describe("agent states", () => {
 		expect(contextFromUsage(null, 200000)).toBeNull();
 	});
 });
+
+import { rankPaletteItems } from "../src/index";
+
+describe("palette fuzzy ranking", () => {
+	test("empty query keeps catalog order and brd ranks Board before Diff", () => {
+		const items = [
+			{ label: "Abrir Diff na direita" },
+			{ label: "Abrir Board Unificado (Todos os projetos)" },
+			{ label: "Trocar modelo" },
+		];
+		expect(rankPaletteItems(items, "")).toEqual(items);
+		expect(rankPaletteItems(items, "brd").map((item) => item.label)).toEqual([
+			"Abrir Board Unificado (Todos os projetos)",
+			"Abrir Diff na direita",
+		]);
+		expect(rankPaletteItems(items, "xyz")).toEqual([]);
+	});
+
+	test("prefers word-start and consecutive matches then shorter label", () => {
+		const items = [
+			{ label: "Nova sessão" },
+			{ label: "Registrar projeto" },
+			{ label: "Assentar sessão" },
+		];
+		expect(rankPaletteItems(items, "ses").map((item) => item.label)).toEqual([
+			"Nova sessão",
+			"Assentar sessão",
+		]);
+	});
+});

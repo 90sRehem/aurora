@@ -1,4 +1,4 @@
-import type { Approval, ThemePalette } from "@aurora/contracts";
+import type { Approval, Project, Session, ThemePalette } from "@aurora/contracts";
 import { sanitizeDisplay } from "@aurora/domain";
 import type { CockpitController } from "../features/cockpit";
 import type { FocusPane, RightTab } from "./widget-types";
@@ -14,6 +14,8 @@ export type RightPaneProps = {
 	readonly tab: RightTab;
 	readonly approvals: readonly Approval[];
 	readonly diffCount: number;
+	readonly projects: readonly Project[];
+	readonly sessions: readonly Session[];
 };
 
 function approvalLine(approval: Approval): string {
@@ -26,7 +28,7 @@ export function RightPane(props: RightPaneProps) {
 	const palette = props.palette;
 	const bg = props.background;
 	const labelColor = (tab: RightTab): string =>
-		props.tab === tab ? palette.accent : palette.fgMuted;
+		props.tab === tab ? props.headerColor : palette.borderMuted;
 	return (
 		<box
 			width={props.width}
@@ -83,8 +85,27 @@ export function RightPane(props: RightPaneProps) {
 			) : null}
 			{props.tab === "limits" ? (
 				<box flexDirection="column" backgroundColor={bg} flexGrow={1}>
-					<text fg={palette.fgDim} bg={bg}>
+					<text fg={palette.fg} bg={bg} wrapMode="none" truncate>
 						{"Worktrees"}
+					</text>
+					{props.projects.map((project) => {
+						const projectSessions = props.sessions.filter(
+							(session) => session.projectId === project.id,
+						);
+						const active = projectSessions.filter(
+							(session) => session.worktree !== null && session.worktree.state === "leased",
+						).length;
+						const preserved = projectSessions.filter(
+							(session) => session.worktree !== null && session.worktree.state === "preserved",
+						).length;
+						return (
+							<text key={project.id} fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+								{`${sanitizeDisplay(project.name)}: ${active} ativas · ${preserved} preservadas`}
+							</text>
+						);
+					})}
+					<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+						{"Cotas de provedor - slice QuotaAndArtifacts"}
 					</text>
 				</box>
 			) : null}

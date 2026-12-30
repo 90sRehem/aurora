@@ -3,6 +3,7 @@ import type { CockpitController } from "../features/cockpit";
 import { focusedBorderColor, panelBackground, paletteOf } from "../shared";
 import { CenterPane } from "./center-pane";
 import { LeftSidebar } from "./left-sidebar";
+import { FormOverlay, LeaderOverlay, PaletteOverlay } from "./overlays";
 import { RightPane } from "./right-pane";
 import { StatusBar } from "./status-bar";
 import { TopBar } from "./top-bar";
@@ -19,25 +20,39 @@ export function projectLabelOf(controller: CockpitController): {
 } {
 	const state = controller.state;
 	const active = state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
+	const projectsRoot = state.config?.workspace.projectsRoot ?? "~/Projects";
+	const boardActive = state.centerTab === "board";
+	const projectId = boardActive
+		? state.stored.boardFilter
+		: (active?.projectId ?? null);
 	const project =
-		active?.projectId !== null && active?.projectId !== undefined
-			? (state.projects.find((candidate) => candidate.id === active.projectId) ?? null)
-			: null;
-	const worktree = (active as (typeof active & { worktree?: { label: string } | null }) | null)?.worktree;
-	const worktreeLabel = worktree !== null && worktree !== undefined ? worktree.label : null;
-	const sessionTitle = active === null ? "Nova sessão" : active.title === "" ? "Nova sessão" : active.title;
+		projectId === null
+			? null
+			: (state.projects.find((candidate) => candidate.id === projectId) ?? null);
+	const worktree = active?.worktree ?? null;
+	const worktreeLabel = worktree === null ? null : worktree.label;
+	const baseTitle = active === null ? "Nova sessão" : active.title === "" ? "Nova sessão" : active.title;
+	const sessionTitle = boardActive
+		? project === null
+			? "Board (Todos)"
+			: `Board (${project.name})`
+		: baseTitle;
 	if (project !== null) {
+		const rootLabel = state.rootLabel;
 		return {
 			projectLabel: project.name,
 			sessionTitle,
-			contextLabel: `⎇ ${sanitizeDisplay(project.name)} · ${sanitizeDisplay(worktreeLabel ?? "main")}`,
+			contextLabel:
+				rootLabel === null || rootLabel === ""
+					? `⎇ ${sanitizeDisplay(project.name)}`
+					: `⎇ ${sanitizeDisplay(project.name)} · ${sanitizeDisplay(rootLabel)}`,
 			worktreeLabel,
 		};
 	}
 	return {
-		projectLabel: "⌂ ~/Projects",
+		projectLabel: `⌂ ${sanitizeDisplay(projectsRoot)}`,
 		sessionTitle,
-		contextLabel: "⌂ ~/Projects",
+		contextLabel: `⌂ ${sanitizeDisplay(projectsRoot)}`,
 		worktreeLabel,
 	};
 }
@@ -56,13 +71,14 @@ export function ShellFrame(props: ShellFrameProps) {
 	const config = state.config;
 	const leftMode = state.stored.left.mode;
 	const rightMode = state.stored.right.mode;
-	const editorOpen = state.stored.center.editorPath !== null || state.centerTab === "editor";
+	const editorOpen = state.stored.center.editorPath !== null;
+	const splitOpen = editorOpen && controller.width >= 120;
 	const layout: ComputedLayout = layoutFor(controller.width, {
 		left: { mode: leftMode, width: state.stored.left.width },
 		right: { mode: rightMode, width: state.stored.right.width },
 		center: { tab: state.centerTab },
-		editor: { open: editorOpen, splitOpen: editorOpen && state.centerTab === "editor" },
-		editorSplitOpen: editorOpen && state.centerTab === "editor",
+		editor: { open: editorOpen, splitOpen },
+		editorSplitOpen: splitOpen,
 		smartZoneCollapsed: state.stored.smartZoneCollapsed,
 	});
 	const labels = projectLabelOf(controller);
@@ -90,8 +106,12 @@ export function ShellFrame(props: ShellFrameProps) {
 		focused ? (state.mode === "NORMAL" ? palette.accent : palette.info) : palette.borderMuted;
 	const leftWidth = Math.max(0, layout.left.width);
 	const rightWidth = layout.right.drawer ? 0 : layout.right.width;
-	const showLeft = leftMode !== "hidden" && leftWidth > 0;
-	const showRight = layout.right.mode !== "hidden" && rightWidth > 0;
+	const showLeft = leftMode !== "hidden" && leftWidth > 0 && !layout.left.drawer;
+	const showRight =
+		layout.right.mode !== "hidden" && rightWidth > 0 && layout.right.mode !== "drawer";
+	const drawerWidth = Math.min(42, Math.max(0, controller.width - 10));
+	const showRightDrawer = state.rightDrawerOpen && controller.width < 120;
+	const showLeftDrawer = state.leftDrawerOpen && controller.width < 120;
 	const topBackground =
 		config.background.mode === "off" ? undefined : (config.background.resolved ?? undefined);
 	return (
@@ -164,9 +184,50 @@ export function ShellFrame(props: ShellFrameProps) {
 						tab={state.rightTab}
 						approvals={state.approvals}
 						diffCount={0}
+						projects={state.projects}
+						sessions={state.sessions}
 					/>
 				) : null}
 			</box>
+			{showLeftDrawer ? (
+				<box position="absolute" left={0} top={1} bottom={1} width={drawerWidth} zIndex={20}>
+					<LeftSidebar
+						palette={palette}
+						background={leftBg}
+						mode="expanded"
+						width={drawerWidth}
+						borderColor={border(leftFocused)}
+						headerColor={header(leftFocused)}
+						sessions={state.sessions}
+						projects={state.projects}
+						approvals={state.approvals}
+						activeSessionId={state.activeSessionId}
+						activeProjectId={activeSession?.projectId ?? state.activeProjectId}
+						focus={state.focus}
+						sessionsOpen={state.stored.left.sessionsOpen}
+						projectsOpen={state.stored.left.projectsOpen}
+						showSettled={state.stored.left.showSettled}
+					/>
+				</box>
+			) : null}
+			{showRightDrawer ? (
+				<box position="absolute" right={0} top={1} bottom={1} width={drawerWidth} zIndex={20}>
+					<RightPane
+						controller={controller}
+						palette={palette}
+						background={rightBg}
+						width={drawerWidth}
+						borderColor={border(rightFocused)}
+						headerColor={header(rightFocused)}
+						focus={state.focus}
+						tab={state.rightTab}
+						approvals={state.approvals}
+						diffCount={0}
+						projects={state.projects}
+						sessions={state.sessions}
+					/>
+				</box>
+			) : null}
 			<StatusBar
 				palette={palette}
 				config={config}
@@ -178,6 +239,24 @@ export function ShellFrame(props: ShellFrameProps) {
 				statusMessage={state.statusMessage}
 				compact={layout.statusBar === "compact"}
 				width={controller.width}
+			/>
+			<PaletteOverlay
+				controller={controller}
+				palette={palette}
+				width={controller.width}
+				height={controller.height}
+			/>
+			<LeaderOverlay
+				controller={controller}
+				palette={palette}
+				width={controller.width}
+				height={controller.height}
+			/>
+			<FormOverlay
+				controller={controller}
+				palette={palette}
+				width={controller.width}
+				height={controller.height}
 			/>
 		</box>
 	);

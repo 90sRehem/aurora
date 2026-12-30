@@ -15,6 +15,11 @@ export {
 export { chordFromKeyEvent, chordDispatchKey, type KeyEventLike } from "./key-chord";
 export { resolveBackground } from "./background";
 export {
+	fuzzyScore,
+	rankPaletteItems,
+	type PaletteItemLike,
+} from "./palette";
+export {
 	agentStateGlyph,
 	deriveAgentState,
 	type AgentState,

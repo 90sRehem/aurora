@@ -256,6 +256,22 @@ function makeClientWithHandlers(
 			world.sessions = [...world.sessions, created];
 			return created;
 		},
+		async createProject(input) {
+			const project = makeProject({ id: `prj_${world.projects.length + 1}`, name: input.name, rootPath: input.rootPath });
+			world.projects = [...world.projects, project];
+			return project;
+		},
+		async getFiles(input) {
+			return {
+				root: { kind: input.scope, label: "main", path: input.scope === "projects_root" ? "/tmp" : "/tmp/project" },
+				path: input.path ?? "",
+				entries: [],
+				truncated: false,
+			};
+		},
+		async getFilesContent(input) {
+			return { path: input.path, size: 0, binary: false, contentOmitted: null, truncated: false, text: "" };
+		},
 		async updateSession(id, input) {
 			world.updated.push({ id, input });
 			const found = world.sessions.find((session) => session.id === id) ?? makeSession({ id });

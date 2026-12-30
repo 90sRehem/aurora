@@ -45,6 +45,32 @@ export type CreateSessionInput = {
 	readonly worktree?: "none" | "isolated";
 };
 
+export type FileEntry = {
+	readonly name: string;
+	readonly kind: "file" | "dir" | "symlink" | "other";
+	readonly size: number;
+	readonly git: "M" | "A" | "?" | null;
+	readonly sensitive: boolean;
+};
+
+export type FilesScope = "projects_root" | "project" | "session";
+
+export type FilesResponse = {
+	readonly root: { readonly kind: string; readonly label: string; readonly path: string };
+	readonly path: string;
+	readonly entries: readonly FileEntry[];
+	readonly truncated: boolean;
+};
+
+export type FileContentResponse = {
+	readonly path: string;
+	readonly size: number;
+	readonly binary: boolean;
+	readonly contentOmitted: string | null;
+	readonly truncated: boolean;
+	readonly text: string;
+};
+
 export type UpdateSessionInput = Partial<{
 	readonly title: string;
 	readonly modelRef: string;
@@ -60,6 +86,9 @@ export type AuroraClient = {
 	getProjects(): Promise<readonly Project[]>;
 	getApprovals(): Promise<ApprovalListResponse>;
 	createSession(input: CreateSessionInput): Promise<Session>;
+	createProject(input: { readonly name: string; readonly rootPath: string }): Promise<Project>;
+	getFiles(input: { readonly scope: FilesScope; readonly id?: string; readonly path?: string }): Promise<FilesResponse>;
+	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
 	sendMessage(id: string, input: { requestId: string; content: string; mode?: "send" | "steer"; turnId?: string }): Promise<MessageReceipt>;
 	abortSession(id: string): Promise<void>;
@@ -178,6 +207,24 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 		async createSession(input) {
 			const body = await request<{ session: Session }>("POST", "/api/sessions", input);
 			return body.session;
+		},
+		async createProject(input) {
+			const body = await request<{ project: Project }>("POST", "/api/projects", input);
+			return body.project;
+		},
+		async getFiles(input) {
+			const params = new URLSearchParams();
+			params.set("scope", input.scope);
+			if (input.id !== undefined) params.set("id", input.id);
+			if (input.path !== undefined) params.set("path", input.path);
+			return await request<FilesResponse>("GET", `/api/files?${params.toString()}`);
+		},
+		async getFilesContent(input) {
+			const params = new URLSearchParams();
+			params.set("scope", input.scope);
+			if (input.id !== undefined) params.set("id", input.id);
+			params.set("path", input.path);
+			return await request<FileContentResponse>("GET", `/api/files/content?${params.toString()}`);
 		},
 		async updateSession(id, input) {
 			const body = await request<{ session: Session }>(

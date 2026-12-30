@@ -120,6 +120,11 @@ export function CenterPane(props: CenterPaneProps) {
 		);
 	}
 	if (props.centerTab === "board") {
+		const activeFilter = state.stored.boardFilter;
+		const pills: Array<{ id: string | null; label: string }> = [
+			{ id: null, label: "Todos os projetos" },
+			...state.projects.map((project) => ({ id: project.id, label: sanitizeDisplay(project.name) })),
+		];
 		return (
 			<box
 				flexGrow={1}
@@ -131,10 +136,15 @@ export function CenterPane(props: CenterPaneProps) {
 				overflow="hidden"
 			>
 				<text fg={props.headerColor} bg={bg} wrapMode="none" truncate>
-					{`▤ Board · ${sanitizeDisplay(props.projectLabel)}`}
+					{"▤ Board"}
 				</text>
 				<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
-					{"Todos os projetos"}
+					{`${pills
+						.map((pill) => (pill.id === activeFilter ? `[${pill.label}]` : pill.label))
+						.join("  ")}  [f]`}
+				</text>
+				<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+					{"[f] alternar pill"}
 				</text>
 				<text fg={palette.fg} bg={bg} wrapMode="none">
 					{"Board do FactoryRun - disponível no slice FactoryRun"}

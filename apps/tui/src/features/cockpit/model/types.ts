@@ -14,7 +14,21 @@ import type { CenterTab, FocusPane, RightTab, ShellMode } from "./types-enums";
 export type CockpitOverlay =
 	| { readonly kind: "none" }
 	| { readonly kind: "leader" }
-	| { readonly kind: "next" };
+	| { readonly kind: "next" }
+	| {
+			readonly kind: "palette";
+			readonly query: string;
+			readonly scopeIndex: number;
+			readonly selected: number;
+	  };
+
+export type PaletteItem = {
+	readonly id: string;
+	readonly label: string;
+	readonly chord: string;
+	readonly scope: string;
+	readonly run: () => void;
+};
 
 export type FormState =
 	| { readonly kind: "none" }
@@ -72,6 +86,16 @@ export type CockpitState = {
 	readonly banner: string | null;
 	readonly connectionBanner: string | null;
 	readonly connected: boolean;
+	readonly leftDrawerOpen: boolean;
+	readonly rightDrawerOpen: boolean;
+	readonly rootLabel: string | null;
+	readonly rootPath: string | null;
+	readonly rootKind: string | null;
+	readonly rootScope: "projects_root" | "project" | "session" | null;
+	readonly rootId: string | null;
+	readonly recentFiles: readonly string[];
+	readonly skills: readonly { readonly name: string; readonly path: string }[];
+	readonly turnSettleVersion: number;
 	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;
@@ -110,6 +134,11 @@ export type CockpitController = {
 	readonly width: number;
 	readonly height: number;
 	readonly composerRef: { readonly current: TextareaRenderable | null };
+	readonly paletteScopes: readonly string[];
+	readonly paletteItems: readonly PaletteItem[];
+	readonly paletteVisibleItems: readonly PaletteItem[];
+	readonly leaderHelp: readonly { readonly action: string; readonly chord: string; readonly label: string }[];
+	readonly leaderUi: "both" | "hints" | "which-key";
 };
 
 export type ReceiptSummary = Pick<

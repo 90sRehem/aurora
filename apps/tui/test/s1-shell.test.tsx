@@ -178,6 +178,22 @@ class FakeClient implements AuroraClient {
 		this.sessions = [...this.sessions, created];
 		return created;
 	}
+	async createProject(input: { name: string; rootPath: string }): Promise<Project> {
+		const project = makeProject({ id: `prj_${this.projects.length + 1}`, name: input.name, rootPath: input.rootPath });
+		this.projects = [...this.projects, project];
+		return project;
+	}
+	async getFiles(input: { scope: "projects_root" | "project" | "session"; id?: string; path?: string }) {
+		return {
+			root: { kind: input.scope, label: "main", path: input.scope === "projects_root" ? "/tmp" : "/tmp/project" },
+			path: input.path ?? "",
+			entries: [],
+			truncated: false,
+		};
+	}
+	async getFilesContent(input: { scope: "projects_root" | "project" | "session"; id?: string; path: string }) {
+		return { path: input.path, size: 0, binary: false, contentOmitted: null, truncated: false, text: "" };
+	}
 	async updateSession(id: string, input: UpdateSessionInput): Promise<Session> {
 		this.updated.push({ id, input });
 		const found = this.sessions.find((session) => session.id === id) ?? makeSession({ id });

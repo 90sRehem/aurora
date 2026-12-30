@@ -222,6 +222,23 @@ export function findLiveSessionDefaultReadGrant(
 	return row === undefined ? null : toGrant(row);
 }
 
+export function findLiveSessionAutoGrant(
+	tx: TxScope,
+	sessionId: string,
+	capability: GrantCapability,
+): AuthGrant | null {
+	const row = tx.db
+		.select()
+		.from(authGrant)
+		.where(
+			sql`session_id = ${sessionId} AND capability = ${capability} AND provenance = 'auto_mode' AND revoked_at IS NULL AND spent_at IS NULL AND orphan_session_ref IS NULL`,
+		)
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
+		.limit(1)
+		.get();
+	return row === undefined ? null : toGrant(row);
+}
+
 export function findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null {
 	const row = tx.db
 		.select()

@@ -1732,6 +1732,18 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		});
 	}
 
+	function sessionDtoById(id: string): SessionDto | null {
+		return unitOfWork(store, (tx) => {
+			const session = findSessionById(tx, id);
+			if (session === null) {
+				return null;
+			}
+			const headSeq = maxEntrySeq(tx, id);
+			const active = findActiveTurn(tx, id);
+			return toSessionDto(session, headSeq, active?.id ?? null);
+		});
+	}
+
 	function updateSessionService(id: string, input: UpdateSessionRequest): SessionDto {
 		const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
 		if (existing === null) {
@@ -1740,16 +1752,28 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		if (existing.status === "closed") {
 			throw new AppError("session_closed", "The session is closed.", 409);
 		}
-		if (input.permissionMode === "auto") {
-			throw new AppError(
-				"auto_mode_unavailable",
-				"Auto edit mode is not available here.",
-				422,
-			);
-		}
 		const fields = Object.entries(input).filter(([, value]) => value !== undefined);
 		if (fields.length === 0) {
 			throw new AppError("invalid_request", "At least one field is required.", 400);
+		}
+		if (input.permissionMode === "auto" && existing.projectId === null) {
+			throw new AppError(
+				"auto_mode_unavailable",
+				"Auto edit mode requires a project session.",
+				422,
+			);
+		}
+		const onlyPermissionMode =
+			input.title === undefined &&
+			input.modelRef === undefined &&
+			input.thinkingLevel === undefined &&
+			input.permissionMode !== undefined;
+		if (onlyPermissionMode && input.permissionMode === existing.permissionMode) {
+			const dto = sessionDtoById(id);
+			if (dto === null) {
+				throw sessionNotFound();
+			}
+			return dto;
 		}
 		const createdAt = isoNow(now);
 		const runtime = runtimeFor(id);
@@ -1757,6 +1781,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			"session.update",
 			{ origin: "operator", projectId: existing.projectId, sessionId: id },
 			(ctx, tx) => {
+				const current = findSessionById(tx, id);
+				if (current === null) {
+					throw sessionNotFound();
+				}
+				if (current.status === "closed") {
+					throw new AppError("session_closed", "The session is closed.", 409);
+				}
 				if (input.title !== undefined) {
 					updateSession(ctx, tx, id, { title: redaction.redact(input.title) });
 				}
@@ -1766,11 +1797,34 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				if (input.thinkingLevel !== undefined) {
 					updateSession(ctx, tx, id, { thinkingLevel: input.thinkingLevel });
 				}
-				if (input.permissionMode === "ask") {
+				if (input.permissionMode === "auto" && current.permissionMode !== "auto") {
+					if (current.projectId === null) {
+						throw new AppError(
+							"auto_mode_unavailable",
+							"Auto edit mode requires a project session.",
+							422,
+						);
+					}
+					updateSession(ctx, tx, id, { permissionMode: "auto" });
+					if (authority.findSessionAutoGrant(tx, id, "edit") === null) {
+						authority.mintSessionGrant(tx, {
+							projectId: current.projectId,
+							sessionId: id,
+							capability: "edit",
+							scope: "session",
+							provenance: "auto_mode",
+						});
+					}
+				} else if (input.permissionMode === "ask" && current.permissionMode !== "ask") {
 					updateSession(ctx, tx, id, { permissionMode: "ask" });
+					authority.revokeSessionAutoGrants(tx, id);
 				}
 				bumpSessionRev(ctx, tx, id, createdAt, runtime.transientRev);
-				return findSessionById(tx, id) as SessionRecord;
+				const result = findSessionById(tx, id);
+				if (result === null) {
+					throw sessionNotFound();
+				}
+				return result;
 			},
 			undefined,
 		);

@@ -17,6 +17,7 @@ import {
 import {
 	findEffectiveGrant,
 	findGrantById,
+	findLiveSessionAutoGrant,
 	findLiveSessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
@@ -50,6 +51,7 @@ export {
 export {
 	findEffectiveGrant,
 	findGrantById,
+	findLiveSessionAutoGrant,
 	findLiveSessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
@@ -126,6 +128,7 @@ export type Authority = {
 	revokeSessionAutoGrants(tx: TxScope, sessionId: string): number;
 	findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null;
 	findSessionDefaultReadGrant(tx: TxScope, sessionId: string, projectId: string): AuthGrant | null;
+	findSessionAutoGrant(tx: TxScope, sessionId: string, capability: GrantCapability): AuthGrant | null;
 	mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant;
 	grants: AuthorityGrantsFacade;
 };
@@ -256,6 +259,8 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		findEffectiveGrant: (tx, query) => findEffectiveGrant(tx, query),
 		findSessionDefaultReadGrant: (tx, sessionId, projectId) =>
 			findLiveSessionDefaultReadGrant(tx, sessionId, projectId),
+		findSessionAutoGrant: (tx, sessionId, capability) =>
+			findLiveSessionAutoGrant(tx, sessionId, capability),
 		mintSessionGrant,
 		grants,
 	};

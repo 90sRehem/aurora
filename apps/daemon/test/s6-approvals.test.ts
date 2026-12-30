@@ -1165,3 +1165,202 @@ describe("S6 approval-gated tools", () => {
 	});
 
 });
+
+describe("S8 auto edit mode", () => {
+	test("auto PATCH mints one session edit grant with provenance auto_mode and auto->ask revokes only auto grants", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		const world = await openWorld({ faux });
+		try {
+			const grantService = createGrantAuthority({
+				store: world.store,
+				projectRepository: createProjectRepository(),
+				authority: world.authority,
+			});
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			const manual = grantService.create({
+				requestId: "req-s8-manual-001",
+				scope: "session",
+				capability: "edit",
+				projectId: world.projectId,
+				sessionId: session.id,
+			});
+			const approvalGrant = unitOfWork(world.store, (tx) =>
+				world.authority.mintSessionGrant(tx, {
+					projectId: world.projectId,
+					sessionId: session.id,
+					capability: "edit",
+					scope: "session",
+					provenance: "approval",
+				}),
+			);
+			const auto = world.service.updateSession(session.id, { permissionMode: "auto" });
+			expect(auto.permissionMode).toBe("auto");
+			const autoGrants = world.store.sqlite
+				.query("SELECT id, scope, capability, provenance, revoked_at FROM auth_grant WHERE session_id = ? AND provenance = 'auto_mode';")
+				.all(session.id) as Array<{ id: string; scope: string; capability: string; provenance: string; revoked_at: string | null }>;
+			expect(autoGrants.length).toBe(1);
+			expect(autoGrants[0]).toMatchObject({
+				scope: "session",
+				capability: "edit",
+				provenance: "auto_mode",
+				revoked_at: null,
+			});
+			const auditsAfterFirst = (
+				world.store.sqlite.query("SELECT COUNT(*) AS count FROM effect_audit WHERE action = 'session.update';").get() as { count: number }
+			).count;
+			expect(auditsAfterFirst).toBe(1);
+
+			// Repeating auto changes nothing.
+			const repeated = world.service.updateSession(session.id, { permissionMode: "auto" });
+			expect(repeated.permissionMode).toBe("auto");
+			expect(
+				(world.store.sqlite.query("SELECT COUNT(*) AS count FROM effect_audit WHERE action = 'session.update';").get() as { count: number }).count,
+			).toBe(1);
+			expect(
+				(world.store.sqlite.query("SELECT COUNT(*) AS count FROM auth_grant WHERE session_id = ? AND provenance = 'auto_mode';").get(session.id) as { count: number }).count,
+			).toBe(1);
+
+			const ask = world.service.updateSession(session.id, { permissionMode: "ask" });
+			expect(ask.permissionMode).toBe("ask");
+			const autoState = world.store.sqlite
+				.query("SELECT revoked_at FROM auth_grant WHERE id = ?;")
+				.get(autoGrants[0]?.id ?? "") as { revoked_at: string | null };
+			expect(autoState.revoked_at).not.toBeNull();
+			for (const grantId of [manual.id, approvalGrant.id]) {
+				const state = world.store.sqlite
+					.query("SELECT revoked_at FROM auth_grant WHERE id = ?;")
+					.get(grantId) as { revoked_at: string | null };
+				expect(state.revoked_at).toBeNull();
+			}
+			const auditsAfterAsk = (
+				world.store.sqlite.query("SELECT COUNT(*) AS count FROM effect_audit WHERE action = 'session.update';").get() as { count: number }
+			).count;
+			world.service.updateSession(session.id, { permissionMode: "ask" });
+			expect(
+				(world.store.sqlite.query("SELECT COUNT(*) AS count FROM effect_audit WHERE action = 'session.update';").get() as { count: number }).count,
+			).toBe(auditsAfterAsk);
+
+			const chat = world.service.createSession({ cwd: testRoot() });
+			try {
+				world.service.updateSession(chat.id, { permissionMode: "auto" });
+			} catch (error) {
+				expect(error).toMatchObject({ code: "auto_mode_unavailable", httpStatus: 422 });
+			}
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	});
+
+	test("auto runs write and edit without approvals, keeps bash asking, and leaves parked approvals pending", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		faux.setResponses([
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "auto.txt", content: "auto" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("auto done"),
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("bash", { command: "touch blocked.txt" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("bash done"),
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("edit", { path: "parked.txt", oldText: "old", newText: "new" })],
+					{ stopReason: "toolUse" },
+				),
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("edit", { path: "second.txt", oldText: "old", newText: "new" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("edits done"),
+		]);
+		const world = await openWorld({ faux });
+		try {
+			writeFileSync(join(world.repo, "parked.txt"), "old");
+			writeFileSync(join(world.repo, "second.txt"), "old");
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			world.service.updateSession(session.id, { permissionMode: "auto" });
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-s8-auto-0001",
+				content: "auto write",
+			});
+			expect(await waitTurnTerminal(world.store, first.receipt.turnId)).toBe("confirmed");
+			expect(readFileSync(join(world.repo, "auto.txt"), "utf8")).toBe("auto");
+			expect(world.approvals.listApprovals("all").approvals.length).toBe(0);
+
+			const second = await world.service.sendMessage(session.id, {
+				requestId: "req-s8-auto-0002",
+				content: "bash",
+			});
+			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
+			const bashApproval = world.approvals.listApprovals("pending").approvals[0];
+			expect(bashApproval?.isolation).toBe("none");
+			world.approvals.resolveApproval(bashApproval?.id ?? "", { action: "deny" });
+			expect(await waitTurnTerminal(world.store, second.receipt.turnId)).toBe("confirmed");
+			expect(existsSync(join(world.repo, "blocked.txt"))).toBe(false);
+
+			// Park an edit approval by switching back to ask first.
+			world.service.updateSession(session.id, { permissionMode: "ask" });
+			const third = await world.service.sendMessage(session.id, {
+				requestId: "req-s8-auto-0003",
+				content: "park edit",
+			});
+			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
+			const parked = world.approvals.listApprovals("pending").approvals[0];
+			// Enable auto while the edit is parked: the parked approval stays pending.
+			world.service.updateSession(session.id, { permissionMode: "auto" });
+			expect(world.approvals.listApprovals("pending").approvals[0]?.id).toBe(parked?.id);
+			world.approvals.resolveApproval(parked?.id ?? "", { action: "deny" });
+			expect(await waitTurnTerminal(world.store, third.receipt.turnId)).toBe("confirmed");
+			// The next edit call ran without a new approval.
+			expect(readFileSync(join(world.repo, "parked.txt"), "utf8")).toBe("old");
+			expect(readFileSync(join(world.repo, "second.txt"), "utf8")).toBe("new");
+			expect(
+				(world.store.sqlite.query("SELECT COUNT(*) AS count FROM approval_request;").get() as { count: number }).count,
+			).toBe(2);
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	}, 10000);
+
+	test("forks always start in ask and close revokes the auto grant", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		const world = await openWorld({ faux });
+		try {
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			world.service.updateSession(session.id, { permissionMode: "auto" });
+			const child = await world.service.forkSession(session.id, { atSeq: 0 });
+			expect(child.permissionMode).toBe("ask");
+			const autoGrants = world.store.sqlite
+				.query("SELECT id FROM auth_grant WHERE session_id = ? AND provenance = 'auto_mode';")
+				.all(session.id) as Array<{ id: string }>;
+			expect(autoGrants.length).toBe(1);
+			await world.service.closeSession(session.id);
+			const closedGrant = world.store.sqlite
+				.query("SELECT revoked_at FROM auth_grant WHERE id = ?;")
+				.get(autoGrants[0]?.id ?? "") as { revoked_at: string | null };
+			expect(closedGrant.revoked_at).not.toBeNull();
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	});
+});

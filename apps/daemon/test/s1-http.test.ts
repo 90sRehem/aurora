@@ -436,7 +436,7 @@ describe("daemon http surface", () => {
 			const body = (await response.json()) as Record<string, unknown>;
 			expect(body).toMatchObject({
 				status: "ok",
-				protocolVersion: 1,
+				protocolVersion: 2,
 				instanceId: daemon.instanceId,
 				pid: process.pid,
 				activeSessions: 0,
@@ -769,7 +769,7 @@ describe("daemon http surface", () => {
 			expect(record.instanceId).toBe(daemon.instanceId);
 			expect(record.pid).toBe(process.pid);
 			expect(record.port).toBe(daemon.port);
-			expect(record.protocolVersion).toBe(1);
+			expect(record.protocolVersion).toBe(2);
 			expect(record.token).toBe(daemon.token);
 			const mode = statSync(discoveryPath).mode & 0o777;
 			expect(mode & 0o077).toBe(0);

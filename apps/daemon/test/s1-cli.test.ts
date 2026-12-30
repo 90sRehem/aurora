@@ -406,7 +406,7 @@ describe("daemon CLI lifecycle", () => {
 			fetch: () =>
 				Response.json({
 					status: "ok",
-					protocolVersion: 2,
+					protocolVersion: 1,
 					instanceId: "proto-instance",
 					pid: process.pid,
 					uptimeMs: 1,

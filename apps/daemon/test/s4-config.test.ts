@@ -371,7 +371,7 @@ describe("invalid config and keybindings", () => {
 				expect(config.keymap.global?.quit).toEqual([]);
 				expect(config.keymap.global?.which_key).toEqual(["space"]);
 				expect(config.keymap.chat?.send).toEqual(["ctrl+enter"]);
-				expect(config.keymap.chat?.newline).toEqual(["shift+enter"]);
+				expect(config.keymap.chat?.newline).toEqual(["shift+enter", "alt+enter"]);
 				expect(config.keymap.approvals?.approve).toEqual(["a"]);
 			},
 		);

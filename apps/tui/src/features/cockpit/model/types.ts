@@ -1,0 +1,116 @@
+import type { TextareaRenderable } from "@opentui/core";
+import type {
+	Approval,
+	ConfigView,
+	Entry,
+	MessageReceipt,
+	Project,
+	Session,
+	Turn,
+} from "@aurora/contracts";
+import type { StoredUiState } from "../../../shared/state-file";
+import type { CenterTab, FocusPane, RightTab, ShellMode } from "./types-enums";
+
+export type CockpitOverlay =
+	| { readonly kind: "none" }
+	| { readonly kind: "leader" }
+	| { readonly kind: "next" };
+
+export type FormState =
+	| { readonly kind: "none" }
+	| {
+			readonly kind: "new_session";
+			readonly projectId: string | null;
+			readonly title: string;
+			readonly isolated: boolean;
+			readonly field: "project" | "title" | "isolated";
+			readonly error: string | null;
+	  }
+	| {
+			readonly kind: "register_project";
+			readonly rootPath: string;
+			readonly name: string;
+			readonly field: "rootPath" | "name";
+			readonly error: string | null;
+	  };
+
+export type ConfirmState =
+	| { readonly kind: "none" }
+	| {
+			readonly kind: "discard_worktree" | "discard_ignored";
+			readonly sessionId: string;
+			readonly title: string;
+			readonly lines: readonly string[];
+			readonly confirmDigest: string | null;
+			readonly confirmPath: string | null;
+			readonly armedAt: number;
+			readonly error: string | null;
+	  };
+
+export type CockpitState = {
+	readonly booted: boolean;
+	readonly config: ConfigView | null;
+	readonly sessions: readonly Session[];
+	readonly projects: readonly Project[];
+	readonly approvals: readonly Approval[];
+	readonly activeSessionId: string | null;
+	readonly activeProjectId: string | null;
+	readonly entries: readonly Entry[];
+	readonly turns: readonly Turn[];
+	readonly fragment: { readonly turnId: string; readonly text: string } | null;
+	readonly mode: ShellMode;
+	readonly focus: FocusPane;
+	readonly centerTab: CenterTab;
+	readonly rightTab: RightTab;
+	readonly stored: StoredUiState;
+	readonly draft: string;
+	readonly composerRevision: number;
+	readonly overlay: CockpitOverlay;
+	readonly form: FormState;
+	readonly confirm: ConfirmState;
+	readonly statusMessage: string | null;
+	readonly banner: string | null;
+	readonly connected: boolean;
+	readonly daemonVersion: number;
+	readonly lastSeq: number;
+	readonly sessionListVersion: number;
+	readonly now: number;
+};
+
+export type CockpitActions = {
+	readonly setDraft: (text: string) => void;
+	readonly submitDraft: () => Promise<void>;
+	readonly abortActive: () => Promise<void>;
+	readonly quit: () => void;
+	readonly setMode: (mode: ShellMode) => void;
+	readonly setFocus: (focus: FocusPane) => void;
+	readonly selectSession: (id: string) => void;
+	readonly selectProjectContext: (id: string | null) => void;
+	readonly setCenterTab: (tab: CenterTab) => void;
+	readonly setRightTab: (tab: RightTab) => void;
+	readonly toggleLeftSidebar: () => void;
+	readonly cycleLeftSidebar: () => void;
+	readonly toggleRightSidebar: () => void;
+	readonly setLeftWidth: (width: number) => void;
+	readonly setRightWidth: (width: number) => void;
+	readonly openOverlay: (overlay: CockpitOverlay) => void;
+	readonly closeOverlay: () => void;
+	readonly setStatusMessage: (message: string | null) => void;
+	readonly handleSessionEvent: (event: { readonly event: string; readonly data: unknown }) => void;
+	readonly handleDaemonEvent: (event: { readonly event: string; readonly data: unknown }) => void;
+	readonly handleApprovalEvent: (event: { readonly event: string; readonly data: unknown }) => void;
+	readonly onQuit: () => void;
+};
+
+export type CockpitController = {
+	readonly state: CockpitState;
+	readonly actions: CockpitActions;
+	readonly width: number;
+	readonly height: number;
+	readonly composerRef: { readonly current: TextareaRenderable | null };
+};
+
+export type ReceiptSummary = Pick<
+	MessageReceipt,
+	"requestId" | "turnId" | "seq" | "currentStatus"
+>;

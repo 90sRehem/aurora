@@ -1,4 +1,9 @@
-import type { EffectCapability, EffectOrigin, OperationCapability } from "../../shared/effect-context";
+import {
+	workspaceTarget,
+	type EffectCapability,
+	type EffectOrigin,
+	type OperationCapability,
+} from "../../shared/effect-context";
 
 export type EffectInput = {
 	readonly origin: EffectOrigin;
@@ -23,6 +28,11 @@ export type OperationDefinition = {
 	readonly deriveTarget: (input: EffectInput) => string;
 };
 
+function repoTarget(input: EffectInput): string {
+	const relPath = input.path ?? input.target ?? "";
+	return workspaceTarget(input.projectId ?? null, relPath);
+}
+
 export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 	"project.register": {
 		action: "project.register",
@@ -30,6 +40,69 @@ export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 		allowedOrigins: ["operator"],
 		mode: "db",
 		deriveTarget: (input) => `project:${input.projectId ?? "unknown"}`,
+	},
+	"grant.create": {
+		action: "grant.create",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: (input) => `project:${input.projectId ?? "unknown"}`,
+	},
+	"grant.revoke": {
+		action: "grant.revoke",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: (input) => `grant:${input.grantId ?? "unknown"}`,
+	},
+	"config.override.write": {
+		action: "config.override.write",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: () => "config:theme",
+	},
+	"config.override.clear": {
+		action: "config.override.clear",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: () => "config:theme",
+	},
+	"effect.recover": {
+		action: "effect.recover",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: () => "effect_audit:reserved",
+	},
+	"repo.read": {
+		action: "repo.read",
+		capability: "read",
+		allowedOrigins: ["session", "factory_run"],
+		mode: "external",
+		deriveTarget: repoTarget,
+	},
+	"repo.write": {
+		action: "repo.write",
+		capability: "edit",
+		allowedOrigins: ["session", "factory_run"],
+		mode: "external",
+		deriveTarget: repoTarget,
+	},
+	"shell.exec": {
+		action: "shell.exec",
+		capability: "shell",
+		allowedOrigins: ["session", "factory_run"],
+		mode: "external",
+		deriveTarget: (input) => (typeof input.target === "string" ? input.target : "shell"),
+	},
+	"pr.merge": {
+		action: "pr.merge",
+		capability: "merge",
+		allowedOrigins: ["session", "factory_run"],
+		mode: "external",
+		deriveTarget: (input) => (typeof input.target === "string" ? input.target : "unknown"),
 	},
 };
 

@@ -183,16 +183,19 @@ export function errorResponse(
 }
 
 function shapeIssues(issues: readonly IssueLike[]): Array<{ path: string; message: string }> {
-	return issues.map((issue) => {
+	const shaped: Array<{ path: string; message: string }> = [];
+	for (const issue of issues) {
 		const parts = (issue.path ?? []).map((part) => String(part));
+		const message = sanitizeMessage(issue.message ?? "Invalid value.");
 		if (issue.code === "unrecognized_keys" && Array.isArray(issue.keys)) {
-			parts.push(...issue.keys);
+			for (const key of issue.keys) {
+				shaped.push({ path: [...parts, key].join("."), message });
+			}
+			continue;
 		}
-		return {
-			path: parts.join("."),
-			message: sanitizeMessage(issue.message ?? "Invalid value."),
-		};
-	});
+		shaped.push({ path: parts.join("."), message });
+	}
+	return shaped;
 }
 
 function bearerMatches(request: Request, token: string): boolean {

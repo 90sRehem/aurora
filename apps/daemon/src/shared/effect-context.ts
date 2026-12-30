@@ -2,6 +2,17 @@ import { AppError } from "./errors";
 
 export type EffectOrigin = "session" | "factory_run" | "operator" | "system";
 
+export class EffectIndeterminate extends Error {
+	constructor(message = "The external effect outcome is indeterminate.") {
+		super(message);
+		this.name = "EffectIndeterminate";
+	}
+}
+
+export function workspaceTarget(projectId: string | null, relPath: string): string {
+	return `workspace:${projectId ?? "none"}:${relPath}`;
+}
+
 export type EffectCapability = "read" | "edit" | "shell" | "delivery" | "merge";
 
 export type OperationCapability = EffectCapability | "none";

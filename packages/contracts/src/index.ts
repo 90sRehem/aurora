@@ -66,4 +66,35 @@ export const ProjectResponseSchema = z.strictObject({
 	project: ProjectSchema,
 });
 
+export const GrantScopeSchema = z.enum(["once", "session", "always"]);
+export type GrantScope = z.infer<typeof GrantScopeSchema>;
+
+export const GrantCapabilitySchema = z.enum(["read", "edit", "shell", "delivery", "merge"]);
+export type GrantCapability = z.infer<typeof GrantCapabilitySchema>;
+
+export const GrantSchema = z.strictObject({
+	id: z.string(),
+	scope: GrantScopeSchema,
+	capability: GrantCapabilitySchema,
+	projectId: z.string().nullable(),
+	sessionId: z.string().nullable(),
+	spentAt: z.string().nullable(),
+	revokedAt: z.string().nullable(),
+	createdAt: z.string(),
+});
+export type GrantDto = z.infer<typeof GrantSchema>;
+
+export const CreateGrantRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+	scope: GrantScopeSchema,
+	capability: GrantCapabilitySchema,
+	projectId: z.string().min(1),
+	sessionId: z.string().min(1).optional(),
+});
+export type CreateGrantRequest = z.infer<typeof CreateGrantRequestSchema>;
+
+export const GrantResponseSchema = z.strictObject({ grant: GrantSchema });
+
+export const RevokeGrantResponseSchema = z.strictObject({ revoked: z.literal(true) });
+
 export type ContractsPackage = "@aurora/contracts";

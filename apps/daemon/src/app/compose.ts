@@ -1,29 +1,47 @@
 import { authorityMigrations, createAuthority } from "../entities/authority";
-import { projectMigrations } from "../entities/project";
+import { createProjectRepository, projectMigrations } from "../entities/project";
+import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
 	createRegisterProject,
 	listProjectsRoute,
 	registerProjectRoute,
 } from "../features/register-project";
-import type { Migration } from "../shared/store";
+import type { Migration, Store } from "../shared/store";
 import type { DaemonPrepareContext, DaemonPrepared } from "./daemon-lifecycle";
 
 export function composedMigrations(): readonly Migration[] {
 	return [...projectMigrations, ...authorityMigrations];
 }
 
-export function composedRecoveryHooks(): readonly (() => void)[] {
-	return [];
+export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
+	return [
+		(store) => {
+			const authority = createAuthority({ store });
+			authority.recoverReserved();
+		},
+	];
 }
 
 export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
 	const authority = createAuthority({ store: context.store, now: context.now });
-	const service = createRegisterProject({
+	const projectRepository = createProjectRepository();
+	const projectService = createRegisterProject({
 		store: context.store,
 		authority,
 		now: context.now,
 	});
+	const grantService = createGrantAuthority({
+		store: context.store,
+		projectRepository,
+		authority,
+		now: context.now,
+	});
 	return {
-		routes: [listProjectsRoute(service), registerProjectRoute(service)],
+		routes: [
+			listProjectsRoute(projectService),
+			registerProjectRoute(projectService),
+			grantCreateRoute(grantService),
+			grantRevokeRoute(grantService),
+		],
 	};
 }

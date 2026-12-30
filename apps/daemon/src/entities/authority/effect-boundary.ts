@@ -1,20 +1,99 @@
-import { createEffectContext, type EffectContext } from "../../shared/effect-context";
+import {
+	createEffectContext,
+	createEffectPermit,
+	defaultExecutorIsolation,
+	EffectIndeterminate,
+	type EffectContext,
+	type EffectPermit,
+	type ExecutorIsolation,
+} from "../../shared/effect-context";
 import { AppError } from "../../shared/errors";
 import { newPrefixedId } from "../../shared/ids";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 import {
 	insertAuditRow,
 	listAuditRows,
+	listAuditRowsByOutcome,
+	markReservedUnknown,
+	updateAuditRow,
 	type AuditInsert,
 	type EffectAuditRecord,
 } from "./audit";
+import {
+	listCandidateGrants,
+	markGrantSpent,
+	type AuthGrant,
+} from "./grants";
 import { lookupOperation, type EffectInput, type OperationDefinition } from "./operations";
+
+export type MergeApproval = {
+	readonly approvalId: string;
+	readonly target: string;
+	readonly approvedHeadSha: string;
+	readonly expiresAt: string;
+};
+
+export type MergeAuthority = {
+	resolve(target: string): MergeApproval | null;
+};
+
+export type ChecksProbeStatus = "green" | "pending" | "failing" | "missing";
+
+export type ChecksProbe = {
+	status(target: string, headSha: string): Promise<ChecksProbeStatus>;
+};
 
 export type EffectBoundaryOptions = {
 	readonly store: Store;
 	readonly now: () => Date;
 	readonly newOperationId: () => string;
+	readonly checksProbe?: ChecksProbe;
+	readonly mergeAuthority?: MergeAuthority;
+	readonly executorIsolation?: ExecutorIsolation;
 };
+
+export type EffectBoundary = {
+	run<T>(
+		operationName: string,
+		input: EffectInput,
+		apply: (context: EffectContext, tx: TxScope) => T,
+		tx?: TxScope,
+	): T;
+	runExternal<T>(
+		operationName: string,
+		input: EffectInput,
+		call: (permit: EffectPermit) => Promise<T>,
+	): Promise<T>;
+	listEffects(): readonly EffectAuditRecord[];
+	listUncertain(): readonly EffectAuditRecord[];
+	recoverReserved(): number;
+};
+
+class BoundaryRefusal extends Error {
+	readonly code: string;
+	readonly status: number;
+	readonly details: Record<string, unknown>;
+	readonly grantId: string | null;
+
+	constructor(
+		code: string,
+		message: string,
+		status: number,
+		details: Record<string, unknown> = {},
+		grantId: string | null = null,
+	) {
+		super(message);
+		this.name = code;
+		this.code = code;
+		this.status = status;
+		this.details = details;
+		this.grantId = grantId;
+	}
+
+	toAppError(): AppError {
+		return new AppError(this.code, this.message, this.status, this.details);
+	}
+}
 
 function isThenable(value: unknown): boolean {
 	return (
@@ -24,17 +103,31 @@ function isThenable(value: unknown): boolean {
 	);
 }
 
-function withInternalContext<T>(
-	init: {
-		readonly operationId: string;
-		readonly action: string;
-		readonly origin: EffectInput["origin"];
-		readonly target: string;
-		readonly projectId: string | null;
-		readonly sessionId: string | null;
-	},
-	fn: (context: EffectContext) => T,
-): T {
+function isTimeoutFailure(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		(error.name.toLowerCase().includes("timeout") ||
+			error.message.toLowerCase().includes("timed out"))
+	);
+}
+
+function failureReason(error: unknown): string {
+	if (error instanceof AppError) {
+		return error.code;
+	}
+	return "failed";
+}
+
+type InternalContextInit = {
+	readonly operationId: string;
+	readonly action: string;
+	readonly origin: EffectInput["origin"];
+	readonly target: string;
+	readonly projectId: string | null;
+	readonly sessionId: string | null;
+};
+
+function withInternalContext<T>(init: InternalContextInit, fn: (context: EffectContext) => T): T {
 	const state = createEffectContext({
 		operationId: init.operationId,
 		action: init.action,
@@ -51,7 +144,11 @@ function withInternalContext<T>(
 	}
 }
 
-function safeTarget(op: OperationDefinition | null, operationName: string, input: EffectInput): string {
+function safeTarget(
+	op: OperationDefinition | null,
+	operationName: string,
+	input: EffectInput,
+): string {
 	if (op !== null) {
 		try {
 			const target = op.deriveTarget(input);
@@ -68,16 +165,118 @@ function safeTarget(op: OperationDefinition | null, operationName: string, input
 	return operationName;
 }
 
-export function createEffectBoundary(options: EffectBoundaryOptions): {
-	run<T>(
-		operationName: string,
-		input: EffectInput,
-		apply: (context: EffectContext, tx: TxScope) => T,
-		tx?: TxScope,
-	): T;
-	listEffects(): readonly EffectAuditRecord[];
-} {
+const SCOPE_RANK: Readonly<Record<"once" | "session" | "always", number>> = {
+	once: 1,
+	session: 2,
+	always: 3,
+};
+
+function pickNarrowest(candidates: readonly AuthGrant[]): AuthGrant | null {
+	const sorted = candidates.toSorted((left, right) => {
+		const rankDiff = SCOPE_RANK[left.scope] - SCOPE_RANK[right.scope];
+		if (rankDiff !== 0) {
+			return rankDiff;
+		}
+		if (left.createdAt !== right.createdAt) {
+			return left.createdAt < right.createdAt ? -1 : 1;
+		}
+		return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+	});
+	return sorted[0] ?? null;
+}
+
+function matchAndSpendGrant(
+	scope: TxScope,
+	context: EffectContext,
+	definition: OperationDefinition,
+	input: EffectInput,
+	target: string,
+	at: string,
+): AuthGrant | null {
+	if (input.origin === "operator" || input.origin === "system") {
+		return null;
+	}
+	const capability = definition.capability;
+	if (capability === "none") {
+		throw new BoundaryRefusal(
+			"missing_grant",
+			"No matching grant authorizes this effect.",
+			403,
+			{ requiredScope: capability, target },
+		);
+	}
+	const projectId = input.projectId ?? null;
+	const sessionId = input.sessionId ?? null;
+	const candidates = listCandidateGrants(scope, {
+		capability,
+		projectId,
+		sessionId,
+	});
+	const scoped =
+		capability === "merge"
+			? candidates.filter((candidate) => candidate.scope === "once")
+			: candidates;
+	const live = scoped.filter(
+		(candidate) => candidate.scope !== "once" || candidate.spentAt === null,
+	);
+	if (live.length === 0) {
+		const spentOnce = scoped.find(
+			(candidate) => candidate.scope === "once" && candidate.spentAt !== null,
+		);
+		if (spentOnce !== undefined) {
+			throw new BoundaryRefusal(
+				"grant_spent",
+				"The matching once grant has already been spent.",
+				403,
+				{ requiredScope: capability, target },
+				spentOnce.id,
+			);
+		}
+		throw new BoundaryRefusal(
+			"missing_grant",
+			"No matching grant authorizes this effect.",
+			403,
+			{ requiredScope: capability, target },
+		);
+	}
+	const chosen = pickNarrowest(live);
+	if (chosen === null) {
+		throw new BoundaryRefusal(
+			"missing_grant",
+			"No matching grant authorizes this effect.",
+			403,
+			{ requiredScope: capability, target },
+		);
+	}
+	if (chosen.scope === "once") {
+		const spent = markGrantSpent(context, scope, chosen.id, at);
+		if (!spent) {
+			throw new BoundaryRefusal(
+				"grant_spent",
+				"The matching once grant has already been spent.",
+				403,
+				{ requiredScope: capability, target },
+				chosen.id,
+			);
+		}
+	}
+	return chosen;
+}
+
+export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoundary {
 	const { store, now, newOperationId } = options;
+	const checksProbe: ChecksProbe = options.checksProbe ?? {
+		async status() {
+			return "missing";
+		},
+	};
+	const mergeAuthority: MergeAuthority = options.mergeAuthority ?? {
+		resolve() {
+			return null;
+		},
+	};
+	const executorIsolation: ExecutorIsolation =
+		options.executorIsolation ?? defaultExecutorIsolation();
 
 	function writeInOwnTransaction(row: AuditInsert): void {
 		unitOfWork(store, (tx) => {
@@ -97,35 +296,48 @@ export function createEffectBoundary(options: EffectBoundaryOptions): {
 		});
 	}
 
-	function recordRefusal(
-		outerTx: TxScope | undefined,
+	function buildRefusedRow(
 		operationName: string,
 		input: EffectInput,
 		op: OperationDefinition | null,
-		reason: string,
-		message: string,
-		status: number,
-	): never {
+		refusal: BoundaryRefusal,
+	): AuditInsert {
 		const at = now().toISOString();
-		const row: AuditInsert = {
+		return {
 			operationId: newOperationId(),
 			origin: input.origin,
 			action: op?.action ?? operationName,
 			target: safeTarget(op, operationName, input),
-			grantId: null,
+			grantId: refusal.grantId,
 			outcome: "refused",
-			reason,
+			reason: refusal.code,
 			createdAt: at,
 			settledAt: at,
 		};
-		if (outerTx !== undefined) {
-			outerTx.afterRollback(() => {
-				writeInOwnTransaction(row);
-			});
-		} else {
+	}
+
+	function refuseImmediately(
+		operationName: string,
+		input: EffectInput,
+		op: OperationDefinition | null,
+		refusal: BoundaryRefusal,
+	): never {
+		writeInOwnTransaction(buildRefusedRow(operationName, input, op, refusal));
+		throw refusal.toAppError();
+	}
+
+	function refuseInScope(
+		scope: TxScope,
+		operationName: string,
+		input: EffectInput,
+		op: OperationDefinition | null,
+		refusal: BoundaryRefusal,
+	): never {
+		const row = buildRefusedRow(operationName, input, op, refusal);
+		scope.afterRollback(() => {
 			writeInOwnTransaction(row);
-		}
-		throw new AppError(reason, message, status);
+		});
+		throw refusal.toAppError();
 	}
 
 	function run<T>(
@@ -136,26 +348,28 @@ export function createEffectBoundary(options: EffectBoundaryOptions): {
 	): T {
 		const op = lookupOperation(operationName);
 		if (op === null) {
-			recordRefusal(
-				outerTx,
+			refuseImmediately(
 				operationName,
 				input,
 				null,
-				"unknown_operation",
-				"The operation is not in the operation catalog.",
-				400,
+				new BoundaryRefusal(
+					"unknown_operation",
+					"The operation is not in the operation catalog.",
+					400,
+				),
 			);
 		}
 		const definition: OperationDefinition = op;
 		if (!definition.allowedOrigins.includes(input.origin)) {
-			recordRefusal(
-				outerTx,
+			refuseImmediately(
 				operationName,
 				input,
 				definition,
-				"origin_not_allowed",
-				"The effect origin is not allowed for this operation.",
-				403,
+				new BoundaryRefusal(
+					"origin_not_allowed",
+					"The effect origin is not allowed for this operation.",
+					403,
+				),
 			);
 		}
 
@@ -175,25 +389,35 @@ export function createEffectBoundary(options: EffectBoundaryOptions): {
 		});
 
 		const execute = (scope: TxScope): T => {
+			let grant: AuthGrant | null = null;
+			try {
+				grant = matchAndSpendGrant(
+					scope,
+					contextState.context,
+					definition,
+					input,
+					target,
+					createdAt,
+				);
+			} catch (error) {
+				if (error instanceof BoundaryRefusal) {
+					refuseInScope(scope, operationName, input, definition, error);
+				}
+				throw error;
+			}
+
 			let failure: unknown = null;
 			scope.afterRollback(() => {
-				const at = now().toISOString();
-				const reason =
-					failure instanceof AppError
-						? failure.code
-						: failure instanceof Error
-							? failure.name
-							: "failed";
 				writeInOwnTransaction({
 					operationId,
 					origin: input.origin,
 					action: definition.action,
 					target,
-					grantId: null,
+					grantId: grant?.id ?? null,
 					outcome: "failed",
-					reason,
+					reason: failureReason(failure),
 					createdAt,
-					settledAt: at,
+					settledAt: now().toISOString(),
 				});
 			});
 
@@ -203,7 +427,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): {
 					origin: input.origin,
 					action: definition.action,
 					target,
-					grantId: null,
+					grantId: grant?.id ?? null,
 					outcome: "completed",
 					reason: null,
 					createdAt,
@@ -232,11 +456,232 @@ export function createEffectBoundary(options: EffectBoundaryOptions): {
 		}
 	}
 
+	async function runExternal<T>(
+		operationName: string,
+		input: EffectInput,
+		call: (permit: EffectPermit) => Promise<T>,
+	): Promise<T> {
+		const op = lookupOperation(operationName);
+		if (op === null) {
+			refuseImmediately(
+				operationName,
+				input,
+				null,
+				new BoundaryRefusal(
+					"unknown_operation",
+					"The operation is not in the operation catalog.",
+					400,
+				),
+			);
+		}
+		const definition: OperationDefinition = op;
+		if (!definition.allowedOrigins.includes(input.origin)) {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"origin_not_allowed",
+					"The effect origin is not allowed for this operation.",
+					403,
+				),
+			);
+		}
+
+		const target = definition.deriveTarget(input);
+		const operationId = newOperationId();
+		const createdAt = now().toISOString();
+		const projectId = input.projectId ?? null;
+		const sessionId = input.sessionId ?? null;
+		const headSha = typeof input.headSha === "string" ? input.headSha : "";
+
+		if (definition.action === "pr.merge") {
+			const status = await checksProbe.status(target, headSha);
+			if (status !== "green") {
+				refuseImmediately(
+					operationName,
+					input,
+					definition,
+					new BoundaryRefusal(
+						"checks_not_green",
+						"Required checks are not green for the expected head.",
+						409,
+						{ status },
+					),
+				);
+			}
+		}
+
+		const contextState = createEffectContext({
+			operationId,
+			action: definition.action,
+			capability: definition.capability,
+			origin: input.origin,
+			canonicalTarget: target,
+			projectId,
+			sessionId,
+		});
+
+		try {
+			unitOfWork(store, (scope) => {
+				try {
+					if (definition.action === "pr.merge") {
+						const approval = mergeAuthority.resolve(target);
+						if (approval === null) {
+							throw new BoundaryRefusal(
+								"merge_unauthorized",
+								"No live operator approval authorizes this merge.",
+								403,
+							);
+						}
+						if (approval.target !== target) {
+							throw new BoundaryRefusal(
+								"merge_target_mismatch",
+								"The merge approval belongs to another pull request.",
+								403,
+							);
+						}
+						const expiry = Date.parse(approval.expiresAt);
+						if (!Number.isFinite(expiry) || expiry <= now().getTime()) {
+							throw new BoundaryRefusal(
+								"merge_authorization_expired",
+								"The merge approval has expired.",
+								403,
+							);
+						}
+						if (headSha !== approval.approvedHeadSha) {
+							throw new BoundaryRefusal(
+								"head_mismatch",
+								"The pull request head does not match the approved head.",
+								409,
+							);
+						}
+					}
+					const grant = matchAndSpendGrant(
+						scope,
+						contextState.context,
+						definition,
+						input,
+						target,
+						createdAt,
+					);
+					insertAuditRow(contextState.context, scope, {
+						operationId,
+						origin: input.origin,
+						action: definition.action,
+						target,
+						grantId: grant?.id ?? null,
+						outcome: "reserved",
+						reason: null,
+						createdAt,
+						settledAt: null,
+					});
+				} catch (error) {
+					if (error instanceof BoundaryRefusal) {
+						refuseInScope(scope, operationName, input, definition, error);
+					}
+					throw error;
+				}
+			});
+		} finally {
+			contextState.close();
+		}
+
+		const permitState = createEffectPermit({
+			operationId,
+			action: definition.action,
+			capability: definition.capability,
+			canonicalTarget: target,
+			origin: input.origin,
+			projectId,
+			sessionId,
+			expectedHeadSha:
+				definition.action === "pr.merge" && headSha !== "" ? headSha : undefined,
+			isolation: definition.capability === "shell" ? executorIsolation : undefined,
+		});
+
+		let result!: T;
+		let failure: unknown = null;
+		let outcome: "completed" | "failed" | "unknown" = "completed";
+		let reason: string | null = null;
+		try {
+			result = await call(permitState.permit);
+		} catch (error) {
+			failure = error;
+			if (error instanceof EffectIndeterminate) {
+				outcome = "unknown";
+				reason = "indeterminate";
+			} else if (isTimeoutFailure(error)) {
+				outcome = "unknown";
+				reason = "timeout";
+			} else {
+				outcome = "failed";
+				reason = failureReason(error);
+			}
+		}
+
+		try {
+			const settleState = createEffectContext({
+				operationId,
+				action: definition.action,
+				capability: definition.capability,
+				origin: input.origin,
+				canonicalTarget: target,
+				projectId,
+				sessionId,
+			});
+			try {
+				unitOfWork(store, (tx) => {
+					updateAuditRow(
+						settleState.context,
+						tx,
+						operationId,
+						outcome,
+						reason,
+						now().toISOString(),
+					);
+				});
+			} finally {
+				settleState.close();
+			}
+		} finally {
+			permitState.close();
+		}
+
+		if (failure !== null) {
+			throw failure;
+		}
+		return result;
+	}
+
 	function listEffects(): readonly EffectAuditRecord[] {
 		return unitOfWork(store, (tx) => listAuditRows(tx));
 	}
 
-	return { run, listEffects };
+	function listUncertain(): readonly EffectAuditRecord[] {
+		return unitOfWork(store, (tx) => listAuditRowsByOutcome(tx, "unknown"));
+	}
+
+	function recoverReserved(): number {
+		const state = createEffectContext({
+			operationId: newOperationId(),
+			action: "effect.recover",
+			capability: "none",
+			origin: "system",
+			canonicalTarget: "effect_audit:reserved",
+			projectId: null,
+			sessionId: null,
+		});
+		try {
+			return unitOfWork(store, (tx) =>
+				markReservedUnknown(state.context, tx, "daemon_restart", now().toISOString()),
+			);
+		} finally {
+			state.close();
+		}
+	}
+
+	return { run, runExternal, listEffects, listUncertain, recoverReserved };
 }
 
 export function defaultNewOperationId(): string {

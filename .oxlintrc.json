@@ -12,6 +12,7 @@
 	},
 	"rules": {
 		"eslint/eqeqeq": "error",
+		"eslint/no-underscore-dangle": ["error", { "allow": ["__errno_location"] }],
 		"eslint/no-await-in-loop": "off",
 		"eslint/no-console": "error",
 		"typescript/consistent-type-imports": "error",

@@ -74,7 +74,7 @@ export type AllowedHostsOption =
 export type StartDaemonOptions = {
 	readonly paths: AuroraPaths;
 	readonly migrations?: readonly Migration[];
-	readonly recoveryHooks?: readonly (() => void)[];
+	readonly recoveryHooks?: readonly ((store: Store) => void)[];
 	readonly prepare?: (context: DaemonPrepareContext) => DaemonPrepared | void;
 	readonly port?: number;
 	readonly allowedHosts?: AllowedHostsOption;
@@ -326,7 +326,7 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 		}
 
 		for (const hook of options.recoveryHooks ?? []) {
-			hook();
+			hook(store);
 		}
 
 		const prepareContext: DaemonPrepareContext = {

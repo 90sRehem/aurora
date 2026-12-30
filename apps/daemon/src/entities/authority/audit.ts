@@ -1,6 +1,7 @@
 import { asc, eq } from "drizzle-orm";
 import { assertEffectContextOpen, type EffectContext, type EffectOrigin } from "../../shared/effect-context";
 import type { TxScope } from "../../shared/store";
+import { changesOf } from "./grants";
 import { effectAudit, type EffectAuditRow } from "./schema";
 
 export type AuditOutcome = "refused" | "reserved" | "completed" | "failed" | "unknown";
@@ -51,6 +52,21 @@ export function updateAuditRow(
 		.set({ outcome, reason, settledAt })
 		.where(eq(effectAudit.operationId, operationId))
 		.run();
+}
+
+export function markReservedUnknown(
+	ctx: EffectContext,
+	tx: TxScope,
+	reason: string,
+	settledAt: string,
+): number {
+	assertEffectContextOpen(ctx);
+	const result = tx.db
+		.update(effectAudit)
+		.set({ outcome: "unknown", reason, settledAt })
+		.where(eq(effectAudit.outcome, "reserved"))
+		.run();
+	return changesOf(result);
 }
 
 export function findAuditRow(tx: TxScope, operationId: string): EffectAuditRecord | null {

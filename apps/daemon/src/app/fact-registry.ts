@@ -19,7 +19,10 @@ export const factClaims: readonly FactClaim[] = [
 		id: "authority-grant",
 		ownerSlice: "entities/authority",
 		tables: ["auth_grant", "grant_request"],
-		writerPaths: ["entities/authority/migrations.ts"],
+		writerPaths: [
+			"entities/authority/migrations.ts",
+			"entities/authority/grants.ts",
+		],
 	},
 	{
 		id: "authority-audit",

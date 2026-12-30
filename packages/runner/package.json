@@ -8,5 +8,8 @@
 		"typecheck": "tsc --noEmit",
 		"lint": "oxlint .",
 		"test": "bun test --max-concurrency=1 --pass-with-no-tests"
+	},
+	"dependencies": {
+		"@aurora/contracts": "workspace:*"
 	}
 }

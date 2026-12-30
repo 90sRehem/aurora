@@ -45,7 +45,9 @@ export {
 	type ThemePreset,
 } from "./config/index";
 export {
+	abortSessionRoute,
 	createPiSessionService,
+	recoverSessionsBeforeBind,
 	createSessionRoute,
 	listSessionsRoute,
 	sendMessageRoute,

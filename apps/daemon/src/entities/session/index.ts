@@ -23,6 +23,7 @@ export {
 	listQueuedTurns,
 	listSessions,
 	listTurns,
+	listTurnsByStatus,
 	maxEntrySeq,
 	nextEntryAfter,
 	updateSession,

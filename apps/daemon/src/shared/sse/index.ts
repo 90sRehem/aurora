@@ -126,6 +126,7 @@ export class SseChannel {
 	#keepaliveQueued = false;
 	#lastRev = 0;
 	#started = false;
+	#controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
 
 	constructor(options: ChannelOptions) {
 		this.#options = options;
@@ -214,7 +215,7 @@ export class SseChannel {
 			this.#unsubscribe();
 			this.#unsubscribe = null;
 		}
-		this.#options.hub.release(this.#options.key);
+		this.#options.hub.release(this.#options.key, this);
 		this.#notify();
 	}
 
@@ -280,12 +281,24 @@ export class SseChannel {
 		}
 		this.#queue.length = 0;
 		this.#queueBytes = 0;
-		this.#options.hub.release(this.#options.key);
+		this.#options.hub.release(this.#options.key, this);
 		this.#notify();
 	}
 
 	cancel(): void {
 		this.#cleanup();
+	}
+
+	close(): void {
+		if (this.#closed) {
+			return;
+		}
+		this.#cleanup();
+		try {
+			this.#controllerRef?.close();
+		} catch {
+			// The consumer already closed or cancelled the stream.
+		}
 	}
 
 	createResponse(requestSignal?: AbortSignal): Response {
@@ -295,7 +308,11 @@ export class SseChannel {
 		}
 		const stream = new ReadableStream<Uint8Array>(
 			{
+				start: (controller) => {
+					this.#controllerRef = controller;
+				},
 				pull: async (controller) => {
+					this.#controllerRef = controller;
 					for (;;) {
 						const frame = this.#takeFrame();
 						if (frame !== null) {
@@ -361,6 +378,7 @@ export class SseHub {
 	readonly #options: Required<SseHubOptions>;
 	readonly #subscribers = new Map<string, Set<(event: SsePublishedEvent) => void>>();
 	readonly #perKey = new Map<string, number>();
+	readonly #channels = new Set<SseChannel>();
 	#total = 0;
 
 	constructor(options: SseHubOptions) {
@@ -408,7 +426,7 @@ export class SseHub {
 		}
 		this.#total += 1;
 		this.#perKey.set(key, current + 1);
-		return new SseChannel({
+		const channel = new SseChannel({
 			hub: this,
 			key,
 			redactor: this.#options.redactor,
@@ -417,15 +435,26 @@ export class SseHub {
 			maxBytes: this.#options.maxBytes,
 			maxFrameBytes: this.#options.maxFrameBytes,
 		});
+		this.#channels.add(channel);
+		return channel;
 	}
 
-	release(key: string): void {
+	release(key: string, channel?: SseChannel): void {
+		if (channel !== undefined) {
+			this.#channels.delete(channel);
+		}
 		this.#total = Math.max(0, this.#total - 1);
 		const current = this.#perKey.get(key) ?? 0;
 		if (current <= 1) {
 			this.#perKey.delete(key);
 		} else {
 			this.#perKey.set(key, current - 1);
+		}
+	}
+
+	closeAll(): void {
+		for (const channel of Array.from(this.#channels)) {
+			channel.close();
 		}
 	}
 

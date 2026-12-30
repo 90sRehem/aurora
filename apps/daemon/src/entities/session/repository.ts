@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type {
 	EntryKind,
 	EntryRole,
@@ -609,6 +609,22 @@ export function findLatestEntryForTurn(
 		.limit(1)
 		.get();
 	return row === undefined ? null : toEntry(row);
+}
+
+export function listTurnsByStatus(
+	tx: TxScope,
+	statuses: readonly TurnStatus[],
+): readonly SessionTurnRecord[] {
+	if (statuses.length === 0) {
+		return [];
+	}
+	const rows = tx.db
+		.select()
+		.from(sessionTurn)
+		.where(inArray(sessionTurn.status, [...statuses]))
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
+		.all();
+	return rows.map(toTurn);
 }
 
 export function countActiveSessionRows(tx: TxScope): number {

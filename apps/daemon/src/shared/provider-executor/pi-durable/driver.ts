@@ -942,7 +942,7 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 				context,
 			);
 			if (conversation === undefined) {
-				return [];
+				throw errorWithCode("conversation_missing", "The executor conversation was not found.");
 			}
 			const sinceId =
 				sinceExecutorRef === null ? 0 : Number(sinceExecutorRef.split(":")[0] ?? "0");

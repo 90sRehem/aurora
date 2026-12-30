@@ -21,6 +21,16 @@ export function shellTarget(projectId: string | null, argv: readonly string[]): 
 
 export type EffectCapability = "read" | "edit" | "shell" | "delivery" | "merge";
 
+export type EffectEligibilityQuery = {
+	readonly sessionId: string | null;
+	readonly turnId: string | null;
+	readonly generation: string | null;
+};
+
+export type EffectEligibility = {
+	isEligible(query: EffectEligibilityQuery): boolean;
+};
+
 export type OperationCapability = EffectCapability | "none";
 
 export type EffectContext = {

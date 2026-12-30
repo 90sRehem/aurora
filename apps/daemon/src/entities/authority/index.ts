@@ -1,6 +1,7 @@
 import {
 	createEffectContext,
 	type EffectContext,
+	type EffectEligibility,
 	type EffectPermit,
 	type ExecutorIsolation,
 } from "../../shared/effect-context";
@@ -120,6 +121,8 @@ export type AuthorityOptions = {
 	readonly checksProbe?: ChecksProbe;
 	readonly mergeAuthority?: MergeAuthority;
 	readonly executorIsolation?: ExecutorIsolation;
+	readonly effectEligibility?: EffectEligibility;
+	readonly isStopping?: () => boolean;
 	readonly logger?: (line: string) => void;
 };
 
@@ -133,6 +136,8 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		checksProbe: options.checksProbe,
 		mergeAuthority: options.mergeAuthority,
 		executorIsolation: options.executorIsolation,
+		effectEligibility: options.effectEligibility,
+		isStopping: options.isStopping,
 		logger: options.logger,
 	});
 

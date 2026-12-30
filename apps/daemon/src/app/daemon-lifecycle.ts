@@ -73,6 +73,7 @@ export type DaemonPrepared = {
 	readonly routes?: readonly RouteDefinition[];
 	readonly redaction?: DaemonRedaction;
 	readonly onListening?: () => void;
+	readonly onShutdownFence?: () => void;
 };
 
 export type AllowedHostsOption =
@@ -204,6 +205,7 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 	let store: Store | null = null;
 	let server: ReturnType<typeof Bun.serve> | null = null;
 	let published = false;
+	let preparedFence: (() => void) | null = null;
 
 	const shutdownHooks: ShutdownHook[] = [];
 	const children = new Set<SupervisedChild>();
@@ -262,6 +264,11 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 				} catch (error) {
 					logger(`shutdown_hook_failed: ${sanitizeMessage(String(error))}`);
 				}
+			}
+			try {
+				preparedFence?.();
+			} catch {
+				// Fencing is best-effort before the store closes.
 			}
 			await terminateChildren(children, childKillGraceMs);
 			if (server !== null) {
@@ -350,6 +357,7 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 			superviseChild,
 		};
 		const prepared = options.prepare?.(prepareContext) ?? {};
+		preparedFence = prepared.onShutdownFence ?? null;
 
 		const startTimeMs = now().getTime();
 		let handler: ReturnType<typeof createRequestHandler> | null = null;

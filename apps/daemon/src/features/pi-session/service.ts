@@ -3,6 +3,7 @@ import { sep } from "node:path";
 import {
 	DEFAULT_SESSION_MODEL,
 	DEFAULT_SESSION_THINKING_LEVEL,
+	AbortRequestSchema as abortRequestSchema,
 	CreateSessionRequestSchema as createSessionSchema,
 	UpdateSessionRequestSchema as updateSessionSchema,
 	SendMessageRequestSchema as sendMessageSchema,
@@ -34,6 +35,7 @@ import {
 	findEntryByExecutorRef,
 	findEntryByRequestId,
 	findEntryBySeq,
+	findFirstUserEntryForTurn,
 	findLatestEntryForTurn,
 	findSessionById,
 	findTurnById,
@@ -42,8 +44,10 @@ import {
 	linkPartialEntryExecutorRef,
 	linkUserEntryExecutorRef,
 	listAllEntries,
+	listQueuedTurns,
 	listSessions as listSessionRecords,
 	listTurns,
+	listTurnsByStatus,
 	maxEntrySeq,
 	nextEntryAfter,
 	updateSession,
@@ -78,6 +82,7 @@ export type PiSessionServiceDeps = {
 	readonly executor: ProviderExecutor;
 	readonly redaction: Redactor;
 	readonly heartbeatMs?: number;
+	readonly shutdownSignal?: AbortSignal;
 	readonly now?: () => Date;
 	readonly logger?: PiSessionLogger;
 };
@@ -131,6 +136,7 @@ type SessionWriteResult = {
 	readonly turnRev: number;
 	readonly entries: readonly SessionEntryRecord[];
 	readonly sessionRev: number;
+	readonly extraTurns?: readonly SessionTurnRecord[];
 };
 
 export type PiSessionService = {
@@ -144,9 +150,13 @@ export type PiSessionService = {
 		readonly turnId?: string;
 	}): Promise<SendMessageResult>;
 	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
+	abortSession(id: string): Promise<{ readonly aborted: true }>;
+	reconcileRecovering(executorToUse: ProviderExecutor): Promise<void>;
+	handleExecutorUnavailable(): void;
+	fence(): void;
+	closeStreams(): void;
 	countActiveSessions(): number;
 	hub: SseHub;
-	recoveryHook(): void;
 	closeExecutor(deadlineMs: number): Promise<void>;
 };
 
@@ -292,10 +302,6 @@ function parseCursor(values: readonly string[] | null, headSeq: number): { kind:
 	return { kind: "after", after };
 }
 
-function recoveryHook(): void {
-	// Recovery is introduced with the executor lifecycle slice.
-}
-
 function appendProjectedPartsInTx(
 	ctx: EffectContext,
 	tx: TxScope,
@@ -344,6 +350,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	const runtimes = new Map<string, RuntimeState>();
 	const turnSessions = new Map<string, string>();
 	const locks = new Map<string, Promise<void>>();
+	let fenced = false;
+
+	function shutdownRequested(): boolean {
+		return fenced || deps.shutdownSignal?.aborted === true;
+	}
 
 	function logLine(line: string): void {
 		logger(sanitizeMessage(redaction.redact(line)));
@@ -402,15 +413,35 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	async function awaitExecutorReady(): Promise<void> {
+		if (shutdownRequested()) {
+			throw new AppError("daemon_stopping", "The daemon is stopping.", 503);
+		}
 		const controller = new AbortController();
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			controller.abort();
 		}, 5000);
+		const onShutdown = (): void => {
+			controller.abort();
+		};
+		deps.shutdownSignal?.addEventListener("abort", onShutdown, { once: true });
+		const aborted = new Promise<never>((_resolve, reject) => {
+			const rejectAborted = (): void => {
+				reject(new AppError("aborted_wait", "Waiting for the executor was cancelled.", 503));
+			};
+			if (controller.signal.aborted) {
+				rejectAborted();
+				return;
+			}
+			controller.signal.addEventListener("abort", rejectAborted, { once: true });
+		});
 		try {
-			await executor.ready(controller.signal);
+			await Promise.race([executor.ready(controller.signal), aborted]);
 		} catch (error) {
+			if (shutdownRequested()) {
+				throw new AppError("daemon_stopping", "The daemon is stopping.", 503);
+			}
 			const code =
 				typeof error === "object" && error !== null && "code" in error
 					? String((error as { code?: unknown }).code)
@@ -425,6 +456,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			);
 		} finally {
 			clearTimeout(timer);
+			deps.shutdownSignal?.removeEventListener("abort", onShutdown);
 		}
 	}
 
@@ -505,6 +537,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	function recordEntry(turnId: string, input: ExecutorEntryInput): void {
+		if (fenced) {
+			logLine(`late_callback_fenced: service fenced for turn ${turnId}`);
+			return;
+		}
 		const sessionId = turnSessions.get(turnId);
 		if (sessionId === undefined) {
 			logLine(`late_callback_fenced: unknown turn ${turnId}`);
@@ -589,6 +625,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	function recordFragment(turnId: string, text: string): void {
+		if (fenced) {
+			logLine(`late_callback_fenced: service fenced for turn ${turnId}`);
+			return;
+		}
 		const sessionId = turnSessions.get(turnId);
 		if (sessionId === undefined) {
 			logLine(`late_callback_fenced: unknown turn ${turnId}`);
@@ -620,6 +660,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		readonly status: ToolStatus;
 		readonly gateRef?: string | null;
 	}): void {
+		if (fenced) {
+			logLine(`late_callback_fenced: service fenced for turn ${turnId}`);
+			return;
+		}
 		const sessionId = turnSessions.get(turnId);
 		if (sessionId === undefined) {
 			logLine(`late_callback_fenced: unknown turn ${turnId}`);
@@ -699,6 +743,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	function applySettled(turnId: string, settle: ExecutorSettle): void {
+		if (fenced) {
+			logLine(`late_callback_fenced: service fenced for turn ${turnId}`);
+			return;
+		}
 		const turn = unitOfWork(store, (tx) => findTurnById(tx, turnId));
 		if (turn === null) {
 			logLine(`late_callback_fenced: missing turn ${turnId}`);
@@ -842,13 +890,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						createdAt,
 						minRev,
 					);
-					const turnRev = bumpSessionRev(
-						ctx,
-						tx,
-						sessionId,
-						createdAt,
-						Math.max(minRev, entries[entries.length - 1]?.rev ?? 0),
-					);
+					let minNext = Math.max(minRev, entries[entries.length - 1]?.rev ?? 0);
+					const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minNext);
+					minNext = Math.max(minNext, turnRev);
 					updateTurn(ctx, tx, turnId, {
 						status: "interrupted",
 						errorReason,
@@ -856,7 +900,51 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						rev: turnRev,
 					});
 					const updated = findTurnById(tx, turnId);
-					return { turn: updated, turnRev, entries, sessionRev: turnRev };
+					const extraTurns: SessionTurnRecord[] = [];
+					const queued = listQueuedTurns(tx, sessionId);
+					for (const queuedTurn of queued) {
+						const queuedNotice = noticePart(
+							failure.code,
+							"The earlier turn ended interrupted; this message was not sent.",
+						);
+						const queuedEntries = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							sessionId,
+							queuedTurn.id,
+							`queued:${turnId}:${queuedTurn.id}`,
+							[queuedNotice],
+							0,
+							createdAt,
+							minNext,
+						);
+						entries.push(...queuedEntries);
+						const queuedRev = bumpSessionRev(
+							ctx,
+							tx,
+							sessionId,
+							createdAt,
+							Math.max(minNext, queuedEntries[queuedEntries.length - 1]?.rev ?? 0),
+						);
+						minNext = Math.max(minNext, queuedRev);
+						updateTurn(ctx, tx, queuedTurn.id, {
+							status: "interrupted",
+							errorReason,
+							finishedAt: createdAt,
+							rev: queuedRev,
+						});
+						const updatedQueued = findTurnById(tx, queuedTurn.id);
+						if (updatedQueued !== null) {
+							extraTurns.push(updatedQueued);
+						}
+					}
+					return {
+						turn: updated,
+						turnRev,
+						entries,
+						sessionRev: minNext,
+						extraTurns,
+					};
 				},
 				undefined,
 			);
@@ -865,6 +953,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			if (outcome.turn !== null) {
 				publishTurn(sessionId, outcome.turn);
+			}
+			for (const extraTurn of outcome.extraTurns ?? []) {
+				publishTurn(sessionId, extraTurn);
+				runtime.acceptedStatus.delete(extraTurn.id);
 			}
 			clearTurnRuntime(sessionId, turnId);
 			runtime.acceptedStatus.delete(turnId);
@@ -890,6 +982,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	function applyInputNotPlaced(execKey: string): void {
+		if (fenced) {
+			logLine("late_callback_fenced: service fenced");
+			return;
+		}
 		const entry = unitOfWork(store, (tx) => findEntryByExecKey(tx, execKey));
 		if (entry === null) {
 			return;
@@ -1723,6 +1819,460 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 	}
 
+	async function abortSession(id: string): Promise<{ readonly aborted: true }> {
+		return withSessionLock(id, async () => {
+			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (existing === null) {
+				throw sessionNotFound();
+			}
+			let active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			if (active?.status === "recovering") {
+				await awaitExecutorReady();
+				active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			}
+			const initialQueued = unitOfWork(store, (tx) => listQueuedTurns(tx, id));
+			if (
+				active === null &&
+				initialQueued.length === 0
+			) {
+				return { aborted: true } as const;
+			}
+			const runtime = runtimeFor(id);
+			const createdAt = isoNow(now);
+			const outcome = authority.run(
+				"session.abort",
+				{ origin: "operator", projectId: existing.projectId, sessionId: id },
+				(ctx, tx): SessionWriteResult => {
+					const entries: SessionEntryRecord[] = [];
+					const turns: SessionTurnRecord[] = [];
+					let minRev = runtime.transientRev;
+					const currentActive = findActiveTurn(tx, id);
+					if (
+						currentActive !== null &&
+						(currentActive.status === "running" || currentActive.status === "recovering")
+					) {
+						const partial = partialEntryProject(id, currentActive.id);
+						if (partial !== null) {
+							const partialEntries = appendProjectedPartsInTx(
+								ctx,
+								tx,
+								id,
+								currentActive.id,
+								`abort:${currentActive.id}`,
+								[partial],
+								0,
+								createdAt,
+								minRev,
+							);
+							entries.push(...partialEntries);
+							minRev = Math.max(
+								minRev,
+								partialEntries[partialEntries.length - 1]?.rev ?? minRev,
+							);
+						}
+						const noticeEntries = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							id,
+							currentActive.id,
+							`abort-notice:${currentActive.id}`,
+							[noticePart("aborted", "The turn was aborted; nothing was resent.")],
+							0,
+							createdAt,
+							minRev,
+						);
+						entries.push(...noticeEntries);
+						minRev = Math.max(
+							minRev,
+							noticeEntries[noticeEntries.length - 1]?.rev ?? minRev,
+						);
+						const turnRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
+						minRev = Math.max(minRev, turnRev);
+						updateTurn(ctx, tx, currentActive.id, {
+							status: "interrupted",
+							errorReason: "aborted",
+							finishedAt: createdAt,
+							rev: turnRev,
+						});
+						const updated = findTurnById(tx, currentActive.id);
+						if (updated !== null) {
+							turns.push(updated);
+						}
+					}
+					const queued = listQueuedTurns(tx, id);
+					for (const queuedTurn of queued) {
+						const queuedNotice = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							id,
+							queuedTurn.id,
+							`abort-queued:${queuedTurn.id}`,
+							[
+								noticePart(
+									"aborted",
+									"This message was not sent because the session was aborted.",
+								),
+							],
+							0,
+							createdAt,
+							minRev,
+						);
+						entries.push(...queuedNotice);
+						minRev = Math.max(
+							minRev,
+							queuedNotice[queuedNotice.length - 1]?.rev ?? minRev,
+						);
+						const queuedRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
+						minRev = Math.max(minRev, queuedRev);
+						updateTurn(ctx, tx, queuedTurn.id, {
+							status: "interrupted",
+							errorReason: "aborted",
+							finishedAt: createdAt,
+							rev: queuedRev,
+						});
+						const updatedQueued = findTurnById(tx, queuedTurn.id);
+						if (updatedQueued !== null) {
+							turns.push(updatedQueued);
+						}
+					}
+					return {
+						turn: null,
+						turnRev: minRev,
+						entries,
+						sessionRev: minRev,
+						extraTurns: turns,
+					};
+				},
+				undefined,
+			);
+			const events: Array<{ readonly rev: number; readonly apply: () => void }> = [];
+			for (const entry of outcome.entries) {
+				events.push({
+					rev: entry.rev,
+					apply: () => publishEntry(id, entry),
+				});
+			}
+			for (const turn of outcome.extraTurns ?? []) {
+				events.push({
+					rev: turn.rev,
+					apply: () => publishTurn(id, turn),
+				});
+				runtime.acceptedStatus.delete(turn.id);
+			}
+			events.sort((left, right) => left.rev - right.rev);
+			for (const event of events) {
+				event.apply();
+			}
+			for (const turn of outcome.extraTurns ?? []) {
+				if (turn.status === "interrupted") {
+					clearTurnRuntime(id, turn.id);
+				}
+			}
+			if (existing.executorRef !== null) {
+				void executor.abort(existing.executorRef).catch((error: unknown) => {
+					logLine(
+						`executor_abort_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			}
+			return { aborted: true } as const;
+		});
+	}
+
+	function projectRecoveredEntry(
+		sessionId: string,
+		turnId: string,
+		entry: ExecutorEntryInput,
+	): readonly SessionEntryRecord[] {
+		const projects = projectEntry(entry);
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		const appended = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				if (entry.execKey !== undefined) {
+					const existing = findEntryByExecKey(tx, entry.execKey);
+					if (existing !== null) {
+						linkUserEntryExecutorRef(
+							ctx,
+							tx,
+							sessionId,
+							entry.execKey,
+							`${entry.executorEntryId}:0`,
+						);
+						return appendProjectedPartsInTx(
+							ctx,
+							tx,
+							sessionId,
+							turnId,
+							entry.executorEntryId,
+							projects,
+							1,
+							createdAt,
+							runtime.transientRev,
+						);
+					}
+				}
+				return appendProjectedPartsInTx(
+					ctx,
+					tx,
+					sessionId,
+					turnId,
+					entry.executorEntryId,
+					projects,
+					0,
+					createdAt,
+					runtime.transientRev,
+				);
+			},
+			undefined,
+		);
+		for (const row of appended) {
+			touchRuntimeRev(sessionId, row.rev);
+			publishEntry(sessionId, row);
+		}
+		return appended;
+	}
+
+	function markRecoveringInterrupted(
+		sessionId: string,
+		turns: readonly SessionTurnRecord[],
+		noticeText: string,
+	): void {
+		if (turns.length === 0) {
+			return;
+		}
+		const createdAt = isoNow(now);
+		const events: Array<{ readonly rev: number; readonly apply: () => void }> = [];
+		for (const turn of turns) {
+			const outcome = authority.run(
+				"session.recover",
+				{ origin: "system", sessionId },
+				(ctx, tx): { entries: SessionEntryRecord[]; turn: SessionTurnRecord | null } => {
+					const entries = appendProjectedPartsInTx(
+						ctx,
+						tx,
+						sessionId,
+						turn.id,
+						`recover:${turn.id}`,
+						[noticePart("daemon_restart", noticeText)],
+						0,
+						createdAt,
+						runtimeFor(sessionId).transientRev,
+					);
+					const rev = bumpSessionRev(
+						ctx,
+						tx,
+						sessionId,
+						createdAt,
+						Math.max(
+							runtimeFor(sessionId).transientRev,
+							entries[entries.length - 1]?.rev ?? 0,
+						),
+					);
+					updateTurn(ctx, tx, turn.id, {
+						status: "interrupted",
+						errorReason: "daemon_restart",
+						finishedAt: createdAt,
+						rev,
+					});
+					return { entries, turn: findTurnById(tx, turn.id) };
+				},
+				undefined,
+			);
+			for (const entry of outcome.entries) {
+				events.push({ rev: entry.rev, apply: () => publishEntry(sessionId, entry) });
+			}
+			if (outcome.turn !== null) {
+				const updated = outcome.turn;
+				events.push({ rev: updated.rev, apply: () => publishTurn(sessionId, updated) });
+				runtimeFor(sessionId).acceptedStatus.delete(updated.id);
+			}
+		}
+		events.sort((left, right) => left.rev - right.rev);
+		for (const event of events) {
+			event.apply();
+		}
+	}
+
+	async function reconcileRecovering(executorToUse: ProviderExecutor): Promise<void> {
+		const recovering = unitOfWork(store, (tx) => listTurnsByStatus(tx, ["recovering"]));
+		const bySession = new Map<string, SessionTurnRecord[]>();
+		for (const turn of recovering) {
+			const list = bySession.get(turn.sessionId) ?? [];
+			list.push(turn);
+			bySession.set(turn.sessionId, list);
+		}
+		const standardNotice =
+			"The daemon stopped while this turn was running; nothing was resent.";
+		for (const [sessionId, turns] of bySession) {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+			if (session === null) {
+				continue;
+			}
+			if (session.executorRef === null) {
+				markRecoveringInterrupted(sessionId, turns, standardNotice);
+				continue;
+			}
+			let entries: readonly ExecutorEntryInput[] = [];
+			let diverged = false;
+			try {
+				entries = await executorToUse.reconcile(session.executorRef, null);
+			} catch {
+				diverged = true;
+			}
+			if (!diverged) {
+				const refs = new Set<string>();
+				for (const entry of entries) {
+					for (let index = 0; index < entry.parts.length; index += 1) {
+						refs.add(`${entry.executorEntryId}:${index}`);
+					}
+				}
+				const auroraEntries = unitOfWork(store, (tx) => listAllEntries(tx, sessionId));
+				for (const auroraEntry of auroraEntries) {
+					if (
+						auroraEntry.executorRef !== null &&
+						/^\d+:\d+$/.test(auroraEntry.executorRef) &&
+						!refs.has(auroraEntry.executorRef)
+					) {
+						diverged = true;
+						break;
+					}
+				}
+			}
+			if (diverged) {
+				authority.run(
+					"session.recover",
+					{ origin: "system", sessionId },
+					(ctx, tx) => {
+						updateSession(ctx, tx, sessionId, { executorState: "diverged" });
+					},
+					undefined,
+				);
+				markRecoveringInterrupted(sessionId, turns, standardNotice);
+				continue;
+			}
+			const sortedEntries = entries.toSorted(
+				(left, right) => Number(left.executorEntryId) - Number(right.executorEntryId),
+			);
+			for (const turn of turns) {
+				const userEntry = unitOfWork(store, (tx) =>
+					findFirstUserEntryForTurn(tx, sessionId, turn.id),
+				);
+				if (userEntry === null) {
+					markRecoveringInterrupted(sessionId, [turn], standardNotice);
+					continue;
+				}
+				const userPiEntry = sortedEntries.find(
+					(entry) =>
+						entry.execKey !== undefined &&
+						userEntry.execKey !== null &&
+						entry.execKey === userEntry.execKey,
+				);
+				if (userPiEntry === undefined) {
+					markRecoveringInterrupted(sessionId, [turn], standardNotice);
+					continue;
+				}
+				projectRecoveredEntry(sessionId, turn.id, userPiEntry);
+				const userPiId = Number(userPiEntry.executorEntryId);
+				const afterEntries = sortedEntries.filter(
+					(entry) => Number(entry.executorEntryId) > userPiId,
+				);
+				for (const entry of afterEntries) {
+					projectRecoveredEntry(sessionId, turn.id, entry);
+				}
+				let finalEntry: ExecutorEntryInput | null = null;
+				for (const entry of afterEntries) {
+					const hasInterrupt = entry.parts.some((part) => part.kind === "interrupt");
+					const hasToolCall = entry.parts.some(
+						(part) => part.role === "assistant" && part.kind === "tool_call",
+					);
+					const hasMessage = entry.parts.some(
+						(part) => part.role === "assistant" && part.kind === "message",
+					);
+					if (hasInterrupt) {
+						finalEntry = null;
+					} else if (hasToolCall) {
+						finalEntry = null;
+					} else if (hasMessage) {
+						finalEntry = entry;
+					}
+				}
+				let finalRowExists = false;
+				if (finalEntry !== null) {
+					const messageIndex = finalEntry.parts.findIndex(
+						(part) => part.role === "assistant" && part.kind === "message",
+					);
+					if (messageIndex >= 0) {
+						finalRowExists =
+							unitOfWork(store, (tx) =>
+								findEntryByExecutorRef(
+									tx,
+									sessionId,
+									`${finalEntry.executorEntryId}:${messageIndex}`,
+								),
+							) !== null;
+					}
+				}
+				if (finalEntry !== null && finalRowExists) {
+					const createdAt = isoNow(now);
+					const updated = authority.run(
+						"session.recover",
+						{ origin: "system", sessionId },
+						(ctx, tx) => {
+							const rev = bumpSessionRev(
+								ctx,
+								tx,
+								sessionId,
+								createdAt,
+								runtimeFor(sessionId).transientRev,
+							);
+							updateTurn(ctx, tx, turn.id, {
+								status: "confirmed",
+								errorReason: null,
+								finishedAt: createdAt,
+								rev,
+							});
+							return findTurnById(tx, turn.id);
+						},
+						undefined,
+					);
+					if (updated !== null) {
+						publishTurn(sessionId, updated);
+					}
+					continue;
+				}
+				markRecoveringInterrupted(sessionId, [turn], standardNotice);
+			}
+		}
+	}
+
+	function handleExecutorUnavailable(): void {
+		const recovering = unitOfWork(store, (tx) => listTurnsByStatus(tx, ["recovering"]));
+		const bySession = new Map<string, SessionTurnRecord[]>();
+		for (const turn of recovering) {
+			const list = bySession.get(turn.sessionId) ?? [];
+			list.push(turn);
+			bySession.set(turn.sessionId, list);
+		}
+		for (const [sessionId, turns] of bySession) {
+			markRecoveringInterrupted(
+				sessionId,
+				turns,
+				"The daemon stopped while this turn was running; it could not be verified, and nothing was resent.",
+			);
+		}
+	}
+
+	function fence(): void {
+		fenced = true;
+	}
+
+	function closeStreams(): void {
+		hub.closeAll();
+	}
+
 	async function closeExecutor(deadlineMs: number): Promise<void> {
 		await executor.close(deadlineMs);
 	}
@@ -1733,11 +2283,15 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		updateSession: updateSessionService,
 		sendMessage,
 		openSessionEvents,
+		abortSession,
+		reconcileRecovering,
+		handleExecutorUnavailable,
+		fence,
+		closeStreams,
 		countActiveSessions() {
 			return unitOfWork(store, (tx) => countActiveSessionRows(tx));
 		},
 		hub,
-		recoveryHook,
 		closeExecutor,
 	};
 }
@@ -1819,3 +2373,75 @@ export function sessionEventsRoute(service: PiSessionService): RouteDefinition {
 	};
 }
 
+export function abortSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/abort",
+		optionalBody: true,
+		bodySchema: {
+			safeParse(input: unknown) {
+				return abortRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: async ({ params }) => {
+			const result = await service.abortSession(params.id ?? "");
+			return jsonResponse(200, result);
+		},
+	};
+}
+
+export function recoverSessionsBeforeBind(store: Store, authority: Authority): void {
+	const createdAt = new Date().toISOString();
+	const pending = unitOfWork(store, (tx) =>
+		listTurnsByStatus(tx, ["running", "queued"]),
+	);
+	const bySession = new Map<string, string[]>();
+	for (const turn of pending) {
+		const list = bySession.get(turn.sessionId) ?? [];
+		list.push(turn.id);
+		bySession.set(turn.sessionId, list);
+	}
+	for (const [sessionId, turnIds] of bySession) {
+		authority.run(
+			"session.recover",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				for (const turnId of turnIds) {
+					const turn = findTurnById(tx, turnId);
+					if (turn === null) {
+						continue;
+					}
+					if (turn.status === "running") {
+						const rev = bumpSessionRev(ctx, tx, sessionId, createdAt, 0);
+						updateTurn(ctx, tx, turn.id, { status: "recovering", rev });
+						continue;
+					}
+					if (turn.status === "queued") {
+						const notice = appendSessionEntry(ctx, tx, {
+							sessionId,
+							turnId: turn.id,
+							role: "system",
+							kind: "notice",
+							partial: false,
+							payloadJson: JSON.stringify({
+								code: "daemon_restart",
+								text: "The daemon stopped before this message was sent; it was not sent.",
+							}),
+							createdAt,
+							minRev: 0,
+						});
+						const rev = bumpSessionRev(ctx, tx, sessionId, createdAt, notice.sessionRev);
+						updateTurn(ctx, tx, turn.id, {
+							status: "interrupted",
+							errorReason: "daemon_restart",
+							finishedAt: createdAt,
+							rev,
+						});
+					}
+				}
+			},
+			undefined,
+		);
+	}
+}

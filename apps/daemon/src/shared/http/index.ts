@@ -358,22 +358,26 @@ export function createRequestHandler(options: RequestHandlerOptions): RequestHan
 					if (buffer.byteLength > MAX_BODY_BYTES) {
 						return errorResponse(413, "payload_too_large", "The request body is too large.");
 					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(new TextDecoder().decode(buffer));
-					} catch {
-						return errorResponse(400, "invalid_json", "The request body is not valid JSON.");
-					}
-					if (matchedRoute.bodySchema !== undefined) {
-						const result = matchedRoute.bodySchema.safeParse(parsed);
-						if (!result.success) {
-							return errorResponse(400, "invalid_request", "The request body is invalid.", {
-								issues: shapeIssues(result.error.issues, redactText),
-							});
-						}
-						body = result.data;
+					if (matchedRoute.optionalBody === true && buffer.byteLength === 0) {
+						body = undefined;
 					} else {
-						body = parsed;
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(new TextDecoder().decode(buffer));
+						} catch {
+							return errorResponse(400, "invalid_json", "The request body is not valid JSON.");
+						}
+						if (matchedRoute.bodySchema !== undefined) {
+							const result = matchedRoute.bodySchema.safeParse(parsed);
+							if (!result.success) {
+								return errorResponse(400, "invalid_request", "The request body is invalid.", {
+									issues: shapeIssues(result.error.issues, redactText),
+								});
+							}
+							body = result.data;
+						} else {
+							body = parsed;
+						}
 					}
 				}
 			}

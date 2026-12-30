@@ -5,6 +5,7 @@ import {
 	EffectIndeterminate,
 	registerIssuedPermit,
 	type EffectContext,
+	type EffectEligibility,
 	type EffectPermit,
 	type ExecutorIsolation,
 } from "../../shared/effect-context";
@@ -51,6 +52,8 @@ export type EffectBoundaryOptions = {
 	readonly checksProbe?: ChecksProbe;
 	readonly mergeAuthority?: MergeAuthority;
 	readonly executorIsolation?: ExecutorIsolation;
+	readonly effectEligibility?: EffectEligibility;
+	readonly isStopping?: () => boolean;
 	readonly logger?: (line: string) => void;
 };
 
@@ -279,6 +282,8 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 	};
 	const executorIsolation: ExecutorIsolation =
 		options.executorIsolation ?? defaultExecutorIsolation();
+	const effectEligibility = options.effectEligibility;
+	const isStopping = options.isStopping;
 	const logger = options.logger;
 	function reportHookError(error: unknown): void {
 		if (logger === undefined) {
@@ -554,6 +559,41 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					400,
 				),
 			);
+		}
+		if (isStopping?.() === true) {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"daemon_stopping",
+					"The daemon is stopping and no new effects may start.",
+					503,
+				),
+			);
+		}
+		if (input.origin === "session" && effectEligibility !== undefined) {
+			const eligible =
+				typeof input.sessionId === "string" &&
+				typeof input.turnId === "string" &&
+				typeof input.generation === "string" &&
+				effectEligibility.isEligible({
+					sessionId: input.sessionId,
+					turnId: input.turnId,
+					generation: input.generation,
+				});
+			if (!eligible) {
+				refuseImmediately(
+					operationName,
+					input,
+					definition,
+					new BoundaryRefusal(
+						"session_not_eligible",
+						"The session turn is no longer eligible for effects.",
+						409,
+					),
+				);
+			}
 		}
 
 		const target = definition.deriveTarget(input);

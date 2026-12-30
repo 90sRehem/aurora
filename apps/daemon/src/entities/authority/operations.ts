@@ -20,6 +20,8 @@ export type EffectInput = {
 	readonly content?: string;
 	readonly argv?: readonly string[];
 	readonly approvalId?: string;
+	readonly turnId?: string;
+	readonly generation?: string;
 	readonly [key: string]: unknown;
 };
 

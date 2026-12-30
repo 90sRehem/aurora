@@ -1,21 +1,11 @@
 import { authorityMigrations, createAuthority } from "../entities/authority";
 import { createProjectRepository, projectMigrations } from "../entities/project";
-import { sessionMigrations } from "../entities/session";
 import {
-	createPiSessionService,
-	createSessionRoute,
-	listSessionsRoute,
-	sendMessageRoute,
-	sessionEventsRoute,
-	updateSessionRoute,
-} from "../features/pi-session";
-import { createRedactor } from "../shared/redaction";
-import {
-	createPiAuthFileStore,
-	createPiDurableExecutor,
-	type ProviderExecutor,
-	type ProviderRegistration,
-} from "../shared/provider-executor";
+	findActiveTurn,
+	findSessionById,
+	findTurnById,
+	sessionMigrations,
+} from "../entities/session";
 import { themeOverrideMigrations } from "../entities/theme-override";
 import {
 	createConfigService,
@@ -25,11 +15,29 @@ import {
 } from "../features/config";
 import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
+	abortSessionRoute,
+	createPiSessionService,
+	createSessionRoute,
+	listSessionsRoute,
+	recoverSessionsBeforeBind,
+	sendMessageRoute,
+	sessionEventsRoute,
+	updateSessionRoute,
+	type PiSessionService,
+} from "../features/pi-session";
+import {
 	createRegisterProject,
 	listProjectsRoute,
 	registerProjectRoute,
 } from "../features/register-project";
-import type { Migration, Store } from "../shared/store";
+import {
+	createPiAuthFileStore,
+	createPiDurableExecutor,
+	type ProviderExecutor,
+	type ProviderRegistration,
+} from "../shared/provider-executor";
+import { createRedactor } from "../shared/redaction";
+import { unitOfWork, type Migration, type Store } from "../shared/store";
 import type { DaemonPrepareContext, DaemonPrepared } from "./daemon-lifecycle";
 
 export function composedMigrations(): readonly Migration[] {
@@ -46,6 +54,7 @@ export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
 		(store) => {
 			const authority = createAuthority({ store });
 			authority.recoverReserved();
+			recoverSessionsBeforeBind(store, authority);
 		},
 	];
 }
@@ -77,10 +86,62 @@ export function createComposedPrepare(
 		const logger = (line: string): void => {
 			context.logger(redactor.redact(line));
 		};
+		const authStore = createPiAuthFileStore({
+			path: context.paths.piAuthPath,
+			redactor,
+		});
+		authStore.preload();
+		let sessionServiceRef: PiSessionService | null = null;
+		let executorRef: ProviderExecutor | null = null;
+		const executor =
+			composeOptions.executor ??
+			createPiDurableExecutor({
+				profileDir: context.profileDir,
+				redactor,
+				credentials: authStore,
+				registerProviders: composeOptions.registerProviders,
+				reconcileBeforeProviders: async () => {
+					if (sessionServiceRef !== null && executorRef !== null) {
+						await sessionServiceRef.reconcileRecovering(executorRef);
+					}
+				},
+				now: context.now,
+				logger,
+			});
+		executorRef = executor;
 		const authority = createAuthority({
 			store: context.store,
 			now: context.now,
 			logger,
+			effectEligibility: {
+				isEligible(query) {
+					if (
+						query.sessionId === null ||
+						query.turnId === null ||
+						query.generation === null
+					) {
+						return false;
+					}
+					if (query.generation !== executor.generation()) {
+						return false;
+					}
+					const sessionId = query.sessionId;
+					const turnId = query.turnId;
+					return unitOfWork(context.store, (tx) => {
+						const session = findSessionById(tx, sessionId);
+						if (session === null || session.status !== "open") {
+							return false;
+						}
+						const active = findActiveTurn(tx, sessionId);
+						if (active === null || active.id !== turnId || active.status !== "running") {
+							return false;
+						}
+						const turn = findTurnById(tx, turnId);
+						return turn !== null && turn.status === "running";
+					});
+				},
+			},
+			isStopping: () => !context.admission.isOpen(),
 		});
 		const projectRepository = createProjectRepository();
 		const projectService = createRegisterProject({
@@ -103,40 +164,30 @@ export function createComposedPrepare(
 			authority,
 			logger,
 		});
-		const authStore = createPiAuthFileStore({
-			path: context.paths.piAuthPath,
-			redactor,
-		});
-		authStore.preload();
-		const executor =
-			composeOptions.executor ??
-			createPiDurableExecutor({
-				profileDir: context.profileDir,
-				redactor,
-				credentials: authStore,
-				registerProviders: composeOptions.registerProviders,
-				now: context.now,
-				logger,
-			});
+		const shutdownController = new AbortController();
 		const piSessionService = createPiSessionService({
 			store: context.store,
 			authority,
 			projectRepository,
 			executor,
 			redaction: redactor,
+			shutdownSignal: shutdownController.signal,
 			now: context.now,
 			logger,
 		});
+		sessionServiceRef = piSessionService;
 		context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
 		configService.loadInitial();
 		configService.startWatching();
-		const readyController = new AbortController();
 		context.registerShutdownHook(() => {
 			configService.stop();
+			piSessionService.fence();
+			piSessionService.closeStreams();
+			shutdownController.abort();
 		});
 		context.registerShutdownHook(async (deadlineMs) => {
-			readyController.abort();
-			await piSessionService.closeExecutor(Math.max(1, deadlineMs));
+			shutdownController.abort();
+			await piSessionService.closeExecutor(Math.max(1, deadlineMs - Date.now()));
 		});
 		return {
 			routes: [
@@ -150,6 +201,7 @@ export function createComposedPrepare(
 				listSessionsRoute(piSessionService),
 				createSessionRoute(piSessionService),
 				updateSessionRoute(piSessionService),
+				abortSessionRoute(piSessionService),
 				sendMessageRoute(piSessionService),
 				sessionEventsRoute(piSessionService),
 			],
@@ -158,11 +210,22 @@ export function createComposedPrepare(
 				redactValue: (value) => redactor.redactValue(value),
 			},
 			onListening: () => {
-				void executor.ready(readyController.signal).catch((error: unknown) => {
+				void executor.ready(shutdownController.signal).catch((error: unknown) => {
+					const code =
+						typeof error === "object" && error !== null && "code" in error
+							? String((error as { code?: unknown }).code)
+							: "";
+					if (code === "executor_unavailable") {
+						piSessionService.handleExecutorUnavailable();
+					}
 					logger(
 						`executor_ready_failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				});
+			},
+			onShutdownFence: () => {
+				piSessionService.fence();
+				piSessionService.closeStreams();
 			},
 		};
 	};

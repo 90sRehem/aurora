@@ -1,7 +1,7 @@
 # Aurora TUI
 
 > Plan from this document. Each slice below carries its own shape - copy it, do not re-derive it.
-> Status: confirmed by comandante, 2026-12-29
+> Status: confirmed by comandante, 2026-12-29; TuiShell atualizado para o Wireframe v10 e roadmap de 8 slices, 2026-12-30
 
 ## Situation
 
@@ -22,11 +22,11 @@ O comandante opera o desenvolvimento diário no terminal e hoje divide o trabalh
 
 ## Boundary
 
-In: monorepo limpo com Turborepo e Bun; daemon local em segundo plano com HTTP + SSE e SQLite; cliente TUI em OpenTUI/React organizado em Feature-Sliced Design (layout de 3 colunas recolhíveis, 100% teclado com which-key e Command Bar fuzzy); sessões multi-modelo sobre Pi / Pi Durable; fila unificada de aprovações e gates na barra direita (estilo Needs You); board Kanban com `Blocked` derivado, fix-loop do Motor (2 rodadas + pausa `awaiting_decision` com PR `--draft`) e entrega de PR com autoridade de merge; configuração `config.toml` com hot-reload seguro e temas customizáveis sincronizados com o Omarchy; visualizador de cotas (`ProviderQuota`) e de artefatos (planos, reviews, ADRs, diffs).
+In: monorepo limpo com Turborepo e Bun; daemon local em segundo plano com HTTP + SSE e SQLite; cliente TUI em OpenTUI/React organizado em Feature-Sliced Design (ADE do Wireframe v10: cards `Sessions`/`Projects`/`Board` à esquerda, `Needs You`/`Files`/`Diff`/`Limits` à direita, 100% teclado com leader `<Space>` + Which-Key, Command Palette `Ctrl+P` e seletor de modelo `Ctrl+M`, breakpoints determinísticos, Smart Zone de contexto com handoff, salto de frota e gaveta de terminal rápido da worktree); Neovim embutido (`nvim --embed`) no `EditorHost`; sessões multi-modelo sobre Pi / Pi Durable; fila unificada de aprovações e gates na barra direita (estilo Needs You); board Kanban unificado entre projetos com gate de artefato de discovery e `Blocked` derivado, fix-loop do Motor (2 rodadas + pausa `awaiting_decision` com PR `--draft`) e entrega de PR com autoridade de merge; configuração `config.toml` com hot-reload seguro e temas customizáveis sincronizados com o Omarchy; visualizador de cotas (`ProviderQuota`) e de artefatos (planos, reviews, ADRs, diffs).
 
 Out:
 - Cliente Mobile Web/PWA, exposição Tailscale Serve e Web Push — Fase 2; entra depois sobre os mesmos contratos HTTP + SSE e a mesma fila `ApprovalQueue` deste daemon.
-- Emulador de terminal PTY embutido (multiplexador estilo TUIOS/tmux) — shell e `$EDITOR` (`nvim`) seguem no terminal/Hyprland do usuário, com abertura externa em 1 tecla.
+- Emulador de terminal PTY embutido (multiplexador estilo TUIOS/tmux) — a gaveta de terminal rápido do TuiShell executa apenas linhas do dono (`$SHELL -c`, sem PTY, sem programas interativos); shells interativos e `$EDITOR` seguem no terminal/Hyprland do usuário via suspensão da TUI; o Neovim embutido do `EmbeddedNvim` desenha a grade do `nvim --embed`, não um terminal.
 - `Aurora Graph`, `Aurora Blueprint`, Generative UI multi-superfície (usando `TML` do `tuios` como referência declarativa para TUI + Web/Mobile) e bots autônomos com agendamentos/conectores MCP — roadmap pós-V1 sobre o mesmo daemon.
 - App Store de plugins de terceiros e editor web `code-server` — fora do escopo V1.
 - Multiusuário / multi-tenant — produto single-owner local; sem gestão de equipes ou papéis organizacionais.
@@ -63,15 +63,16 @@ A alternativa mais pesada — armazenar todas as entidades de produto (projetos,
 
 | Slice | Delivers | Status |
 |---|---|---|
-| [ConfigAndTheme](#configandtheme) | `config.toml` com hot-reload seguro, keybinds em 3 estados, diagnóstico de conflitos e `ThemeManifest` com presets + sync Omarchy | clear |
 | [DaemonAndAuthority](#daemonandauthority) | Ciclo de vida do `AuroraDaemon`, SQLite com migrações e backup, `FactRegistry`, `EffectBoundary`, `AuthGrant` e `Project` | clear |
+| [ConfigAndTheme](#configandtheme) | `config.toml` com hot-reload seguro, keybinds em 3 estados, diagnóstico de conflitos e `ThemeManifest` com presets + sync Omarchy | clear |
 | [PiSession](#pisession) | Sessões multi-modelo duráveis, SSE com cursor/resync, recuperação pós-crash e `ProviderExecutor` (`pi-durable` primário validado sob Bun 1.5.0 + fallback CLI) | clear |
 | [ApprovalQueue](#approvalqueue) | Fila unificada `ApprovalRequest` (permissões de ferramenta + gates + merge) com resolução atômica e stream SSE para TUI e Mobile | clear |
-| [FactoryRun](#factoryrun) | Board `Task` com ciclo de vida TUIOS (`todo..done`, `holder`, `manual/pull/auto`, `verify`, circuit breaker), fix-loop (2 rodadas → pausa `--draft`), `ship` seguro por `headSha` e `delegate`/`fan` sobre `fob` | clear |
-| [TuiShell](#tuishell) | Shell OpenTUI/React (`@opentui/core` + `@opentui/react`) de 3 colunas com resize/3 estados (`Navegação` à esquerda, `Chat`/`Board` no centro, `Needs You`/`Diff`/`Limits` à direita), estados ricos/contexto de sessão e adaptador `fob` (`--lease`) para sessões em worktree isolada | clear |
+| [TuiShell](#tuishell) | ADE do Wireframe v10 em OpenTUI/React: barra superior Orca, status Neovim, cards `Sessions`/`Projects`/`Board`, abas `Needs You`/`Files`/`Diff`/`Limits`, `Ctrl+P`, `Ctrl+M`, leader com Which-Key + hints espaciais, Smart Zone + Handoff, salto de frota, breakpoints, terminal rápido da worktree, `EditorHost` (preview + `$EDITOR`) e adaptador `fob` endurecido | clear |
+| [EmbeddedNvim](#embeddednvim) | `nvim --embed` (`ext_linegrid`) no `EditorHost`, modos `NVIM:` espelhados, perfil `aurora-nvim`, ponte `aurora.nvim`, `aurora setup`/`doctor` e skill `aurora-nvim-plugin` | spike |
+| [FactoryRun](#factoryrun) | Board unificado persistido (`Backlog` com gate de artefato → `Plan` com split em cards → `Todo..Done/Ship`), `holder`, dispatch/verify/circuit breaker, fix-loop (2 rodadas → pausa `--draft`), `ship` seguro por `headSha`, `delegate`/`fan` sobre `fob` e skill `aurora-tui-feature` | clear |
 | [QuotaAndArtifacts](#quotaandartifacts) | `ProviderQuota` (cotas Claude/Codex com guarda de segredos) e `Artifact` (planos, reviews, ADRs, diffs com visualização no Centro) | spike |
 
-Order: `DaemonAndAuthority` → `ConfigAndTheme` → `PiSession` → `ApprovalQueue` → `FactoryRun` → `TuiShell` → `QuotaAndArtifacts`.
+Order (slices 1-8): `DaemonAndAuthority` → `ConfigAndTheme` → `PiSession` → `ApprovalQueue` → `TuiShell` (slice 5, inclui o adaptador `fob`) → `EmbeddedNvim` (slice 6, spike) → `FactoryRun` (slice 7) → `QuotaAndArtifacts` (slice 8, spike). Slices 1-4 estão entregues.
 
 Already handled by existing code:
 - Política de serialização de testes (`--test-concurrency=1`, zero Chrome paralelo) — já estabelecida como convenção operacional do workspace.
@@ -312,11 +313,14 @@ sequenceDiagram
 
 ### FactoryRun
 
-**Delivers** board durável `Task` com o ciclo de vida operacional do `tuios` (`todo → plan → doing → verify → review → shipped → done`, posse única `holder` via `claim`/`release`, marcações `blocked` e `ask_first`, dispatch `manual | pull | auto` com `cap`, `verify` automático na worktree sem agente fechar `done`, auto-stage por eventos de PR e circuit breaker `pause`/`quiet`/3 falhas/`limit_reached`), integrado ao fix-loop de 2 rodadas → pausa `awaiting_decision` com PR `--draft`, `ship` seguro (`commit`/`merge`/`push`/`pr`) amarrado ao `headSha` exato e `delegate`/`fan` sobre worktrees isoladas do `fob`. **Status: clear.** Sustenta Key decisions 2, 3 e 5.
+**Delivers** o Board unificado persistido (todos os projetos por padrão, pílulas de projeto e filtro `[f]`, 100% teclado em `NORMAL`: `h/l` colunas, `j/k` cards, `H/L` move card, `p` quebra Plan → Todo, `n` novo card em Backlog, `s` Ship) com o ciclo `Backlog` (discovery: PRD ou Design Doc; mover para `Plan` sem o artefato exigido é bloqueado) → `Plan` (quebra em cards verticais em `Todo`) → `Todo` → `Doing` → `Verify` → `Review` → `Done / Ship`, sobre o ciclo de vida operacional do `tuios` (posse única `holder` via `claim`/`release`, marcações `blocked` e `ask_first`, dispatch `manual | pull | auto` com `cap`, `verify` automático na worktree sem agente fechar `done`, auto-stage por eventos de PR e circuit breaker `pause`/`quiet`/3 falhas/`limit_reached`), integrado ao fix-loop de 2 rodadas → pausa `awaiting_decision` com PR `--draft`, `ship` seguro (`commit`/`merge`/`push`/`pr`) amarrado ao `headSha` exato e `delegate`/`fan` sobre worktrees isoladas do `fob` (o mesmo `WorktreePool` do TuiShell), mais a skill de repositório `.agents/skills/aurora-tui-feature` (wireframe → spec → FSD → teste). **Status: clear.** Sustenta Key decisions 2, 3 e 5.
 
 | State | What should happen | Caller sees |
 |---|---|---|
 | Tarefa criada no backlog de um projeto | Persiste `task` na coluna `backlog` com prioridade e posição; nunca mistura coluna física com `Blocked` | `201` `{ task }` |
+| Operador move card de `Backlog` para `Plan` sem PRD ou Design Doc vinculado | Recusa a movimentação e mantém o card no lugar, apontando o artefato que falta | `409` `{ error: "task_artifact_missing", required: "prd" \| "design_doc" }` |
+| Operador quebra um card de `Plan` (`p`) | Cria os cards verticais em `Todo` a partir do plano vinculado, cada um com referência ao card de origem | `201` `{ tasks }` |
+| Board aberto em `Todos os projetos` ou filtrado por projeto | Lista cards de todos os projetos (ou de um) com contagem por coluna e por projeto | `200` `{ columns, blockedTasks, counts, projects }` |
 | Run entra em `awaiting_decision` | Tarefa aparece uma única vez na faixa derivada `Blocked` e some da coluna física; contagem da coluna mostra `n (+k bloqueados)` | Board exibe faixa `Blocked` + item na `ApprovalQueue` |
 | Operador tenta mover cartão que está na faixa `Blocked` entre colunas | Recusa movimentação enquanto o gate está aberto (ações permitidas: abrir decisão ou inspecionar cartão) | `409` `{ error: "task_blocked_by_gate" }` |
 | Gate resolvido (retomada ou cancelamento) | Cartão sai de `Blocked` e volta automaticamente à posição guardada na sua coluna física | Board atualizado via SSE |
@@ -326,7 +330,9 @@ sequenceDiagram
 | Tentativa de merge sem autorização do operador, com `headSha` divergente ou checks não verdes | `EffectBoundary` recusa antes de chamar o forge; registra recusa no ledger | `403` / `409` (`merge_unauthorized`, `head_mismatch` ou `checks_not_green`) |
 | Merge autorizado com checks verdes no `headSha` exato | Chama forge, relê estado no forge para confirmar `merged` e só então grava `DeliveryReceipt` como `merged` e conclui run | `200` `{ receipt, status: "merged" }` |
 
+`GET /api/board?projectId=` → `200` `{ columns, blockedTasks, counts, projects }` (sem `projectId` = todos os projetos)
 `GET /api/projects/:projectId/board` → `200` `{ columns, blockedTasks, counts }`
+`POST /api/tasks/:id/split` → `201` `{ tasks }`
 `POST /api/projects/:projectId/tasks` `{ title, summary?, priority? }` → `201` `{ task }`
 `PATCH /api/tasks/:id` `{ title?, summary?, priority?, column?, position? }` → `200` `{ task }`
 `POST /api/tasks/:id/runs` `{ preset?: "simple" | "standard" | "two_stage", roleModels? }` → `201` `{ run }`
@@ -343,7 +349,9 @@ Table `task`; sem alterações em tabelas existentes.
 | `project_id` | text | no | `project.id` | índice `(project_id, column, position)` |
 | `title` | text | no | — | máx. 160 chars |
 | `summary` | text | yes | — | máx. 2000 chars |
-| `column` | text | no | — | `'backlog' \| 'in_progress' \| 'review' \| 'done'` (`Blocked` é derivado) |
+| `column` | text | no | — | `'backlog' \| 'plan' \| 'todo' \| 'doing' \| 'verify' \| 'review' \| 'done'` (`Blocked` é derivado; `done` cobre Done / Ship) |
+| `discovery_artifact_ref` | text | yes | — | PRD ou Design Doc exigido para sair de `backlog` |
+| `parent_task_id` | text | yes | `task.id` | card de `Plan` que originou este card |
 | `priority` | text | no | — | `'low' \| 'medium' \| 'high' \| 'urgent'` |
 | `position` | integer | no | — | posição persistida na coluna física |
 | `active_run_id` | text | yes | `factory_run.id` | run atual vinculado |
@@ -430,35 +438,113 @@ sequenceDiagram
 
 ### TuiShell
 
-**Delivers** interface OpenTUI/React (`@opentui/core` + `@opentui/react`) em Feature-Sliced Design (`app → widgets → features → entities → shared`, sem `pages/`) conectada ao daemon local via HTTP + SSE, com **Esquerda (`Navegação`)** agrupando seções recolhíveis (`Sessões` primeiro, `Telas` com `Board`, `Projetos` abaixo) em 3 estados (`expanded` 18–42 cols → `rail` 5 cols só ícones → `hidden` 0 cols), **Centro** limpo alternando entre `Chat` e `Board`, **Direita** (`Needs You` | `Diff` | `Limits`) ajustável em 28–60 cols e recolhível, navegação 100% teclado (`<Space>` which-key, `Ctrl+P` Command Bar fuzzy, `<`/`>` resize, modo Zen/Foco), estados ricos de sessão (`working`/`silent`/`needs_input`/`done`/`idle`/`errored`/`limit_reached`/`settled` + telemetria de contexto), handoff externo para `$EDITOR` e **adaptador de worktree `fob`** (`fob get --lease --json` / `fob return --if-lease-id`, com fallback git worktree) para criar sessões isoladas desde o dia 1. **Status: clear.** Sustenta Key decisions 1, 5, 6 e 7.
+**Delivers** a interface ADE do Aurora em OpenTUI/React (`@opentui/core` + `@opentui/react`), em Feature-Sliced Design (`app → widgets → features → entities → shared`, sem `pages/`), conectada ao daemon local via HTTP + SSE (protocolo 2), no layout do Wireframe v10: barra superior mínima estilo Orca, barra de status estilo Neovim, Esquerda com os cards `Sessions` → `Projects` → `Board (Todos)`, Centro com `Chat` (Smart Zone no composer), `Board` e `EditorHost`, gaveta de terminal rápido da worktree, Direita com `Needs You` | `Files` | `Diff` | `Limits`, overlays flutuantes (`Ctrl+P`, `Ctrl+M`, leader `<Space>` com Which-Key e hints espaciais), salto de frota (`]a`), handoff de contexto, breakpoints determinísticos e o **adaptador de worktree `fob`** endurecido (`fob get --lease --json` / `fob return --if-lease-id`, fallback `git worktree` só sem binário `fob`). **Status: clear.** Sustenta Key decisions 1, 3, 5, 6 e 7. Plano: `.specs/features/tuishell-fob/plan.md`.
+
+**Barra superior.** Da esquerda para a direita: toggle da Esquerda `◧`, `◆ aurora` + `<projeto> · <sessão>`, gatilho da Command Palette `Ctrl+P · buscar…` no centro, indicador de frota `⚡ N pendentes` (sessões `needs_input` ou `errored`; `]a` / `<Space> !`) e toggle da Direita `◨`. O badge de aprovações pendentes aparece **somente** em `◨` e na aba `Needs You`; linhas de sessão não mostram contagem de aprovações.
+
+**Barra de status (estilo Neovim).** Pílula de modo (`NORMAL` | `INSERT` | `TERM`; `NVIM: NORMAL|INSERT|VISUAL` chega com `EmbeddedNvim`), contexto ativo (`⎇ <projeto> · <branch ou fob#n>` ou `⌂ ~/Projects` no contexto global), saúde do daemon (`● daemon v2`, `◌` reconectando), dicas de teclado contextuais e tema ativo (`◈ omarchy:<tema>`). O uso de contexto saiu da barra global e mora no composer do Chat.
+
+**Esquerda** (sem cabeçalho `Navegação`), três cards nesta ordem:
+1. **`Sessions`** (recolhível): chats e sessões avulsas (`projectId` nulo). Abrir uma sessão avulsa muda o contexto ativo para o global `~/Projects`.
+2. **`Projects`** (recolhível): projetos registrados; cada projeto expande suas sessões agrupadas e o atalho `▤ Board (<projeto>)`, que abre o Board unificado já filtrado.
+3. **`Board (Todos)`**: abre o Board unificado com os cards de todos os projetos e filtro rápido `[f]`.
+
+Cada linha de sessão mostra o estado de frota (`●` running, `◌` silent, `✋` needs_input/aprovação, `✗` errored, `✓` done, `○` idle) e o rótulo da worktree (`fob#<n>`, `git`) ou `avulsa`. Estados da Esquerda: `expanded` (18–42c) → `rail` (5c, ícones `💬` `📁` `▤`) → `hidden`.
+
+**Direita**, quatro abas:
+- **`Needs You`**: aprovações pendentes de todas as sessões e gates (`a` aprovar, `d` negar, `s` sessão quando o daemon permite, `r` nota, `Enter` ir para a sessão dona). Proteção contra toque duplo: foco preso ao id do card, chegadas nunca reordenam sob o cursor, teclas de resolução armam 400 ms após o foco, e a resolução leva o digest exibido (`409 approval_digest_mismatch` se divergir). Cada card mostra onde vai rodar (`em: wt <path>` ou `em: main <path>`).
+- **`Files`** com raiz dinâmica: no contexto global (sessão avulsa ou `Board (Todos)`) abre em `projects_root` (`[workspace] projects_root`, padrão `~/Projects`); dentro de um projeto, enraíza na worktree da sessão ativa ou na raiz do projeto, e `[u]` sobe até `~/Projects`. `.git` é oculto e negado; symlinks não são seguidos; nomes sensíveis não têm conteúdo.
+- **`Diff`**: arquivos alterados da sessão ativa contra o `base sha` da worktree (ou `HEAD`), abrindo no `EditorHost` (split ou aba) e no `$EDITOR`.
+- **`Limits`**: resumo de worktrees do Aurora por projeto (ativas, preservadas); cotas de provedor chegam com `QuotaAndArtifacts`.
+
+**Teclado, foco e overlays.**
+- Indicador de foco inequívoco: só o painel focado acende borda e cabeçalho — `accent` em `NORMAL`, `info` (ciano) em `INSERT`/`TERM`; o roxo de `NVIM: VISUAL` entra com `EmbeddedNvim`.
+- O Chat abre em `INSERT` no composer (`Esc` → `NORMAL`); Board, Files, Needs You e Diff abrem em `NORMAL`. Em `INSERT` só uma lista fechada de ações despacha (enviar, nova linha, steer, abortar, palette, modelo, terminal e `Esc`), pelos acordes efetivos; o resto vai para o composer. `Ctrl+C` aborta o turno ativo (ou o comando do terminal rápido) e nunca fecha a TUI (`exitOnCtrlC: false`).
+- Overlays flutuantes sem deslocar o layout: **`Ctrl+P` Command Palette** (busca fuzzy em sessões, projetos, board, arquivos, ações e skills do repositório); **`Ctrl+M` seletor de Modelo / Thinking / Permissão** (modelos autorizados, thinking `low|medium|high`, `ask` vs `auto-edits`; `shell` sempre `once` por chamada); **leader `<Space>`** configurável em `config.toml` (`[ui] leader_ui = "both" | "hints" | "which-key"`): **hints espaciais** desenhados sobre os próprios elementos + popover **Which-Key** flutuante no canto inferior direito. Mapa do leader: `s` Sessions, `p` Projects, `b` Board (Todos), `c` focar Chat, `e` focar Editor, `m` modelo/modo, `` ` `` terminal, `!` próxima sessão pendente, `h` handoff, `z` Smart Zone, `[`/`]` barras, `k` palette, `n`/`f`/`d`/`l` abas da Direita, `1`/`2`/`3` abas do Centro.
+- Sem o protocolo de teclado kitty, `Ctrl+M` chega como `Enter` e ``Ctrl+` `` como `Ctrl+Space`; por isso `<Space> m`, ``<Space> ` `` e a palette são os caminhos portáteis. `]a` é um prefixo (`]`) seguido de uma tecla, como o leader.
+
+**Breakpoints determinísticos** (a largura nunca altera os modos guardados; ao alargar, o layout guardado volta):
+
+| Largura | Layout |
+|---|---|
+| `>= 155c` (Ultrawide) | 3 colunas nas larguras guardadas (padrão 26 / 42) + split Chat/Editor + Smart Zone expandida |
+| `120c..154c` (Desktop) | 3 colunas + split Chat/Editor (Esquerda ≤ 24c e Direita ≤ 32c com o split aberto); Smart Zone vira ícone enquanto o split está aberto |
+| `90c..119c` (Laptop) | Esquerda em rail de 5c; Direita vira gaveta flutuante sob demanda; o Editor sai do split para a aba central `3 Editor` |
+| `< 90c` (Meia tela) | coluna única + gavetas sob demanda + Smart Zone em ícone + barra de status compacta |
+
+**Smart Zone + Handoff** (padrão `pi-context-zone`). Barra segmentada de 3 zonas dentro do composer, divisórias em 40% e 70% de uso: **`🧠 smart`** (`< 40%`, `success`), **`⚠️ warm`** (`40–70%`, `warning`), **`🧟 dumb`** (`> 70%`, `error`) + `% left`, recolhível a ícone (`<Space> z`). Ao entrar em `warm` ou `dumb` aparece **`[H] Handoff`** (`<Space> h` funciona em qualquer zona): o daemon grava um marcador durável, roda um turno de resumo com prompt fixo (sem ferramentas) na sessão de origem ociosa e recusa mensagens enquanto isso; quando o turno confirma, uma única transação com compare-and-set (origem ainda aberta e na mesma lease) fecha a origem e abre uma sessão nova no mesmo projeto/cwd que herda a lease da worktree; a TUI só troca de sessão num evento ao vivo do próprio pedido e abre a sessão nova com o resumo (e o rascunho não enviado) no composer. Falha, fechamento ou reinício limpam o marcador sem criar nada.
+
+**Terminal rápido da worktree** (``Ctrl+` `` / ``<Space> ` ``). Gaveta recolhível no rodapé do Centro, ancorada na worktree da sessão ativa (raiz do projeto, cwd da sessão avulsa ou `projects_root` no contexto global), para inspeção rápida iniciada pelo dono. Executa uma linha por vez com `$SHELL -c`, stdin fechado, saída limitada e sanitizada, grupo de processos próprio morto em `Ctrl+C`, `q`, crash ou `SIGHUP`. Não é PTY nem emulador de terminal; texto do modelo nunca entra no input e nada passa pelo daemon.
+
+**Salto de frota** (`]a` / `<Space> !`). Percorre, entre todos os projetos, a próxima sessão que precisa do dono (`needs_input` antes de `errored`, depois a mais antiga), abre seu Chat e a aba relevante (`Needs You` ou `Diff`).
+
+**`EditorHost`.** Seam reservado no Centro: split à direita do Chat (`>= 120c`) ou aba central (`< 120c`). Neste slice renderiza preview somente leitura com números de linha (sem cores de sintaxe) e entrega ao `$EDITOR` com `e` (`sh -c 'exec $EDITOR "$@"' -- ./<arquivo>`, com `NVIM_APPNAME=aurora-nvim` quando o perfil existe). O `nvim --embed` chega em `EmbeddedNvim`.
+
+**Board neste slice.** O Centro mostra o Board como navegação: pílulas `Todos os projetos` + uma por projeto, filtro `[f]`, sem cards; o motor persistido é `FactoryRun`.
+
+**Worktree `fob`.** Sessão isolada adquire lease com holder `aurora:<profileTag>:<sessionId>`; o caminho devolvido é validado (absoluto, realpath, toplevel, common dir do projeto, HEAD destacado, holder) antes de existir linha. A raiz das ferramentas falha fechada: só `leased` em sessão aberta resolve, verificando identidade do diretório, ponteiro `.git` e lease viva (`fob status --json` antes de cada escrita/shell); qualquer outro estado recusa e nunca cai no checkout principal. `WorkspaceFs` nega `.git` (diretório e arquivo ponteiro) em todos os modos, e o git do próprio daemon roda assíncrono, limitado e com fsmonitor/hooks/pager/diff externo desligados. Na aquisição o daemon grava um manifesto dos arquivos ignorados herdados do slot e avisa quando há nomes sensíveis. Ao fechar, a devolução é assíncrona (`releasing`) e só acontece sem nada a perder (sem outra sessão no caminho, sem processos, limpa, HEAD alcançável por ref, nenhum ignorado fora da allowlist novo ou alterado em relação ao manifesto); senão fica `preserved`. Os diretórios de cache da allowlist `[worktrees] disposable_ignored` (padrão `node_modules`, `.turbo`, `.next` e afins; só nomes exatos vindos do `config.toml`) não travam o slot e, com `disposable_policy = "clean"` (padrão), são apagados por pathspec literal antes da devolução, para que nada escrito pelo agente passe à próxima lease. Descartar ignorados (`[I]`) ou a worktree inteira (`[D]`) é explícito, em dois passos: o daemon lista os caminhos e um digest do estado, o dono confirma, e o daemon refaz o digest (`409 state_changed` se mudou), recusa repositórios aninhados e, no descarte, grava antes um commit de recuperação em `refs/aurora/discarded/<id>/<n>`; tudo auditado. A sonda de lease viva vale para todo consumidor da raiz da sessão (ferramentas, Files, Diff, terminal rápido, `[e]`, `$EDITOR`). Fork de sessão isolada ganha worktree nova e limpa. `fob` presente e falhando recusa com diagnóstico; sem binário `fob`, o fallback `git worktree` vive em `$XDG_DATA_HOME/aurora-worktrees` (fora do `profileDir`, que é o próprio `$XDG_DATA_HOME/aurora`).
 
 | State | What should happen | Caller sees |
 |---|---|---|
-| Primeira abertura sem sessões nem projetos | Abre direto no chat pronto para digitar no `cwd`; barra esquerda exibe `▾ Sessões (0)` e convite discreto em `▾ Projetos` | Tela de 3 colunas sem tela vazia de boas-vindas |
-| Reabertura normal com sessões existentes | Restaura a última sessão ativa com replay/resync SSE no centro; atualiza badges da direita e telemetria de contexto | Conversa exatamente onde parou |
-| Nova sessão criada com isolamento de worktree (`fob`) | Daemon adquire lease durável via `fob get --lease --json` (ou fallback git worktree), persiste `worktree_path`/`lease_id` na sessão e inicia no diretório isolado; ao fechar a sessão, devolve via `fob return --if-lease-id` somente se limpa (ou preserva se dirty) | Sessão aberta em worktree isolada sem conflito com outras sessões no mesmo repo |
-| Chega `ApprovalRequest` de outra sessão ou run | Mantém foco no centro sem interromper digitação; acende contador/destaque no topo da barra direita e na aba `Needs You` | Badge visível na direita; `<Space> g` abre/foca a fila (`a` aprovar, `s` sessão, `d` negar, `r` nota, `Enter` ir para sessão dona) |
-| Operador cicla barra Esquerda (`expanded → rail → hidden`) ou redimensiona (`<`/`>`) | Alterna entre lista completa (18–42c), rail de ícones (5c) e oculta (0c); resize respeita mínimo/máximo e largura mínima protegida do Centro | Transição instantânea e persistida no estado da sessão/config |
-| Operador abre aba `Diff` na barra Direita | Lista arquivos alterados e exibe diff unificado do workspace/worktree da sessão ativa ao lado do chat; `e` abre no `$EDITOR` (`nvim`) | Diff legível ao lado do chat sem perder a conversa no Centro |
-| Operador aciona modo Foco / Zen | Recolhe barra esquerda e direita mantendo apenas o Centro + linha fina de status com badge discreto de aprovações | Área máxima para chat ou board |
-| Operador seleciona `▤ Board` na navegação esquerda | Troca o Centro para a tela `Board` (pronta no shell para receber os endpoints do `FactoryRun`) mantendo `Needs You` e `Diff` acessíveis na direita | Alternância instantânea sem recarregar streams SSE |
-| Operador abre arquivo no `$EDITOR` ou dispara "Execute você mesmo" | Suspende renderização raw da TUI de forma limpa (ou copia comando para clipboard conforme escolha), executa `$EDITOR` e restaura a TUI no retorno | Terminal limpo no `nvim` e retorno intacto ao Aurora |
-| Daemon cai ou perde conexão enquanto TUI está aberta | Exibe faixa de reconexão com backoff exponencial sem apagar o que está na tela; ao reconectar faz replay/resync | Indicador de reconexão → recuperação automática |
-| Terminal estreito (< 120 colunas) | Recolhe automaticamente a barra esquerda para `rail` (ou `hidden` abaixo de 90 cols) preservando Centro + `Needs You` legíveis | Layout legível sem sobreposição de bordas |
+| Primeira abertura sem sessões nem projetos | Abre direto no Chat em `INSERT` no `cwd`; card `Sessions` mostra `0`; Files enraíza em `~/Projects` | Tela de 3 colunas sem tela de boas-vindas |
+| Reabertura normal com sessões existentes | Restaura layout e última sessão de `tui-state.json`, com replay/resync SSE | Conversa exatamente onde parou |
+| Nova sessão com worktree isolada (`fob`) | Adquire lease, valida o caminho, persiste lease/holder/identidade/gitdir/instante de aquisição e inicia no diretório isolado | Sessão em `fob#<n>` sem conflito com outras sessões do repositório |
+| `fob` presente mas `get` falha (fetch, pool cheio) | Recusa sem trocar de driver e sem criar sessão | `502` `{ error: "worktree_acquire_failed", detail, diagnostic }` |
+| Agente tenta escrever `.git` ou a lease some fora do Aurora | `.git` recusado em qualquer modo; lease ausente marca a sessão `lost`, aborta o turno e não escreve nada | `403 path_denied` / `409 worktree_lost` + aviso no transcript |
+| Fechar sessão isolada | Linearização AD-021, shells encerrados, resposta imediata `releasing`; devolve só se nada se perde, senão `preserved` com motivo | `200` `{ session }` + evento `session` com estado final |
+| Dono descarta worktree preservada | Primeiro passo lista caminhos e digest; com o digest confirmado: estado `discarding`, commit de recuperação, `git clean -fdX`, devolução forçada auditada | `409 confirm_required` → `200` `{ session, recoveryRef }` (`released` / `discarded`) |
+| Projeto com `node_modules` populado fecha a sessão | Cache da allowlist é podado da verificação e apagado (`clean`); só ignorados fora dela preservam | Slot devolvido sem `[I]` |
+| Chega `ApprovalRequest` de outra sessão ou run | Foco, modo e texto do composer intocados; badge em `◨` e na aba `Needs You` | Card novo no fim da fila; `<Space> n` foca a fila |
+| Contexto entra em `warm`/`dumb` | Smart Zone muda de cor e mostra `[H] Handoff` | `⚠️ warm 42% left` / `🧟 dumb 18% left` |
+| Handoff confirmado | Resumo vira aviso na sessão nova, que herda a lease; origem fechada | Sessão nova aberta com o resumo no composer |
+| Terminal com menos de 120 colunas | Breakpoints Laptop/Meia tela: rail/gavetas, Editor em aba, Smart Zone em ícone | Layout legível sem sobreposição de bordas |
+| Daemon cai ou perde conexão | Mantém a tela, mostra faixa de reconexão com backoff (250 ms → 8 s) e faz replay/resync ao voltar | `◌ daemon` → `● daemon v2` |
+| Dono abre arquivo no `$EDITOR` ou executa "Execute você mesmo" | Suspende a TUI; `$EDITOR` recebe `-- ./<arquivo>`; o comando sugerido só roda após `[y/N]` e reserva de auditoria `owner.run_yourself` | Terminal limpo e retorno intacto ao Aurora |
 
-`GET /api/sessions/:id/diff` → `200` `{ files, unifiedDiff, truncated, worktreePath }`
+`GET /api/events` → `200` `text/event-stream` (`snapshot | config | session`)
 `POST /api/sessions` (extensão) `{ projectId?, cwd?, worktree?: "none" | "isolated", title?, modelRef?, permissionMode? }` → `201` `{ session }`
 `PATCH /api/sessions/:id` (extensão) `{ settled?: boolean }` → `200` `{ session }`
+`POST /api/sessions/:id/worktree/release` `{ discardIgnored?, confirmDigest? }` → `202` `{ session }` (`409 confirm_required` sem digest)
+`POST /api/sessions/:id/worktree/discard` `{ requestId, confirmPath?, confirmDigest? }` → `200` `{ session, recoveryRef }` (`409 confirm_required` sem confirmação)
+`GET /api/sessions/:id/root` → `200` `{ root }` (raiz verificada com sonda de lease)
+`POST /api/sessions/:id/handoff` `{ requestId }` → `202` `{ turnId }`
+`GET /api/sessions/:id/diff` → `200` `{ files, unifiedDiff, truncated, worktreePath, root, base, head }`
+`GET /api/files?scope=projects_root|project|session&id=&path=` → `200` `{ root, path, entries, truncated }`
+`GET /api/files/content?scope=&id=&path=` → `200` `{ path, size, binary, contentOmitted, truncated, text }`
+`GET /api/models` → `200` `{ models }`
+`POST /api/sessions/:id/run-yourself` `{ requestId, seq, commandSha256, root }` → `201` `{ operationId, command, root }`
 
-Alternativas consideradas: `@opentui/solid` em vez de `@opentui/react` — descartada pelo comandante na V1 (O1) para preservar alinhamento React (`aurora/react-effects`) com o futuro cliente Mobile; `Ink` e `@mariozechner/pi-tui` descartados por flicker/limitações de layout de 3 colunas.
+Migration v9 adiciona à tabela `session` as colunas de lease (`worktree_provider`, `worktree_path`, `worktree_label`, `worktree_lease_id`, `worktree_lease_holder`, `worktree_root_identity`, `worktree_git_dir`, `worktree_common_dir`, `worktree_base_sha`, `worktree_ignored_manifest`, `worktree_state` em `leased | releasing | discarding | released | preserved | lost`, `worktree_reason`), o marcador de handoff (`handoff_turn_id`, `handoff_request_id`, `handoff_requested_at`) e `settled_at`, com unicidade viva por `worktree_lease_id` (não por caminho, porque o `fob` reutiliza slots).
 
-Design aprovado: wireframe interativo v3 confirmado pelo comandante em 2026-12-30 (proporções 18–42c esquerda / flex centro / 28–60c direita, 3 estados da esquerda, `Sessões` e `Projetos` recolhíveis, `Board` na navegação esquerda e `Diff` na aba direita).
+Alternativas consideradas: `@opentui/solid` em vez de `@opentui/react` — descartada pelo comandante na V1 (O1) para preservar alinhamento React (`aurora/react-effects`) com o futuro cliente Mobile; `Ink` e `@mariozechner/pi-tui` descartados por flicker/limitações de layout de 3 colunas; um PTY embutido para o terminal rápido — descartado na V1 (Boundary Out), a gaveta executa linhas do dono.
+
+Design aprovado: Wireframe v10 (ADE completa: terminal da worktree, seletor de modelo, handoff na Smart Zone, salto de frota, Files com raiz dinâmica), aprovado pelo comandante em 2026-12-30; substitui o v3.
+
+---
+
+### EmbeddedNvim
+
+**Delivers** o Neovim embutido no `EditorHost`: `nvim --embed` com UI `ext_linegrid` desenhada num `FrameBufferRenderable` do `@opentui/core`, espelhamento de `mode_change` na barra de status (`NVIM: NORMAL|INSERT|VISUAL`, foco roxo em `VISUAL`), perfil isolado `NVIM_APPNAME=aurora-nvim` em `~/.config/aurora-nvim` (LazyVim com Treesitter, LSP, flash, gitsigns, mini.surround, yanky, diffview, render-markdown, omarchy-themes), plugin Lua `aurora.nvim` com ponte RPC (`<leader>ac` envia a seleção visual ao Chat, recarga ao vivo de buffers alterados pelo agente, `Alt+h/j/k/l` para sair do painel), `aurora setup` / `aurora doctor` para instalar e diagnosticar o perfil, e a skill de repositório `.agents/skills/aurora-nvim-plugin`. **Status: spike.**
+
+| State | What should happen | Caller sees |
+|---|---|---|
+| Arquivo aberto no `EditorHost` com `nvim` disponível | Sobe `nvim --embed` no root da sessão com `NVIM_APPNAME=aurora-nvim`; redimensiona a grade com o painel | Neovim real no split/aba do Centro |
+| `nvim` ausente ou perfil `aurora-nvim` inexistente | Mantém o preview somente leitura + `$EDITOR`; `aurora doctor` aponta o que falta | Mesmo comportamento do slice TuiShell |
+| Neovim muda de modo | Evento `mode_change` atualiza a pílula e a cor do foco | `NVIM: INSERT` (ciano) / `NVIM: VISUAL` (roxo) |
+| `<leader>ac` com seleção visual | `aurora.nvim` envia arquivo, faixa de linhas e texto ao composer do Chat da sessão ativa | Trecho citado no composer, sem envio automático |
+| Agente altera um arquivo aberto | Ponte RPC faz `checktime`/reload do buffer sem perder posição do cursor | Buffer atualizado ao vivo |
+| `Alt+h/j/k/l` dentro do Neovim | Ponte devolve o foco ao painel vizinho do Aurora | Foco sai do editor sem `:q` |
+| Processo `nvim` morre | Fecha o painel com aviso e volta ao preview | Aviso discreto; TUI intacta |
+
+- Spike: validar `nvim --embed` + `ext_linegrid` (atributos `hl_attr_define`, `grid_line`, `grid_cursor_goto`, `mode_change`, `flush`) renderizado num `FrameBufferRenderable` sob Bun 1.5.0, com cores mapeadas para tokens do `ThemePalette` (incluindo um token novo para o roxo de `VISUAL`) e input do OpenTUI repassado via `nvim_input` — para ao abrir, editar, salvar e fechar um arquivo real a 148c sem flicker nem vazamento de modo raw (limite: 1 dia). Se falhar, o `EditorHost` mantém o preview + `$EDITOR` do TuiShell sem mudar contratos.
+
+Alternativas consideradas: terminal PTY rodando `nvim` dentro de um emulador VT — vence só se `ext_linegrid` não for viável, pois traria um emulador de terminal completo para dentro da TUI (Boundary Out).
 
 ---
 
 ### QuotaAndArtifacts
 
-**Delivers** painel `ProviderQuota` (cotas Claude/Codex lidas apenas de contas autorizadas, com degradação silenciosa e prova de não vazamento de segredos) e hub `Artifact` (planos, reviews, ADRs e diffs legíveis no Centro da TUI). **Status: spike.**
+**Delivers** (slice 8; até lá a aba `Limits` do TuiShell mostra só a contagem de worktrees do Aurora) painel `ProviderQuota` (cotas Claude/Codex lidas apenas de contas autorizadas, com degradação silenciosa e prova de não vazamento de segredos) e hub `Artifact` (planos, reviews, ADRs e diffs legíveis no Centro da TUI). **Status: spike.**
 
 | State | What should happen | Caller sees |
 |---|---|---|
@@ -491,6 +577,8 @@ Table `artifact`; sem alterações em tabelas existentes.
 
 ## Sources
 
+- Wireframe v10 do TuiShell (`aurora-tuishell-wireframe-v10.html`, Orca chat scratch, aprovado pelo comandante em 2026-12-30; cópia em `.specs/features/tuishell-fob/captures/wireframe-v10.html`) — fundamentou barra superior Orca, status Neovim, cards da Esquerda, `Files` com raiz dinâmica, overlays `Ctrl+P`/`Ctrl+M`, leader com Which-Key + hints espaciais, breakpoints 155/120/90, Smart Zone + Handoff, salto de frota, terminal rápido e o roadmap `EmbeddedNvim`/`FactoryRun`.
+- Padrão `pi-context-zone` (zonas `smart`/`warm`/`dumb` em 40% e 70%) e break round 1 do plano `tuishell-fob` (2026-12-30) — fundamentaram a Smart Zone e o endurecimento do adaptador `fob`, do `.git` e do diff.
 - Dossiê REA Kiro Crew + Pi / Pi Durable / Pi Roam (`aurora-ex-01`, 2026-12-29) — fundamentou UX de referência (3 colunas, entrada direta no chat, cards inline, Command Bar) e provou os limites do Pi Roam e o status experimental do `@earendil-works/pi-durable`.
 - Mapa arquitetural Onda 2 (`aurora-ex-01`, 2026-12-29) — fundamentou projeção `Blocked` derivada por `taskId`, guardas de segurança do `ProviderQuota` e regras de redação/fix-loop.
 - Arquitetura e recuperação de sessão do `pantheon-v2` (2026-11-25) — fundamentou servidor modular flat-by-aggregate em Bun + Elysia + `bun:sqlite`/Drizzle, `FactRegistry`, `EffectBoundary`, `AuthGrant`, SSE cursor/resync, delivery vinculado a `headSha` e lint `fsd-layer-imports` + `theme-tokens`.

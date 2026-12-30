@@ -25,6 +25,8 @@ export type { TerminalChildProcess, TerminalProcessGroup } from "./model/termina
 export {
 	TERMINAL_CHIPS,
 	escapeNonAsciiCommand,
+	killRegisteredTerminalGroups,
+	registerTerminalGroupKiller,
 	terminalLineFits,
 	terminalPasteText,
 	trimTerminalInputRows,

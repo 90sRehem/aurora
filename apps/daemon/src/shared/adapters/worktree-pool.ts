@@ -144,6 +144,7 @@ export type ReconcileInput = {
 	readonly settings: WorktreeSettings;
 	readonly liveLeaseIds: readonly string[];
 	readonly livePaths: readonly { readonly path: string; readonly holder: string }[];
+	readonly liveCwds?: readonly { readonly sessionId: string; readonly cwd: string }[];
 	readonly closedLeases: readonly WorktreeLease[];
 	readonly env?: Record<string, string | undefined>;
 	readonly now?: () => number;
@@ -186,7 +187,8 @@ const FOB_RETURN_TIMEOUT_MS = 60_000;
 const MAX_MANIFEST_ENTRIES = 500;
 const MAX_WALK_ENTRIES = 100_000;
 const MAX_CONFIRM_CHANGED = 50;
-const MAX_CONFIRM_IGNORED = 50;
+const MAX_CONFIRM_IGNORED = 200;
+const MAX_CONFIRM_DISCARD_LIST = 50;
 const MAX_CONFIRM_DISCARD_IGNORED = 200;
 const RECONCILE_AGE_MS = 150_000;
 const ZERO_OID = "0000000000000000000000000000000000000000";
@@ -210,6 +212,7 @@ type IgnoredEntryInfo = {
 };
 
 type IgnoredInspection = {
+	readonly statusOk: boolean;
 	readonly statusBytes: string;
 	readonly statusPaths: readonly string[];
 	readonly ignoredPaths: readonly string[];
@@ -408,7 +411,7 @@ function parseFobEntries(stdout: string): readonly FobEntry[] | null {
 function parseFobGet(stdout: string): {
 	readonly path: string;
 	readonly leaseId: string;
-	readonly leaseHolder: string;
+	readonly leaseHolder: string | null;
 } | null {
 	const parsed = parseJsonOutput(stdout);
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
@@ -420,13 +423,15 @@ function parseFobGet(stdout: string): {
 		typeof path !== "string" ||
 		path === "" ||
 		typeof leaseId !== "string" ||
-		leaseId === "" ||
-		typeof leaseHolder !== "string" ||
-		leaseHolder === ""
+		leaseId === ""
 	) {
 		return null;
 	}
-	return { path, leaseId, leaseHolder };
+	return {
+		path,
+		leaseId,
+		leaseHolder: typeof leaseHolder === "string" && leaseHolder !== "" ? leaseHolder : null,
+	};
 }
 
 function classifyAcquireFailure(result: CommandResult): {
@@ -690,7 +695,8 @@ async function inspectIgnored(
 		timeoutMs: options.budgetMs,
 		maxBytes: 2 * 1024 * 1024,
 	});
-	const statusBytes = status.exitCode === 0 && !status.timedOut ? status.stdout : "";
+	const statusOk = status.exitCode === 0 && !status.timedOut && !status.truncated;
+	const statusBytes = statusOk ? status.stdout : "";
 	const statusPaths = parsePorcelainStatus(statusBytes);
 	const ignoredStatus = await gitRunAsync(
 		[
@@ -707,15 +713,14 @@ async function inspectIgnored(
 			maxBytes: 2 * 1024 * 1024,
 		},
 	);
-	const ignoredPaths =
-		ignoredStatus.exitCode === 0 && !ignoredStatus.timedOut
-			? parseIgnoredCollapsedPaths(ignoredStatus.stdout)
-			: [];
+	const ignoredStatusOk =
+		ignoredStatus.exitCode === 0 && !ignoredStatus.timedOut && !ignoredStatus.truncated;
+	const ignoredPaths = ignoredStatusOk ? parseIgnoredCollapsedPaths(ignoredStatus.stdout) : [];
 	const disposableSet = new Set<string>();
 	const state: WalkState = {
 		entries: [],
 		nested: [],
-		overflow: ignoredStatus.exitCode !== 0 || ignoredStatus.timedOut,
+		overflow: !ignoredStatusOk,
 		count: 0,
 		deadline: Date.now() + options.budgetMs,
 		maxEntries: options.maxEntries,
@@ -758,13 +763,23 @@ async function inspectIgnored(
 			});
 		}
 	}
+	const untrackedNested: string[] = [];
+	for (const statusPath of statusPaths) {
+		if (!statusPath.endsWith("/")) continue;
+		const trimmed = statusPath.replace(/\/+$/, "");
+		if (trimmed === "") continue;
+		if (safeLstat(root, `${trimmed}/.git`) !== null) {
+			untrackedNested.push(`${trimmed}/.git`);
+		}
+	}
 	return {
+		statusOk,
 		statusBytes,
 		statusPaths,
 		ignoredPaths,
 		disposableDirs: [...disposableSet].toSorted(),
 		entries: state.entries,
-		nestedRepositories: [...new Set(state.nested)].toSorted(),
+		nestedRepositories: [...new Set([...state.nested, ...untrackedNested])].toSorted(),
 		overflow: state.overflow,
 	};
 }
@@ -895,7 +910,11 @@ function confirmIgnoredBody(
 	changed: readonly IgnoredEntryInfo[],
 	head: string,
 ): ConfirmIgnoredBody {
-	const listed = changed.slice(0, MAX_CONFIRM_IGNORED).map((entry) => ({
+	const sorted = [...changed].toSorted((left, right) => {
+		if (left.sensitive !== right.sensitive) return left.sensitive ? -1 : 1;
+		return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
+	});
+	const listed = sorted.slice(0, MAX_CONFIRM_IGNORED).map((entry) => ({
 		path: entry.path,
 		size: entry.size,
 		ctime: ftimeOf(entry.ctimeNs),
@@ -922,16 +941,16 @@ function buildDiscardBody(input: {
 }): ConfirmDiscardBody {
 	const nonDisposable = input.inspection.entries;
 	const ignoredList: { path: string; size: number; sensitive: boolean }[] = [];
-	for (const entry of nonDisposable.slice(0, MAX_CONFIRM_IGNORED)) {
+	for (const entry of nonDisposable.slice(0, MAX_CONFIRM_DISCARD_LIST)) {
 		ignoredList.push({
 			path: entry.path,
 			size: entry.size,
 			sensitive: entry.sensitive,
 		});
 	}
-	if (ignoredList.length < MAX_CONFIRM_IGNORED) {
+	if (ignoredList.length < MAX_CONFIRM_DISCARD_LIST) {
 		for (const dir of input.inspection.disposableDirs) {
-			if (ignoredList.length >= MAX_CONFIRM_IGNORED) break;
+			if (ignoredList.length >= MAX_CONFIRM_DISCARD_LIST) break;
 			ignoredList.push({ path: dir, size: 0, sensitive: isSensitivePath(dir) });
 		}
 	}
@@ -995,13 +1014,16 @@ async function runFobReturn(
 	});
 }
 
-async function listGitWorktrees(
-	projectRoot: string,
-): Promise<readonly {
+type GitWorktreeEntry = {
 	readonly path: string;
 	readonly lockedReason: string | null;
 	readonly head: string;
-}[]> {
+};
+
+async function listGitWorktrees(projectRoot: string): Promise<{
+	readonly ok: boolean;
+	readonly worktrees: readonly GitWorktreeEntry[];
+}> {
 	const gitDir = gitDirPointerOf(projectRoot) ?? join(projectRoot, ".git");
 	const result = await gitRunAsync(["worktree", "list", "--porcelain"], {
 		gitDir,
@@ -1009,9 +1031,11 @@ async function listGitWorktrees(
 		timeoutMs: 5000,
 		maxBytes: 1024 * 1024,
 	});
-	if (result.exitCode !== 0 || result.timedOut) return [];
+	if (result.exitCode !== 0 || result.timedOut || result.truncated) {
+		return { ok: false, worktrees: [] };
+	}
 	const blocks = result.stdout.split(/\n\n+/);
-	const worktrees: Array<{ path: string; lockedReason: string | null; head: string }> = [];
+	const worktrees: GitWorktreeEntry[] = [];
 	for (const block of blocks) {
 		let path = "";
 		let lockedReason: string | null = null;
@@ -1024,7 +1048,7 @@ async function listGitWorktrees(
 		}
 		if (path !== "") worktrees.push({ path, lockedReason, head });
 	}
-	return worktrees;
+	return { ok: true, worktrees };
 }
 
 async function processesUnderPath(path: string): Promise<readonly number[]> {
@@ -1134,63 +1158,83 @@ async function acquireGit(
 			{ detail: "driver_failed", diagnostic: lock.stderr.slice(-2048) },
 		);
 	}
-	const leaseId = `wtl_${randomBytes(12).toString("hex")}`;
-	const commonRaw = await gitRunAsync(["rev-parse", "--git-common-dir"], {
-		gitDir,
-		workTree: input.projectRoot,
-		timeoutMs: 5000,
-		maxBytes: 4096,
-	});
-	const commonDir =
-		commonRaw.exitCode === 0
-			? resolve(input.projectRoot, commonRaw.stdout.trim())
-			: gitDir;
-	const worktreeGitDir = gitDirPointerOf(path);
-	if (worktreeGitDir === null) {
-		throw new AppError(
-			"worktree_acquire_failed",
-			"The git worktree has no .git pointer.",
-			502,
-			{ detail: "driver_failed", diagnostic: "missing_git_pointer" },
-		);
-	}
-	const base = await gitRunAsync(["rev-parse", "HEAD"], {
-		gitDir: worktreeGitDir,
-		workTree: path,
-		timeoutMs: 5000,
-		maxBytes: 4096,
-	});
-	let stats: ReturnType<typeof statSync>;
-	try {
-		stats = statSync(path, { bigint: true });
-	} catch {
-		throw new AppError(
-			"worktree_acquire_failed",
-			"The git worktree path is missing.",
-			502,
-			{ detail: "invalid_path", diagnostic: "missing_path" },
-		);
-	}
-	const inspected = await inspectIgnored(path, worktreeGitDir, input.settings, {
-		maxEntries: MAX_MANIFEST_ENTRIES,
-		budgetMs: 2000,
-	});
-	return {
-		provider: "git",
-		projectId: input.projectId,
-		sessionId: input.sessionId,
-		path,
-		label: "git",
-		leaseId,
-		leaseHolder: holder,
-		rootIdentity: rootIdentityOf(stats),
-		gitDir: worktreeGitDir,
-		commonDir,
-		baseSha: base.exitCode === 0 ? base.stdout.trim() : "",
-		ignoredManifest: inspected.overflow
-			? { overflow: true }
-			: manifestFromEntries(inspected.entries),
+	const cleanupLocked = async (): Promise<void> => {
+		await gitRunAsync(["worktree", "unlock", path], {
+			gitDir,
+			workTree: input.projectRoot,
+			timeoutMs: 10_000,
+			maxBytes: 1024 * 1024,
+		});
+		await gitRunAsync(["worktree", "remove", path], {
+			gitDir,
+			workTree: input.projectRoot,
+			timeoutMs: 10_000,
+			maxBytes: 1024 * 1024,
+		});
 	};
+	try {
+		const leaseId = `wtl_${randomBytes(12).toString("hex")}`;
+		const commonRaw = await gitRunAsync(["rev-parse", "--git-common-dir"], {
+			gitDir,
+			workTree: input.projectRoot,
+			timeoutMs: 5000,
+			maxBytes: 4096,
+		});
+		const commonDir =
+			commonRaw.exitCode === 0
+				? resolve(input.projectRoot, commonRaw.stdout.trim())
+				: gitDir;
+		const worktreeGitDir = gitDirPointerOf(path);
+		if (worktreeGitDir === null) {
+			throw new AppError(
+				"worktree_acquire_failed",
+				"The git worktree has no .git pointer.",
+				502,
+				{ detail: "invalid_path", diagnostic: "missing_git_pointer" },
+			);
+		}
+		const base = await gitRunAsync(["rev-parse", "HEAD"], {
+			gitDir: worktreeGitDir,
+			workTree: path,
+			timeoutMs: 5000,
+			maxBytes: 4096,
+		});
+		let stats: ReturnType<typeof statSync>;
+		try {
+			stats = statSync(path, { bigint: true });
+		} catch {
+			throw new AppError(
+				"worktree_acquire_failed",
+				"The git worktree path is missing.",
+				502,
+				{ detail: "invalid_path", diagnostic: "missing_path" },
+			);
+		}
+		const inspected = await inspectIgnored(path, worktreeGitDir, input.settings, {
+			maxEntries: MAX_MANIFEST_ENTRIES,
+			budgetMs: 2000,
+		});
+		return {
+			provider: "git",
+			projectId: input.projectId,
+			sessionId: input.sessionId,
+			path,
+			label: "git",
+			leaseId,
+			leaseHolder: holder,
+			rootIdentity: rootIdentityOf(stats),
+			gitDir: worktreeGitDir,
+			commonDir,
+			baseSha: base.exitCode === 0 ? base.stdout.trim() : "",
+			ignoredManifest:
+				inspected.overflow || !inspected.statusOk
+					? { overflow: true }
+					: manifestFromEntries(inspected.entries),
+		};
+	} catch (error) {
+		await cleanupLocked();
+		throw error;
+	}
 }
 
 function invalidAcquirePath(diagnostic: string): AppError {
@@ -1239,10 +1283,13 @@ async function acquireFob(
 		await runFobReturn(fob, input.projectRoot, env, {
 			path: parsed.path,
 			leaseId: parsed.leaseId,
-			leaseHolder: parsed.leaseHolder,
+			leaseHolder: parsed.leaseHolder ?? holder,
 		});
 		throw invalidAcquirePath(diagnostic);
 	};
+	if (parsed.leaseHolder === null) {
+		return await returnInvalid("lease_holder_missing");
+	}
 	if (parsed.leaseHolder !== holder) {
 		return await returnInvalid("lease_holder_mismatch");
 	}
@@ -1357,9 +1404,10 @@ async function acquireFob(
 		gitDir: worktreeGitDir,
 		commonDir: projectGitDir,
 		baseSha: base.exitCode === 0 ? base.stdout.trim() : "",
-		ignoredManifest: inspected.overflow
-			? { overflow: true }
-			: manifestFromEntries(inspected.entries),
+		ignoredManifest:
+			inspected.overflow || !inspected.statusOk
+				? { overflow: true }
+				: manifestFromEntries(inspected.entries),
 	};
 }
 
@@ -1382,9 +1430,9 @@ async function probeLease(lease: ProbeInput): Promise<LeaseLiveness> {
 		if (entry.lease_id !== lease.leaseId) return "gone";
 		return "live";
 	}
-	const worktrees = await listGitWorktrees(lease.projectRoot);
-	if (worktrees.length === 0) return "error";
-	const entry = worktrees.find((candidate) => candidate.path === lease.path);
+	const listed = await listGitWorktrees(lease.projectRoot);
+	if (!listed.ok || listed.worktrees.length === 0) return "error";
+	const entry = listed.worktrees.find((candidate) => candidate.path === lease.path);
 	if (entry === undefined) return "gone";
 	if (entry.lockedReason !== lease.leaseHolder) return "gone";
 	return "live";
@@ -1434,8 +1482,9 @@ async function inspectLeaseCommon(
 		}
 		if ((entry.processes?.length ?? 0) > 0) return { kind: "in_use" };
 	} else {
-		const worktrees = await listGitWorktrees(options.projectRoot);
-		const entry = worktrees.find((candidate) => candidate.path === lease.path);
+		const listed = await listGitWorktrees(options.projectRoot);
+		if (!listed.ok) return { kind: "error", reason: "worktree_list_failed" };
+		const entry = listed.worktrees.find((candidate) => candidate.path === lease.path);
 		if (entry === undefined) return { kind: "external_return" };
 		if (entry.lockedReason !== lease.leaseHolder) {
 			return { kind: "external_return" };
@@ -1454,9 +1503,10 @@ async function inspectLeaseCommon(
 		maxEntries: MAX_WALK_ENTRIES,
 		budgetMs: 2000,
 	});
-	if (inspection.statusBytes !== "") {
-		return { kind: "ok", head, dirty: true, unlanded: 0, inspection };
+	if (!inspection.statusOk) {
+		return { kind: "error", reason: "status_unavailable" };
 	}
+	const dirty = inspection.statusBytes !== "";
 	const refs = await gitRunAsync(
 		[
 			"for-each-ref",
@@ -1491,7 +1541,7 @@ async function inspectLeaseCommon(
 			if (Number.isFinite(parsed) && parsed > 0) unlanded = Math.max(unlanded, parsed);
 		}
 	}
-	return { kind: "ok", head, dirty: false, unlanded, inspection };
+	return { kind: "ok", head, dirty, unlanded, inspection };
 }
 
 async function finishRelease(
@@ -1559,8 +1609,8 @@ async function finishRelease(
 			timeoutMs: 30_000,
 			maxBytes: 1024 * 1024,
 		});
-		const worktrees = await listGitWorktrees(options.projectRoot);
-		if (worktrees.some((entry) => entry.path === lease.path)) {
+		const listed = await listGitWorktrees(options.projectRoot);
+		if (!listed.ok || listed.worktrees.some((entry) => entry.path === lease.path)) {
 			return { kind: "preserved", reason: "return_unverified" };
 		}
 	}
@@ -1600,6 +1650,7 @@ async function verifyStableBeforeDestructive(
 		maxEntries: MAX_WALK_ENTRIES,
 		budgetMs: 2000,
 	});
+	if (!inspection.statusOk) return false;
 	if (head !== checked.head) return false;
 	if (inspection.statusBytes !== checked.statusBytes) return false;
 	if (
@@ -1658,7 +1709,7 @@ async function runRecoveryCommit(
 				maxBytes: 2 * 1024 * 1024,
 			},
 		);
-		if (status.exitCode !== 0 || status.timedOut) return null;
+		if (status.exitCode !== 0 || status.timedOut || status.truncated) return null;
 		const statusPaths = parsePorcelainStatus(status.stdout);
 		const safePaths = statusPaths.filter((path) => !isSensitivePath(path));
 		if (safePaths.length > 0) {
@@ -1740,16 +1791,153 @@ function assertPermitFor(permit: EffectPermit, action: string): void {
 	}
 }
 
+function sharedCwdFor(path: string, sessionId: string, input: ReconcileInput): boolean {
+	return (input.liveCwds ?? []).some(
+		(entry) =>
+			entry.sessionId !== sessionId &&
+			(entry.cwd === path || entry.cwd.startsWith(`${path}/`)),
+	);
+}
+
+function gitEmptyConfirmGuard(
+	lease: WorktreeLease,
+	inspection: IgnoredInspection,
+	changedCount: number,
+): boolean {
+	if (lease.provider !== "git" || changedCount !== 0) return false;
+	return (
+		inspection.entries.length > 0 ||
+		inspection.ignoredPaths.length > 0 ||
+		inspection.disposableDirs.length > 0
+	);
+}
+
+async function releaseCore(options: ReleaseOptions): Promise<ReleaseOutcome> {
+	const env = options.env ?? process.env;
+	if (options.sharedCwd) {
+		return { kind: "preserved", reason: "shared_cwd" };
+	}
+	const common = await inspectLeaseCommon(options, env);
+	if (common.kind === "external_return") {
+		return { kind: "released", reason: "external_return" };
+	}
+	if (common.kind === "in_use") return { kind: "preserved", reason: "in_use" };
+	if (common.kind === "error") return { kind: "preserved", reason: common.reason };
+	if (common.dirty) return { kind: "preserved", reason: "dirty" };
+	if (common.unlanded > 0) return { kind: "preserved", reason: "unlanded" };
+	const lease = options.lease;
+	const comparison = compareManifest(lease.ignoredManifest, common.inspection.entries);
+	const nested = common.inspection.nestedRepositories;
+	if (options.discardIgnored === true) {
+		if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+			return { kind: "preserved", reason: "ignored_files" };
+		}
+		if (comparison.changed.length > MAX_CONFIRM_DISCARD_IGNORED) {
+			return { kind: "too_many_ignored", count: comparison.changed.length };
+		}
+		if (gitEmptyConfirmGuard(lease, common.inspection, comparison.changed.length)) {
+			return { kind: "preserved", reason: "ignored_files" };
+		}
+		const body = confirmIgnoredBody(common.inspection, comparison.changed, common.head);
+		if (options.confirmDigest === undefined) {
+			return { kind: "confirm_required", body };
+		}
+		if (options.confirmDigest !== body.digest) {
+			return { kind: "state_changed", body };
+		}
+		if (nested.length > 0) {
+			return { kind: "nested_repository", paths: nested };
+		}
+		const stable = await verifyStableBeforeDestructive(lease, options, {
+			head: common.head,
+			statusBytes: common.inspection.statusBytes,
+			entries: common.inspection.entries,
+			nested,
+			disposableDirs: common.inspection.disposableDirs,
+		});
+		if (!stable) return { kind: "preserved", reason: "changed_during_release" };
+		const ref = await createOnlyRef(
+			lease.commonDir,
+			`refs/aurora/released/${options.sessionId}`,
+			common.head,
+		);
+		if (ref === null) return { kind: "preserved", reason: "release_ref_failed" };
+		const disposableClean =
+			options.settings.disposablePolicy === "clean" ? common.inspection.disposableDirs : [];
+		const confirmedClean = body.nonDisposable.map((entry) => entry.path);
+		return await finishRelease(options, env, {
+			head: common.head,
+			disposableClean,
+			confirmedClean,
+			discard: false,
+			recoveryRef: null,
+		});
+	}
+	if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+		return { kind: "preserved", reason: "ignored_files" };
+	}
+	if (comparison.changed.length > 0) {
+		return { kind: "preserved", reason: "ignored_files" };
+	}
+	if (nested.length > 0) {
+		return { kind: "preserved", reason: "ignored_files" };
+	}
+	const stable = await verifyStableBeforeDestructive(lease, options, {
+		head: common.head,
+		statusBytes: common.inspection.statusBytes,
+		entries: common.inspection.entries,
+		nested,
+		disposableDirs: common.inspection.disposableDirs,
+	});
+	if (!stable) return { kind: "preserved", reason: "changed_during_release" };
+	const ref = await createOnlyRef(
+		lease.commonDir,
+		`refs/aurora/released/${options.sessionId}`,
+		common.head,
+	);
+	if (ref === null) return { kind: "preserved", reason: "release_ref_failed" };
+	const disposableClean =
+		options.settings.disposablePolicy === "clean" ? common.inspection.disposableDirs : [];
+	return await finishRelease(options, env, {
+		head: common.head,
+		disposableClean,
+		confirmedClean: [],
+		discard: false,
+		recoveryRef: null,
+	});
+}
+
 export function createWorktreePool(): WorktreePool {
+	const projectLocks = new Map<string, Promise<void>>();
+	async function withProjectLock<T>(projectId: string, run: () => Promise<T>): Promise<T> {
+		const previous = projectLocks.get(projectId) ?? Promise.resolve();
+		let release!: () => void;
+		const gate = new Promise<void>((resolveGate) => {
+			release = resolveGate;
+		});
+		const tail = previous.then(() => gate);
+		projectLocks.set(projectId, tail);
+		await previous;
+		try {
+			return await run();
+		} finally {
+			release();
+			if (projectLocks.get(projectId) === tail) {
+				projectLocks.delete(projectId);
+			}
+		}
+	}
 	return {
 		async acquire(permit, input) {
 			assertPermitFor(permit, "worktree.acquire");
-			const env = input.env ?? process.env;
-			const fob = await resolveFob(env);
-			if (fob !== null) {
-				return await acquireFob(fob, input, env);
-			}
-			return await acquireGit(input, env);
+			return await withProjectLock(input.projectId, async () => {
+				const env = input.env ?? process.env;
+				const fob = await resolveFob(env);
+				if (fob !== null) {
+					return await acquireFob(fob, input, env);
+				}
+				return await acquireGit(input, env);
+			});
 		},
 
 		async probe(lease) {
@@ -1771,8 +1959,18 @@ export function createWorktreePool(): WorktreePool {
 			const comparison = compareManifest(lease.ignoredManifest, common.inspection.entries);
 			const nested = common.inspection.nestedRepositories;
 			if (options.discardIgnored === true) {
+				if (
+					common.inspection.overflow ||
+					comparison.overflow ||
+					comparison.manifestOverflow
+				) {
+					return { kind: "preserved", reason: "ignored_files" };
+				}
 				if (comparison.changed.length > MAX_CONFIRM_DISCARD_IGNORED) {
 					return { kind: "too_many_ignored", count: comparison.changed.length };
+				}
+				if (gitEmptyConfirmGuard(lease, common.inspection, comparison.changed.length)) {
+					return { kind: "preserved", reason: "ignored_files" };
 				}
 				const body = confirmIgnoredBody(common.inspection, comparison.changed, common.head);
 				if (options.confirmDigest === undefined) {
@@ -1809,6 +2007,10 @@ export function createWorktreePool(): WorktreePool {
 			if (common.kind === "error") {
 				return { kind: "discard_failed", reason: common.reason };
 			}
+			const comparison = compareManifest(options.lease.ignoredManifest, common.inspection.entries);
+			if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+				return { kind: "preserved", reason: "ignored_files" };
+			}
 			const body = buildDiscardBody({
 				inspection: common.inspection,
 				head: common.head,
@@ -1828,103 +2030,7 @@ export function createWorktreePool(): WorktreePool {
 
 		async release(permit, options) {
 			assertPermitFor(permit, "worktree.release");
-			const env = options.env ?? process.env;
-			if (options.sharedCwd) {
-				return { kind: "preserved", reason: "shared_cwd" };
-			}
-			const common = await inspectLeaseCommon(options, env);
-			if (common.kind === "external_return") {
-				return { kind: "released", reason: "external_return" };
-			}
-			if (common.kind === "in_use") return { kind: "preserved", reason: "in_use" };
-			if (common.kind === "error") return { kind: "preserved", reason: common.reason };
-			if (common.dirty) return { kind: "preserved", reason: "dirty" };
-			if (common.unlanded > 0) return { kind: "preserved", reason: "unlanded" };
-			const lease = options.lease;
-			const comparison = compareManifest(lease.ignoredManifest, common.inspection.entries);
-			const nested = common.inspection.nestedRepositories;
-			if (options.discardIgnored === true) {
-				if (comparison.changed.length > MAX_CONFIRM_DISCARD_IGNORED) {
-					return { kind: "too_many_ignored", count: comparison.changed.length };
-				}
-				const body = confirmIgnoredBody(
-					common.inspection,
-					comparison.changed,
-					common.head,
-				);
-				if (options.confirmDigest === undefined) {
-					return { kind: "confirm_required", body };
-				}
-				if (options.confirmDigest !== body.digest) {
-					return { kind: "state_changed", body };
-				}
-				if (nested.length > 0) {
-					return { kind: "nested_repository", paths: nested };
-				}
-				const stable = await verifyStableBeforeDestructive(lease, options, {
-					head: common.head,
-					statusBytes: common.inspection.statusBytes,
-					entries: common.inspection.entries,
-					nested,
-					disposableDirs: common.inspection.disposableDirs,
-				});
-				if (!stable) return { kind: "preserved", reason: "changed_during_release" };
-				const ref = await createOnlyRef(
-					lease.commonDir,
-					`refs/aurora/released/${options.sessionId}`,
-					common.head,
-				);
-				if (ref === null) return { kind: "preserved", reason: "release_ref_failed" };
-				const disposableClean =
-					options.settings.disposablePolicy === "clean"
-						? common.inspection.disposableDirs
-						: [];
-				const confirmedClean = comparison.changed.map((entry) => entry.path);
-				return await finishRelease(options, env, {
-					head: common.head,
-					disposableClean,
-					confirmedClean,
-					discard: false,
-					recoveryRef: null,
-				});
-			}
-			if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
-				if (comparison.changed.length === 0 && !common.inspection.overflow) {
-					// A manifest overflow with no current ignored files still preserves.
-				}
-				return { kind: "preserved", reason: "ignored_files" };
-			}
-			if (comparison.changed.length > 0) {
-				return { kind: "preserved", reason: "ignored_files" };
-			}
-			if (nested.length > 0) {
-				return { kind: "preserved", reason: "ignored_files" };
-			}
-			const stable = await verifyStableBeforeDestructive(lease, options, {
-				head: common.head,
-				statusBytes: common.inspection.statusBytes,
-				entries: common.inspection.entries,
-				nested,
-				disposableDirs: common.inspection.disposableDirs,
-			});
-			if (!stable) return { kind: "preserved", reason: "changed_during_release" };
-			const ref = await createOnlyRef(
-				lease.commonDir,
-				`refs/aurora/released/${options.sessionId}`,
-				common.head,
-			);
-			if (ref === null) return { kind: "preserved", reason: "release_ref_failed" };
-			const disposableClean =
-				options.settings.disposablePolicy === "clean"
-					? common.inspection.disposableDirs
-					: [];
-			return await finishRelease(options, env, {
-				head: common.head,
-				disposableClean,
-				confirmedClean: [],
-				discard: false,
-				recoveryRef: null,
-			});
+			return await releaseCore(options);
 		},
 
 		async discard(permit, options) {
@@ -1941,6 +2047,10 @@ export function createWorktreePool(): WorktreePool {
 			if (common.kind === "in_use") return { kind: "worktree_in_use" };
 			if (common.kind === "error") {
 				return { kind: "discard_failed", reason: common.reason };
+			}
+			const comparison = compareManifest(options.lease.ignoredManifest, common.inspection.entries);
+			if (common.inspection.overflow || comparison.overflow || comparison.manifestOverflow) {
+				return { kind: "preserved", reason: "ignored_files" };
 			}
 			const body = buildDiscardBody({
 				inspection: common.inspection,
@@ -1994,173 +2104,189 @@ export function createWorktreePool(): WorktreePool {
 
 		async reconcile(permit, input) {
 			assertPermitFor(permit, "worktree.reconcile");
-			const env = input.env ?? process.env;
-			const nowMs = input.now?.() ?? Date.now();
-			const orphans: OrphanLease[] = [];
-			const liveLeaseSet = new Set(input.liveLeaseIds);
-			const livePathSet = new Set(input.livePaths.map((item) => `${item.path}\0${item.holder}`));
-			const handled = new Set<string>();
-			const closedLeaseIds = new Set(input.closedLeases.map((lease) => lease.leaseId));
-			const closedHolderPaths = new Set(
-				input.closedLeases.map((lease) => `${lease.path}\0${lease.leaseHolder}`),
-			);
-			const fob = await resolveFob(env);
-			if (fob !== null) {
-				const { entries } = await fobStatusEntries(fob, input.projectRoot, env);
-				if (entries !== null) {
-					for (const entry of entries) {
-						const holder = entry.lease_holder;
-						const path = entry.path;
-						const leaseId = entry.lease_id;
-						if (
-							typeof holder !== "string" ||
-							typeof path !== "string" ||
-							typeof leaseId !== "string" ||
-							!holder.startsWith(`aurora:${input.profileTag}:`) ||
-							liveLeaseSet.has(leaseId) ||
-							closedLeaseIds.has(leaseId)
-						) {
-							continue;
+			return await withProjectLock(input.projectId, async () => {
+				const env = input.env ?? process.env;
+				const nowMs = input.now?.() ?? Date.now();
+				const orphans: OrphanLease[] = [];
+				const liveLeaseSet = new Set(input.liveLeaseIds);
+				const livePathSet = new Set(
+					input.livePaths.map((item) => `${item.path}\0${item.holder}`),
+				);
+				const handled = new Set<string>();
+				const closedLeaseIds = new Set(input.closedLeases.map((lease) => lease.leaseId));
+				const closedHolderPaths = new Set(
+					input.closedLeases.map((lease) => `${lease.path}\0${lease.leaseHolder}`),
+				);
+				const fob = await resolveFob(env);
+				if (fob !== null) {
+					const { entries } = await fobStatusEntries(fob, input.projectRoot, env);
+					if (entries !== null) {
+						for (const entry of entries) {
+							const holder = entry.lease_holder;
+							const path = entry.path;
+							const leaseId = entry.lease_id;
+							if (
+								typeof holder !== "string" ||
+								typeof path !== "string" ||
+								typeof leaseId !== "string" ||
+								!holder.startsWith(`aurora:${input.profileTag}:`) ||
+								liveLeaseSet.has(leaseId) ||
+								closedLeaseIds.has(leaseId)
+							) {
+								continue;
+							}
+							const leasedAt =
+								typeof entry.leased_at === "string" ? Date.parse(entry.leased_at) : NaN;
+							if (!Number.isFinite(leasedAt) || nowMs - leasedAt < RECONCILE_AGE_MS) {
+								continue;
+							}
+							const sessionId = holder.split(":").slice(2).join(":") || "orphan";
+							let stats: ReturnType<typeof statSync>;
+							try {
+								stats = statSync(path, { bigint: true });
+							} catch {
+								continue;
+							}
+							const gitDir = gitDirPointerOf(path);
+							if (gitDir === null) continue;
+							const projectGitDir =
+								gitDirPointerOf(input.projectRoot) ?? join(input.projectRoot, ".git");
+							const lease: WorktreeLease = {
+								provider: "fob",
+								projectId: input.projectId,
+								sessionId,
+								path,
+								label: `fob#${typeof entry.name === "string" ? entry.name : basename(dirname(path))}`,
+								leaseId,
+								leaseHolder: holder,
+								rootIdentity: rootIdentityOf(stats),
+								gitDir,
+								commonDir: projectGitDir,
+								baseSha: "",
+								ignoredManifest: { entries: [] },
+							};
+							handled.add(`${path}\0${leaseId}`);
+							const outcome = await releaseCore({
+								projectId: input.projectId,
+								sessionId,
+								projectRoot: input.projectRoot,
+								profileDir: input.profileDir,
+								lease,
+								settings: input.settings,
+								sharedCwd: sharedCwdFor(path, sessionId, input),
+								env,
+								now: input.now,
+							});
+							if (outcome.kind !== "released") {
+								input.logger?.(`worktree_orphan_preserved: ${path}`);
+							}
+							orphans.push({
+								provider: "fob",
+								projectId: input.projectId,
+								sessionId,
+								path,
+								leaseId,
+								leaseHolder: holder,
+								outcome,
+							});
 						}
-						const leasedAt = typeof entry.leased_at === "string" ? Date.parse(entry.leased_at) : NaN;
-						if (Number.isFinite(leasedAt) && nowMs - leasedAt < RECONCILE_AGE_MS) {
-							continue;
-						}
+					}
+				}
+				for (const closed of input.closedLeases) {
+					if (livePathSet.has(`${closed.path}\0${closed.leaseHolder}`)) continue;
+					if (handled.has(`${closed.path}\0${closed.leaseId}`)) continue;
+					const outcome = await releaseCore({
+						projectId: input.projectId,
+						sessionId: closed.sessionId,
+						projectRoot: input.projectRoot,
+						profileDir: input.profileDir,
+						lease: closed,
+						settings: input.settings,
+						sharedCwd: sharedCwdFor(closed.path, closed.sessionId, input),
+						env,
+						now: input.now,
+					});
+					if (outcome.kind !== "released") {
+						input.logger?.(`worktree_orphan_preserved: ${closed.path}`);
+					}
+					handled.add(`${closed.path}\0${closed.leaseId}`);
+					orphans.push({
+						provider: "git",
+						projectId: input.projectId,
+						sessionId: closed.sessionId,
+						path: closed.path,
+						leaseId: closed.leaseId,
+						leaseHolder: closed.leaseHolder,
+						outcome,
+					});
+				}
+				const listed = await listGitWorktrees(input.projectRoot);
+				if (listed.ok) {
+					for (const entry of listed.worktrees) {
+						const holder = entry.lockedReason;
+						if (holder === null || !holder.startsWith(`aurora:${input.profileTag}:`)) continue;
+						if (livePathSet.has(`${entry.path}\0${holder}`)) continue;
+						if (closedHolderPaths.has(`${entry.path}\0${holder}`)) continue;
 						const sessionId = holder.split(":").slice(2).join(":") || "orphan";
 						let stats: ReturnType<typeof statSync>;
 						try {
-							stats = statSync(path, { bigint: true });
+							stats = statSync(entry.path, { bigint: true });
 						} catch {
 							continue;
 						}
-						const gitDir = gitDirPointerOf(path);
+						const birthMs = Number(stats.birthtimeNs / 1_000_000n);
+						if (
+							stats.birthtimeNs <= 0n ||
+							!Number.isFinite(birthMs) ||
+							nowMs - birthMs < RECONCILE_AGE_MS
+						) {
+							continue;
+						}
+						const gitDir = gitDirPointerOf(entry.path);
 						if (gitDir === null) continue;
-						const projectGitDir = gitDirPointerOf(input.projectRoot) ?? join(input.projectRoot, ".git");
+						const leaseId = `wtl_orphan_${sha256Hex(`${entry.path}:${holder}`).slice(0, 16)}`;
+						if (handled.has(`${entry.path}\0${leaseId}`)) continue;
 						const lease: WorktreeLease = {
-							provider: "fob",
+							provider: "git",
 							projectId: input.projectId,
 							sessionId,
-							path,
-							label: `fob#${typeof entry.name === "string" ? entry.name : basename(dirname(path))}`,
+							path: entry.path,
+							label: "git",
 							leaseId,
 							leaseHolder: holder,
 							rootIdentity: rootIdentityOf(stats),
 							gitDir,
-							commonDir: projectGitDir,
-							baseSha: "",
+							commonDir: gitDirPointerOf(input.projectRoot) ?? join(input.projectRoot, ".git"),
+							baseSha: entry.head,
 							ignoredManifest: { entries: [] },
 						};
-						handled.add(`${path}\0${leaseId}`);
-						const outcome = await this.release(permit, {
+						const outcome = await releaseCore({
 							projectId: input.projectId,
 							sessionId,
 							projectRoot: input.projectRoot,
 							profileDir: input.profileDir,
 							lease,
 							settings: input.settings,
-							sharedCwd: false,
+							sharedCwd: sharedCwdFor(entry.path, sessionId, input),
 							env,
 							now: input.now,
 						});
 						if (outcome.kind !== "released") {
-							input.logger?.(`worktree_orphan_preserved: ${path}`);
+							input.logger?.(`worktree_orphan_preserved: ${entry.path}`);
 						}
 						orphans.push({
-							provider: "fob",
+							provider: "git",
 							projectId: input.projectId,
 							sessionId,
-							path,
+							path: entry.path,
 							leaseId,
 							leaseHolder: holder,
 							outcome,
 						});
 					}
 				}
-			}
-			for (const closed of input.closedLeases) {
-				if (livePathSet.has(`${closed.path}\0${closed.leaseHolder}`)) continue;
-				if (handled.has(`${closed.path}\0${closed.leaseId}`)) continue;
-				const outcome = await this.release(permit, {
-					projectId: input.projectId,
-					sessionId: closed.sessionId,
-					projectRoot: input.projectRoot,
-					profileDir: input.profileDir,
-					lease: closed,
-					settings: input.settings,
-					sharedCwd: false,
-					env,
-					now: input.now,
-				});
-				if (outcome.kind !== "released") {
-					input.logger?.(`worktree_orphan_preserved: ${closed.path}`);
-				}
-				handled.add(`${closed.path}\0${closed.leaseId}`);
-				orphans.push({
-					provider: "git",
-					projectId: input.projectId,
-					sessionId: closed.sessionId,
-					path: closed.path,
-					leaseId: closed.leaseId,
-					leaseHolder: closed.leaseHolder,
-					outcome,
-				});
-			}
-			const gitWorktrees = await listGitWorktrees(input.projectRoot);
-			for (const entry of gitWorktrees) {
-				const holder = entry.lockedReason;
-				if (holder === null || !holder.startsWith(`aurora:${input.profileTag}:`)) continue;
-				if (livePathSet.has(`${entry.path}\0${holder}`)) continue;
-				if (closedHolderPaths.has(`${entry.path}\0${holder}`)) continue;
-				const sessionId = holder.split(":").slice(2).join(":") || "orphan";
-				let stats: ReturnType<typeof statSync>;
-				try {
-					stats = statSync(entry.path, { bigint: true });
-				} catch {
-					continue;
-				}
-				const gitDir = gitDirPointerOf(entry.path);
-				if (gitDir === null) continue;
-				const leaseId = `wtl_orphan_${sha256Hex(`${entry.path}:${holder}`).slice(0, 16)}`;
-				if (handled.has(`${entry.path}\0${leaseId}`)) continue;
-				const lease: WorktreeLease = {
-					provider: "git",
-					projectId: input.projectId,
-					sessionId,
-					path: entry.path,
-					label: "git",
-					leaseId,
-					leaseHolder: holder,
-					rootIdentity: rootIdentityOf(stats),
-					gitDir,
-					commonDir: gitDirPointerOf(input.projectRoot) ?? join(input.projectRoot, ".git"),
-					baseSha: entry.head,
-					ignoredManifest: { entries: [] },
-				};
-				const outcome = await this.release(permit, {
-					projectId: input.projectId,
-					sessionId,
-					projectRoot: input.projectRoot,
-					profileDir: input.profileDir,
-					lease,
-					settings: input.settings,
-					sharedCwd: false,
-					env,
-					now: input.now,
-				});
-				if (outcome.kind !== "released") {
-					input.logger?.(`worktree_orphan_preserved: ${entry.path}`);
-				}
-				orphans.push({
-					provider: "git",
-					projectId: input.projectId,
-					sessionId,
-					path: entry.path,
-					leaseId,
-					leaseHolder: holder,
-					outcome,
-				});
-			}
-			return orphans;
+				return orphans;
+			});
 		},
 	};
 }

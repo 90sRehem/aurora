@@ -652,6 +652,64 @@ describe("S1 CLI and lifecycle", () => {
 		expect(destroyed).toBe(true);
 		expect(closedResolved).toBe(true);
 	});
+
+	test("lifecycle installs SIGINT, SIGQUIT and unhandledRejection and runs cleanup before resolving", async () => {
+		const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+		const processRef = {
+			on(event: string, listener: (...args: unknown[]) => void) {
+				handlers.set(event, [...(handlers.get(event) ?? []), listener]);
+				return processRef;
+			},
+			off(event: string, listener: (...args: unknown[]) => void) {
+				handlers.set(
+					event,
+					(handlers.get(event) ?? []).filter((item) => item !== listener),
+				);
+				return processRef;
+			},
+		};
+		let cleaned = 0;
+		let destroyed = false;
+		const lifecycle = startShellLifecycle({
+			renderer: {
+				width: 148,
+				height: 40,
+				destroy() {
+					destroyed = true;
+				},
+				closed: Promise.resolve(),
+				async suspend() {},
+				async resume() {},
+			},
+			client: new FakeClient(),
+			initialCwd: "/tmp/work",
+			statePath: null,
+			processRef: processRef as never,
+			cleanup: () => {
+				cleaned += 1;
+			},
+			createRootImpl: () => ({
+				render() {},
+				unmount() {},
+			}),
+		});
+		await Promise.resolve();
+		expect(Array.from(handlers.keys()).toSorted()).toEqual([
+			"SIGHUP",
+			"SIGINT",
+			"SIGQUIT",
+			"SIGTERM",
+			"uncaughtException",
+			"unhandledRejection",
+		]);
+		handlers.get("SIGINT")?.[0]?.("SIGINT");
+		const code = await lifecycle.done;
+		expect(code).toBe(1);
+		expect(cleaned).toBe(1);
+		expect(destroyed).toBe(true);
+		expect(handlers.get("SIGINT")?.length).toBe(0);
+		void lifecycle;
+	});
 });
 
 function fakeRenderer(): RendererLike {

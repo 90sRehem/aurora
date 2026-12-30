@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -140,7 +141,9 @@ if (args[0] === "get") {
 	};
 	entries.push(entry);
 	saveState(entries);
-	console.log(JSON.stringify({ path, lease_id: leaseId, lease_holder: holder, leased_at: leasedAt }));
+	const getCfg = config();
+	const response = { path, lease_id: leaseId, leased_at: leasedAt, ...(getCfg.omitLeaseHolderOnGet === true ? {} : { lease_holder: holder }) };
+	console.log(JSON.stringify(response));
 	process.exit(0);
 }
 if (args[0] === "return") {
@@ -385,6 +388,26 @@ describe("S6 isolated fob worktrees", () => {
 		});
 	});
 
+	test("returns a lease when fob get omits lease_holder and reports invalid_path", async () => {
+		await withWorld({}, async ({ daemon, projectId, home }) => {
+			setFobConfig(home, { omitLeaseHolderOnGet: true });
+			const response = await api(daemon, "/api/sessions", {
+				method: "POST",
+				body: JSON.stringify({ projectId, worktree: "isolated" }),
+			});
+			expect(response.status).toBe(502);
+			const body = (await response.json()) as { error: string; detail: string; diagnostic: string };
+			expect(body.error).toBe("worktree_acquire_failed");
+			expect(body.detail).toBe("invalid_path");
+			expect(body.diagnostic).toBe("lease_holder_missing");
+			const state = JSON.parse(readFileSync(join(home, ".fake-fob", "state.json"), "utf8")) as Array<{
+				path: string;
+			}>;
+			expect(state.length).toBe(0);
+			expect(readFobLog(home).some((argv) => argv[0] === "return" && argv.includes("--if-lease-id"))).toBe(true);
+		});
+	});
+
 	test("fail-closed probe: every session root consumer fails worktree_lost when status omits the lease", async () => {
 		await withWorld({}, async ({ daemon, projectId, home }) => {
 			const session = await createIsolated(daemon, projectId);
@@ -531,6 +554,32 @@ describe("S6 isolated fob worktrees", () => {
 		});
 	});
 
+	test("discard confirmation reports unlanded commits even when the tree is dirty", async () => {
+		await withWorld({}, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			writeFileSync(join(session.worktree.path, "README.md"), "changed\n");
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-am", "unlanded"],
+				session.worktree.path,
+			);
+			writeFileSync(join(session.worktree.path, "dirty.txt"), "dirty\n");
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("dirty");
+			const discard = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({ requestId: `req-unlanded-${Date.now()}` }),
+			});
+			expect(discard.status).toBe(409);
+			const body = (await discard.json()) as { error: string; unlandedCommits: number };
+			expect(body.error).toBe("confirm_required");
+			expect(body.unlandedCommits).toBe(1);
+		});
+	});
+
 	test("preserves ignored_files and supports two-step discardIgnored with named paths", async () => {
 		await withWorld({}, async ({ daemon, projectId }) => {
 			const session = await createIsolated(daemon, projectId);
@@ -632,6 +681,230 @@ describe("S6 isolated fob worktrees", () => {
 			void repo;
 		});
 	});
+
+	test("release fails closed when git worktree list fails instead of treating it as an external return", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId, repo, home }) => {
+			const session = await createIsolated(daemon, projectId);
+			expect(session.worktree.provider).toBe("git");
+			const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+			const bin = join(home, ".listfail-bin");
+			mkdirSync(bin, { recursive: true });
+			const wrapper = join(bin, "git");
+			writeFileSync(
+				wrapper,
+				`#!/bin/sh\nprev=""\nfor arg in "$@"; do\n  if [ "$prev" = "worktree" ] && [ "$arg" = "list" ]; then\n    echo "worktree list failed" >&2\n    exit 1\n  fi\n  prev="$arg"\ndone\nexec ${realGit} "$@"\n`,
+			);
+			chmodSync(wrapper, 0o755);
+			const previousPath = process.env.PATH ?? "";
+			process.env.PATH = `${bin}:${previousPath}`;
+			try {
+				await closeSession(daemon, session.id);
+				await waitFor(async () => {
+					const row = await getSession(daemon, session.id);
+					return row.worktree?.state === "preserved";
+				});
+				const row = await getSession(daemon, session.id);
+				expect(row.worktree?.reason).toBe("worktree_list_failed");
+				expect(existsSync(session.worktree.path)).toBe(true);
+				const refs = spawnSync(
+					"git",
+					["-C", repo, "for-each-ref", "refs/aurora/released"],
+					{ encoding: "utf8" },
+				);
+				expect(refs.stdout.trim()).toBe("");
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		});
+	});
+
+	test("release fails closed on a truncated git status without touching ignored caches or writing a ref", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId, repo, home }) => {
+			const session = await createIsolated(daemon, projectId);
+			expect(session.worktree.provider).toBe("git");
+			const cacheFile = join(session.worktree.path, "node_modules", "pkg", "index.js");
+			mkdirSync(join(session.worktree.path, "node_modules", "pkg"), { recursive: true });
+			writeFileSync(cacheFile, "module.exports = 1;\n");
+			const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+			const bin = join(home, ".trunc-bin");
+			mkdirSync(bin, { recursive: true });
+			const wrapper = join(bin, "git");
+			writeFileSync(
+				wrapper,
+				`#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "--untracked-files=all" ]; then\n    yes "?? untracked-file-name-for-truncation-test.txt" | head -c 2200000\n    exit 0\n  fi\ndone\nexec ${realGit} "$@"\n`,
+			);
+			chmodSync(wrapper, 0o755);
+			const previousPath = process.env.PATH ?? "";
+			process.env.PATH = `${bin}:${previousPath}`;
+			try {
+				await closeSession(daemon, session.id);
+				await waitFor(async () => {
+					const row = await getSession(daemon, session.id);
+					return row.worktree?.state === "preserved";
+				});
+				const row = await getSession(daemon, session.id);
+				expect(row.worktree?.reason).toBe("status_unavailable");
+				expect(existsSync(cacheFile)).toBe(true);
+				const refs = spawnSync(
+					"git",
+					["-C", repo, "for-each-ref", "refs/aurora/released"],
+					{ encoding: "utf8" },
+				);
+				expect(refs.stdout.trim()).toBe("");
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		});
+	});
+
+	test("discardIgnored lists every changed path with sensitive entries first and deletes exactly them", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			const specs = join(session.worktree.path, ".specs");
+			mkdirSync(specs, { recursive: true });
+			const expected = new Set<string>();
+			for (let index = 0; index < 70; index += 1) {
+				const name = `f${String(index).padStart(2, "0")}.txt`;
+				writeFileSync(join(specs, name), `content ${index}\n`);
+				expected.add(`.specs/${name}`);
+			}
+			writeFileSync(join(specs, ".env.local"), "SECRET=1\n");
+			expected.add(".specs/.env.local");
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("ignored_files");
+			const first = await api(daemon, `/api/sessions/${session.id}/worktree/release`, {
+				method: "POST",
+				body: JSON.stringify({ discardIgnored: true }),
+			});
+			expect(first.status).toBe(409);
+			const body = (await first.json()) as {
+				error: string;
+				nonDisposable: { path: string; sensitive: boolean }[];
+				nonDisposableCount: number;
+				digest: string;
+			};
+			expect(body.error).toBe("confirm_required");
+			expect(body.nonDisposableCount).toBe(71);
+			expect(body.nonDisposable.length).toBe(71);
+			expect(body.nonDisposable[0]).toMatchObject({
+				path: ".specs/.env.local",
+				sensitive: true,
+			});
+			expect(new Set(body.nonDisposable.map((entry) => entry.path))).toEqual(expected);
+			const confirmed = await api(daemon, `/api/sessions/${session.id}/worktree/release`, {
+				method: "POST",
+				body: JSON.stringify({ discardIgnored: true, confirmDigest: body.digest }),
+			});
+			expect(confirmed.status).toBe(202);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "released";
+			});
+			expect(existsSync(session.worktree.path)).toBe(false);
+		});
+	});
+
+	test("rejects discardIgnored and discard when the ignored listing overflows", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId, home }) => {
+			const session = await createIsolated(daemon, projectId);
+			const ignoredFile = join(session.worktree.path, ".env.local");
+			writeFileSync(ignoredFile, "SECRET=1\n");
+			const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+			const bin = join(home, ".ovf-bin");
+			mkdirSync(bin, { recursive: true });
+			const output = join(bin, "ignored.out");
+			writeFileSync(output, "!! logs/big.log\0".repeat(160_000));
+			const wrapper = join(bin, "git");
+			writeFileSync(
+				wrapper,
+				`#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "--ignored=matching" ]; then\n    cat ${JSON.stringify(output)}\n    exit 0\n  fi\ndone\nexec ${realGit} "$@"\n`,
+			);
+			chmodSync(wrapper, 0o755);
+			const previousPath = process.env.PATH ?? "";
+			process.env.PATH = `${bin}:${previousPath}`;
+			try {
+				await closeSession(daemon, session.id);
+				await waitFor(async () => {
+					const row = await getSession(daemon, session.id);
+					return row.worktree?.state === "preserved";
+				});
+				expect((await getSession(daemon, session.id)).worktree?.reason).toBe("ignored_files");
+				const releaseAttempt = await api(
+					daemon,
+					`/api/sessions/${session.id}/worktree/release`,
+					{
+						method: "POST",
+						body: JSON.stringify({ discardIgnored: true }),
+					},
+				);
+				expect(releaseAttempt.status).toBe(409);
+				const releaseBody = (await releaseAttempt.json()) as { error: string; reason?: string };
+				expect(releaseBody.error).toBe("worktree_not_preserved");
+				expect(releaseBody.reason).toBe("ignored_files");
+				const discardAttempt = await api(
+					daemon,
+					`/api/sessions/${session.id}/worktree/discard`,
+					{
+						method: "POST",
+						body: JSON.stringify({ requestId: `req-ovf-${Date.now()}` }),
+					},
+				);
+				expect(discardAttempt.status).toBe(409);
+				const discardBody = (await discardAttempt.json()) as { error: string; reason?: string };
+				expect(discardBody.error).toBe("worktree_not_preserved");
+				expect(discardBody.reason).toBe("ignored_files");
+				expect(existsSync(ignoredFile)).toBe(true);
+				expect(existsSync(session.worktree.path)).toBe(true);
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		});
+	});
+
+	test("discard detects an untracked non-ignored nested repository and preserves its history", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			const nested = join(session.worktree.path, "nested");
+			mkdirSync(nested, { recursive: true });
+			runGit(["init", "-q", "-b", "main"], nested);
+			writeFileSync(join(nested, "n.txt"), "nested\n");
+			runGit(["add", "n.txt"], nested);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "nested"],
+				nested,
+			);
+			const nestedHead = spawnSync("git", ["-C", nested, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(nestedHead.length).toBeGreaterThan(20);
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("dirty");
+			const discard = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({ requestId: `req-nested-${Date.now()}` }),
+			});
+			expect(discard.status).toBe(409);
+			const body = (await discard.json()) as {
+				error: string;
+				nestedRepositories?: string[];
+			};
+			expect(body.error).toBe("nested_repository");
+			expect(body.nestedRepositories).toContain("nested/.git");
+			expect(existsSync(join(nested, ".git"))).toBe(true);
+			const headAfter = spawnSync("git", ["-C", nested, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(headAfter).toBe(nestedHead);
+		});
+	});
 });
 
 
@@ -689,7 +962,9 @@ type ServiceWorld = {
 	readonly cleanup: () => void;
 };
 
-async function openServiceWorld(): Promise<ServiceWorld> {
+async function openServiceWorld(
+	options: { readonly now?: () => Date } = {},
+): Promise<ServiceWorld> {
 	const previousHome = process.env.HOME;
 	const previousPath = process.env.PATH;
 	const previousFob = process.env.AURORA_FOB_BIN;
@@ -717,7 +992,7 @@ async function openServiceWorld(): Promise<ServiceWorld> {
 		executor,
 		redaction: createRedactor(),
 		profileDir,
-		now: () => new Date(),
+		now: options.now ?? (() => new Date()),
 	});
 	const queue = createApprovalQueueService({
 		store,
@@ -828,6 +1103,74 @@ describe("S6 agent tool root fail-closed and worktree_lost", () => {
 				.query("SELECT error_reason FROM session_turn WHERE session_id = ? ORDER BY created_at DESC LIMIT 1;")
 				.get(session.id) as { error_reason: string };
 			expect(turn.error_reason).toBe("worktree_lost");
+		} finally {
+			world.cleanup();
+		}
+	});
+
+	test("worktree.reconcile releases orphan fob and git leases under its own permit and keeps preserved rows", async () => {
+		const baseNow = Date.now();
+		const futureNow = baseNow + 300_000;
+		const world = await openServiceWorld({ now: () => new Date(futureNow) });
+		try {
+			const preservedSession = await world.service.createSession({
+				projectId: world.projectId,
+				worktree: "isolated",
+				modelRef: "faux/faux-1",
+			});
+			const preservedPath = preservedSession.worktree?.path ?? "";
+			writeFileSync(join(preservedPath, "keep.txt"), "keep\n");
+			await world.service.closeSession(preservedSession.id);
+			await waitFor(() => {
+				const row = world.service.listSessions().find((item) => item.id === preservedSession.id);
+				return row?.worktree?.state === "preserved";
+			});
+
+			const profileTag = createHash("sha256").update(world.profileDir, "utf8").digest("hex").slice(0, 12);
+			const fakeFobBin = process.env.AURORA_FOB_BIN ?? "";
+			const orphanFobHolder = `aurora:${profileTag}:orphan-fob`;
+			const fobGet = spawnSync(
+				fakeFobBin,
+				["get", "--lease", "--lease-holder", orphanFobHolder, "--json"],
+				{ cwd: world.repo, env: process.env, encoding: "utf8" },
+			);
+			expect(fobGet.status).toBe(0);
+			const orphanFob = JSON.parse(fobGet.stdout) as { path: string };
+			expect(existsSync(orphanFob.path)).toBe(true);
+
+			const orphanGitPath = join(world.home, "orphan-git-wt");
+			runGit(["worktree", "add", "--detach", orphanGitPath, "HEAD"], world.repo);
+			runGit(
+				["worktree", "lock", "--reason", `aurora:${profileTag}:orphan-git`, orphanGitPath],
+				world.repo,
+			);
+			expect(existsSync(orphanGitPath)).toBe(true);
+
+			await world.service.reconcileWorktrees();
+
+			expect(existsSync(orphanGitPath)).toBe(false);
+			expect(existsSync(preservedPath)).toBe(true);
+			expect(existsSync(join(preservedPath, "keep.txt"))).toBe(true);
+			const preservedRow = world.service
+				.listSessions()
+				.find((item) => item.id === preservedSession.id);
+			expect(preservedRow?.worktree?.state).toBe("preserved");
+			const fobState = JSON.parse(
+				readFileSync(join(world.home, ".fake-fob", "state.json"), "utf8"),
+			) as Array<{ path: string; lease_holder: string }>;
+			expect(fobState.some((entry) => entry.path === orphanFob.path)).toBe(false);
+			expect(fobState.some((entry) => entry.path === preservedPath)).toBe(true);
+			const releasedRefs = spawnSync(
+				"git",
+				["-C", world.repo, "for-each-ref", "--format=%(refname)", "refs/aurora/released"],
+				{ encoding: "utf8" },
+			);
+			expect(releasedRefs.stdout).toContain("refs/aurora/released/orphan-fob/");
+			expect(releasedRefs.stdout).toContain("refs/aurora/released/orphan-git/");
+			const worktrees = spawnSync("git", ["-C", world.repo, "worktree", "list", "--porcelain"], {
+				encoding: "utf8",
+			});
+			expect(worktrees.stdout).not.toContain(orphanGitPath);
 		} finally {
 			world.cleanup();
 		}

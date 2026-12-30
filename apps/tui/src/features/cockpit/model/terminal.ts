@@ -4,6 +4,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	unlinkSync,
@@ -151,8 +152,54 @@ export function defaultReadProcStarttime(pid: number): string | null {
 	}
 }
 
+export function defaultReadGroupStarttime(pgid: number): string | null {
+	let entries: string[];
+	try {
+		entries = readdirSync("/proc");
+	} catch {
+		return null;
+	}
+	let latest: bigint | null = null;
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		try {
+			const content = readFileSync(`/proc/${entry}/stat`, "utf8");
+			const close = content.lastIndexOf(")");
+			if (close === -1) continue;
+			const rest = content.slice(close + 2).trim().split(/\s+/);
+			if (Number(rest[2]) !== pgid) continue;
+			const start = rest[19];
+			if (start === undefined || !/^\d+$/.test(start)) continue;
+			const value = BigInt(start);
+			if (latest === null || value > latest) latest = value;
+		} catch {
+			// The process may have exited.
+		}
+	}
+	return latest === null ? null : latest.toString();
+}
+
 export function terminalRecordsPath(statePath: string): string {
 	return join(dirname(statePath), "tui-terminal.json");
+}
+
+const terminalGroupKillers = new Set<() => void>();
+
+export function registerTerminalGroupKiller(killer: () => void): () => void {
+	terminalGroupKillers.add(killer);
+	return () => {
+		terminalGroupKillers.delete(killer);
+	};
+}
+
+export function killRegisteredTerminalGroups(): void {
+	for (const killer of Array.from(terminalGroupKillers)) {
+		try {
+			killer();
+		} catch {
+			// Best-effort cleanup on shutdown.
+		}
+	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -225,7 +272,7 @@ export function escapeNonAsciiCommand(command: string): string {
 	for (const character of command) {
 		const code = character.codePointAt(0) ?? 0;
 		if (code >= 0x20 && code <= 0x7e) {
-			output += character;
+			output += character === "\\" ? "\\\\" : character;
 			continue;
 		}
 		if (code <= 0xffff) {

@@ -50,6 +50,7 @@ export type TuiAppProps = {
 	) => TerminalChildProcess;
 	readonly terminalProcessGroup?: TerminalProcessGroup;
 	readonly readProcStarttime?: (pid: number) => Promise<string | null> | string | null;
+	readonly readGroupStarttime?: (pgid: number) => Promise<string | null> | string | null;
 	readonly clipboard?: {
 		readonly isOsc52Supported: () => boolean;
 		readonly copyOsc52: (text: string) => boolean;
@@ -85,6 +86,9 @@ export function TuiApp(props: TuiAppProps) {
 		...(props.readProcStarttime === undefined
 			? {}
 			: { readProcStarttime: props.readProcStarttime }),
+		...(props.readGroupStarttime === undefined
+			? {}
+			: { readGroupStarttime: props.readGroupStarttime }),
 		...(props.clipboard === undefined ? {} : { clipboard: props.clipboard }),
 		...(props.stdout === undefined ? {} : { stdout: props.stdout }),
 		...(props.readLine === undefined ? {} : { readLine: props.readLine }),

@@ -25,6 +25,7 @@ import { AppError } from "../../shared/errors";
 import { gitRunAsync } from "../../shared/git";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
 import type { Redactor } from "../../shared/redaction";
+import { isDeniedRootPath } from "../../shared/root-deny";
 import { unitOfWork, type Store } from "../../shared/store";
 
 export type WorkspaceFilesDeps = {
@@ -65,10 +66,6 @@ function realpathOrNull(path: string): string | null {
 	} catch {
 		return null;
 	}
-}
-
-function isSameOrAncestor(ancestor: string, candidate: string): boolean {
-	return ancestor === candidate || candidate.startsWith(`${ancestor}/`);
 }
 
 function rootIdentityOf(stats: { readonly ino: bigint; readonly birthtimeNs: bigint }): string {
@@ -196,29 +193,7 @@ export function createWorkspaceFilesService(deps: WorkspaceFilesDeps) {
 	>();
 
 	function isDeniedRoot(realRoot: string): boolean {
-		const realHome = realpathOrNull(home()) ?? resolve(home());
-		const profileReal = realpathOrNull(deps.paths.profileDir) ?? resolve(deps.paths.profileDir);
-		if (realRoot === "/") return true;
-		if (realRoot === realHome || isSameOrAncestor(realRoot, realHome)) return true;
-		if (
-			realRoot === profileReal ||
-			isSameOrAncestor(realRoot, profileReal) ||
-			isSameOrAncestor(profileReal, realRoot)
-		) {
-			return true;
-		}
-		for (const sensitive of [
-			join(realHome, ".ssh"),
-			join(realHome, ".aws"),
-			join(realHome, ".gnupg"),
-			join(realHome, ".pi"),
-			join(realHome, ".config", "aurora"),
-		]) {
-			if (isSameOrAncestor(realRoot, sensitive) || isSameOrAncestor(sensitive, realRoot)) {
-				return true;
-			}
-		}
-		return false;
+		return isDeniedRootPath(realRoot, deps.paths.profileDir);
 	}
 
 	function validateRootDirectory(rawPath: string): string {

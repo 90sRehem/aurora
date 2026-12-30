@@ -39,7 +39,7 @@ function makeRepo(name: string): string {
 	runGit(["init", "-q", "-b", "main"], path);
 	writeFileSync(join(path, ".gitignore"), ".env.local\nnode_modules\n");
 	writeFileSync(join(path, "a.txt"), "one\n");
-	writeFileSync(join(path, ".env"), "TRACKED_SECRET=base\n");
+	writeFileSync(join(path, ".env"), "TRACKED_SECRET=base\nC=3\nD=4\nE=5\n");
 	runGit(["add", ".gitignore", "a.txt", ".env"], path);
 	runGit(
 		["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"],
@@ -201,6 +201,88 @@ describe("S7 hardened diff route and redaction", () => {
 		});
 	});
 
+	test("omits a renamed sensitive file from the file list and unified diff", async () => {
+		await withDiffDaemon({}, async ({ daemon, repo, projectId }) => {
+			runGit(["mv", ".env", "notes.txt"], repo);
+			writeFileSync(
+				join(repo, "notes.txt"),
+				"TRACKED_SECRET=base\nC=3\nD=4\nE=5\nEXTRA=1\n",
+			);
+			const created = await api(daemon, "/api/sessions", {
+				method: "POST",
+				body: JSON.stringify({ projectId }),
+			});
+			expect(created.status).toBe(201);
+			const session = ((await created.json()) as { session: { id: string } }).session;
+			const response = await api(daemon, `/api/sessions/${session.id}/diff`);
+			expect(response.status).toBe(200);
+			const body = (await response.json()) as {
+				files: Array<{
+					path: string;
+					status: string;
+					added: number;
+					removed: number;
+					contentOmitted: string | null;
+				}>;
+				unifiedDiff: string;
+			};
+			const renamed = body.files.find((file) => file.path === "notes.txt");
+			expect(renamed).toMatchObject({
+				status: "R",
+				added: 0,
+				removed: 0,
+				contentOmitted: "sensitive",
+			});
+			expect(body.files.find((file) => file.path === ".env")).toBeUndefined();
+			expect(body.unifiedDiff).not.toContain("TRACKED_SECRET");
+			expect(body.unifiedDiff).not.toContain("EXTRA=1");
+			expect(body.unifiedDiff).not.toContain("C=3");
+			expect(body.unifiedDiff).not.toContain("notes.txt");
+		});
+	});
+
+	test("caps a two-hunk file keeping its header and earlier hunk and setting truncated", async () => {
+		await withDiffDaemon({}, async ({ daemon, repo, projectId }) => {
+			const baseLines: string[] = [];
+			for (let index = 0; index < 3000; index += 1) {
+				baseLines.push(`base line ${index}`);
+			}
+			writeFileSync(join(repo, "big.txt"), `${baseLines.join("\n")}\n`);
+			runGit(["add", "big.txt"], repo);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "big"],
+				repo,
+			);
+			const firstHunk: string[] = [];
+			for (let index = 0; index < 250; index += 1) {
+				firstHunk.push(`FIRST_HUNK_${String(index).padStart(3, "0")}_${"A".repeat(140)}`);
+			}
+			const secondHunk: string[] = [];
+			for (let index = 0; index < 250; index += 1) {
+				secondHunk.push(`SECOND_HUNK_${String(index).padStart(3, "0")}_${"B".repeat(140)}`);
+			}
+			const modified = [...baseLines];
+			modified.splice(5, 1, ...firstHunk);
+			modified.splice(2505, 1, ...secondHunk);
+			writeFileSync(join(repo, "big.txt"), `${modified.join("\n")}\n`);
+			const created = await api(daemon, "/api/sessions", {
+				method: "POST",
+				body: JSON.stringify({ projectId }),
+			});
+			expect(created.status).toBe(201);
+			const session = ((await created.json()) as { session: { id: string } }).session;
+			const response = await api(daemon, `/api/sessions/${session.id}/diff`);
+			expect(response.status).toBe(200);
+			const body = (await response.json()) as { unifiedDiff: string; truncated: boolean };
+			expect(body.truncated).toBe(true);
+			expect(body.unifiedDiff.startsWith("diff --git a/big.txt b/big.txt")).toBe(true);
+			expect(body.unifiedDiff).toContain("@@");
+			expect(body.unifiedDiff).toContain("FIRST_HUNK_000");
+			expect(body.unifiedDiff).not.toContain("SECOND_HUNK_249");
+			expect(Buffer.byteLength(body.unifiedDiff, "utf8")).toBeLessThanOrEqual(64 * 1024);
+		});
+	});
+
 	test("returns diff_unavailable reasons for no git root and released worktrees", async () => {
 		await withDiffDaemon({}, async ({ daemon, projectId, home }) => {
 			const standalone = await api(daemon, "/api/sessions", {
@@ -238,6 +320,30 @@ describe("S7 hardened diff route and redaction", () => {
 			expect(await released.json()).toMatchObject({
 				error: "diff_unavailable",
 				reason: "worktree_released",
+			});
+		});
+	});
+
+	test("refuses a standalone cwd diff when the root is the denied home repository", async () => {
+		await withDiffDaemon({}, async ({ daemon, home }) => {
+			runGit(["init", "-q", "-b", "main"], home);
+			writeFileSync(join(home, "dot.txt"), "secret\n");
+			runGit(["add", "dot.txt"], home);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "home"],
+				home,
+			);
+			const standalone = await api(daemon, "/api/sessions", {
+				method: "POST",
+				body: JSON.stringify({ cwd: home }),
+			});
+			expect(standalone.status).toBe(201);
+			const standaloneId = ((await standalone.json()) as { session: { id: string } }).session.id;
+			const response = await api(daemon, `/api/sessions/${standaloneId}/diff`);
+			expect(response.status).toBe(409);
+			expect(await response.json()).toMatchObject({
+				error: "diff_unavailable",
+				reason: "no_git_root",
 			});
 		});
 	});
@@ -286,6 +392,8 @@ describe("S7 hardened diff route and redaction", () => {
 			expect(body.files.length).toBeLessThanOrEqual(300);
 			expect(Buffer.byteLength(body.unifiedDiff, "utf8")).toBeLessThanOrEqual(256 * 1024);
 			expect(body.truncated).toBe(true);
+			expect(body.unifiedDiff.startsWith("diff --git a/a.txt b/a.txt")).toBe(true);
+			expect(body.unifiedDiff).toContain("changed line 0 of the large diff");
 		});
 	});
 });

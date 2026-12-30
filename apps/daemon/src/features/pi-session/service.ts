@@ -151,6 +151,7 @@ import {
 	type WorktreeSettings,
 	type WorkspaceFs,
 } from "../../shared/adapters";
+import { isDeniedRootPath } from "../../shared/root-deny";
 import { isSensitivePath } from "../../shared/sensitive";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 
@@ -956,10 +957,11 @@ function diffTimeout(): AppError {
 
 function parseNameStatusZ(stdout: string): readonly {
 	readonly path: string;
+	readonly oldPath?: string;
 	readonly status: "M" | "A" | "D" | "R";
 }[] {
 	const tokens = stdout.split("\0");
-	const files: Array<{ path: string; status: "M" | "A" | "D" | "R" }> = [];
+	const files: Array<{ path: string; oldPath?: string; status: "M" | "A" | "D" | "R" }> = [];
 	let index = 0;
 	while (index < tokens.length) {
 		const codeToken = tokens[index] ?? "";
@@ -969,8 +971,15 @@ function parseNameStatusZ(stdout: string): readonly {
 		}
 		const code = codeToken[0] ?? "";
 		if (code === "R" || code === "C") {
+			const oldPath = tokens[index + 1] ?? "";
 			const next = tokens[index + 2] ?? "";
-			if (next !== "") files.push({ path: next, status: "R" });
+			if (next !== "") {
+				files.push({
+					path: next,
+					...(oldPath === "" ? {} : { oldPath }),
+					status: "R",
+				});
+			}
 			index += 3;
 			continue;
 		}
@@ -1060,26 +1069,35 @@ function capDiffSection(
 		}
 	}
 	if (current !== null) hunks.push(current);
-	let out = header.join("\n");
+	const headerText = header.join("\n");
+	if (Buffer.byteLength(headerText, "utf8") > maxBytes) {
+		return { text: headerText, truncated: true };
+	}
+	let out = headerText;
+	let outBytes = Buffer.byteLength(out, "utf8");
 	let truncated = false;
 	for (const hunk of hunks) {
-		const hunkText = `${out.endsWith("\n") ? "" : "\n"}${hunk.join("\n")}`;
-		if (Buffer.byteLength(hunkText, "utf8") <= maxBytes) {
-			out = hunkText;
+		const prefix = out === "" ? "" : "\n";
+		const hunkText = `${prefix}${hunk.join("\n")}`;
+		const hunkBytes = Buffer.byteLength(hunkText, "utf8");
+		if (outBytes + hunkBytes <= maxBytes) {
+			out += hunkText;
+			outBytes += hunkBytes;
 			continue;
 		}
-		const remaining = maxBytes - Buffer.byteLength(out, "utf8");
+		const remaining = maxBytes - outBytes;
 		if (remaining > 0) {
 			const keptLines: string[] = [];
-			let used = out.endsWith("\n") ? 0 : 1;
+			let used = 0;
 			for (const line of hunk) {
-				const bytes = Buffer.byteLength(line, "utf8") + 1;
+				const lineText = keptLines.length === 0 ? `${prefix}${line}` : `\n${line}`;
+				const bytes = Buffer.byteLength(lineText, "utf8");
 				if (used + bytes > remaining) break;
 				keptLines.push(line);
 				used += bytes;
 			}
 			if (keptLines.length > 0) {
-				out = `${out.endsWith("\n") ? "" : "\n"}${keptLines.join("\n")}`;
+				out += `${prefix}${keptLines.join("\n")}`;
 			}
 		}
 		truncated = true;
@@ -7100,26 +7118,29 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				listSessionRecords(tx).filter((row) => row.projectId === project.id),
 			);
 			const liveStates = new Set(["leased", "releasing", "discarding", "preserved"]);
-			const openLive = rows.filter(
+			const liveRows = rows.filter(
 				(row) =>
-					row.status === "open" &&
 					row.worktreeProvider !== null &&
-					liveStates.has(row.worktreeState ?? ""),
+					liveStates.has(row.worktreeState ?? "") &&
+					(row.status === "open" ||
+						row.worktreeState === "preserved" ||
+						row.worktreeState === "discarding"),
 			);
-			const liveLeaseIds = openLive
+			const liveLeaseIds = liveRows
 				.map((row) => row.worktreeLeaseId)
 				.filter((value): value is string => value !== null);
-			const livePaths = openLive
+			const livePaths = liveRows
 				.filter(
 					(row) =>
-						row.worktreeProvider === "git" &&
-						row.worktreePath !== null &&
-						row.worktreeLeaseHolder !== null,
+						row.worktreePath !== null && row.worktreeLeaseHolder !== null,
 				)
 				.map((row) => ({
 					path: row.worktreePath ?? "",
 					holder: row.worktreeLeaseHolder ?? "",
 				}));
+			const liveCwds = rows
+				.filter((row) => row.status === "open")
+				.map((row) => ({ sessionId: row.id, cwd: row.cwd }));
 			const closedLeases: WorktreeLease[] = [];
 			for (const row of rows) {
 				if (
@@ -7163,6 +7184,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							settings: worktreeSettings(),
 							liveLeaseIds,
 							livePaths,
+							liveCwds,
 							closedLeases,
 							env: process.env,
 							now: () => now().getTime(),
@@ -7253,6 +7275,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			);
 			if (project === null) throw diffUnavailable("no_git_root");
 			rootPath = project.rootPath;
+			let realRoot: string;
+			try {
+				realRoot = realpathSync(rootPath);
+			} catch {
+				realRoot = rootPath;
+			}
+			if (isDeniedRootPath(realRoot, profileDir)) throw diffUnavailable("no_git_root");
 			const pointer = sessionGitPointer(rootPath);
 			if (pointer === null) throw diffUnavailable("no_git_root");
 			gitDir = pointer;
@@ -7260,6 +7289,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			label = "";
 		} else {
 			rootPath = session.cwd;
+			let realRoot: string;
+			try {
+				realRoot = realpathSync(rootPath);
+			} catch {
+				realRoot = rootPath;
+			}
+			if (isDeniedRootPath(realRoot, profileDir)) throw diffUnavailable("no_git_root");
 			const pointer = sessionGitPointer(rootPath);
 			if (pointer === null) throw diffUnavailable("no_git_root");
 			gitDir = pointer;
@@ -7379,7 +7415,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			const stat = stats.get(file.path);
 			const added = stat?.added ?? 0;
 			const removed = stat?.removed ?? 0;
-			if (isSensitivePath(file.path)) {
+			const sensitive =
+				isSensitivePath(file.path) ||
+				(file.oldPath !== undefined && isSensitivePath(file.oldPath));
+			if (sensitive) {
 				files.push({
 					path: redaction.redact(file.path),
 					status: file.status,

@@ -168,7 +168,10 @@ async function waitRealFrame(
 describe("S5 Files tab and editor preview", () => {
 	test("Files lists roots, navigates directories, goes up to projects_root and re-roots on project switch", async () => {
 		const client = new FilesFakeClient();
-		client.projects = [makeProject({ rootPath: "/tmp/Projects/proj-dir" })];
+		client.projects = [
+			makeProject({ id: "prj_wrong", rootPath: "/tmp/Elsewhere/proj-dir" }),
+			makeProject({ id: "prj_1", rootPath: "/tmp/Projects/proj-dir" }),
+		];
 		client.filesByPath.set("", [
 			{ name: "src", kind: "dir", size: 0, git: null, sensitive: false },
 			{ name: "a.ts", kind: "file", size: 10, git: "M", sensitive: false },

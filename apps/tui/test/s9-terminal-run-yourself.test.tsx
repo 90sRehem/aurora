@@ -253,6 +253,8 @@ class FakeGroup implements TerminalProcessGroup {
 describe("S9 quick terminal drawer", () => {
 	test("buffer caps lines and characters; sanitizes streaming output; escapes commands and paste", () => {
 		expect(escapeNonAsciiCommand("echo café")).toBe("echo caf\\u00e9");
+		expect(escapeNonAsciiCommand("echo \\u00e9")).toBe("echo \\\\u00e9");
+		expect(escapeNonAsciiCommand("echo \\u00e9")).not.toBe(escapeNonAsciiCommand("echo é"));
 		expect(terminalPasteText("a\nb\r\x1b[2Kc")).toBe("a b  [2Kc");
 		const buffer = new TerminalOutputBuffer();
 		buffer.push("stdout", "ok\x1b]52;c;QQ==\x07 ");
@@ -581,7 +583,7 @@ describe("S9 quick terminal drawer", () => {
 		}
 	});
 
-	test("startup sweep kills only a recorded group whose starttime still matches", async () => {
+	test("startup sweep kills a recorded group whose starttime still matches or whose leader exited", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "aurora-s9-sweep-"));
 		const statePath = join(dir, "tui-state.json");
 		const recordPath = join(dir, "tui-terminal.json");
@@ -590,15 +592,21 @@ describe("S9 quick terminal drawer", () => {
 			JSON.stringify([
 				{ pgid: 7001, pid: 7001, starttime: "111", root: "/tmp/project" },
 				{ pgid: 7002, pid: 7002, starttime: "222", root: "/tmp/project" },
+				{ pgid: 7003, pid: 7003, starttime: "111", root: "/tmp/project" },
+				{ pgid: 7004, pid: 7004, starttime: "111", root: "/tmp/project" },
 			]),
 		);
 		const client = new S9FakeClient([makeSession()]);
 		const group = new FakeGroup();
 		group.aliveSet.add(7001);
-		group.aliveSet.add(7002);
+		group.aliveSet.add(7003);
+		group.aliveSet.add(7004);
 		const props: Partial<TuiAppProps> = {
 			terminalProcessGroup: group,
-			readProcStarttime: (pid) => Promise.resolve(pid === 7001 ? "111" : "999"),
+			readProcStarttime: (pid) =>
+				Promise.resolve(pid === 7001 ? "111" : pid === 7003 || pid === 7004 ? null : "999"),
+			readGroupStarttime: (pgid) =>
+				Promise.resolve(pgid === 7003 ? "222" : pgid === 7004 ? null : null),
 			sleep: () => Promise.resolve(),
 		};
 		const setup = await testRender(
@@ -607,8 +615,14 @@ describe("S9 quick terminal drawer", () => {
 		);
 		try {
 			await waitFrame(setup, () => group.signals.some((entry) => entry.pgid === 7001 && entry.signal === "SIGTERM"));
+			await waitFrame(setup, () => group.signals.some((entry) => entry.pgid === 7003 && entry.signal === "SIGTERM"));
 			expect(group.signals.some((entry) => entry.pgid === 7002)).toBe(false);
-			await waitFrame(setup, () => !existsSync(recordPath));
+			expect(group.signals.some((entry) => entry.pgid === 7004)).toBe(false);
+			await waitFrame(setup, () => {
+				if (!existsSync(recordPath)) return false;
+				const records = JSON.parse(readFileSync(recordPath, "utf8")) as Array<{ pgid: number }>;
+				return records.length === 1 && records[0]?.pgid === 7004;
+			});
 		} finally {
 			await setup.dispose();
 		}

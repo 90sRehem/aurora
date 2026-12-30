@@ -16,6 +16,7 @@ import {
 	uiStatePath,
 	type AuroraClient,
 } from "../shared";
+import { killRegisteredTerminalGroups } from "../features/cockpit";
 import { startShellLifecycle, type RendererLike } from "./run-shell";
 
 export const DAEMON_SUBCOMMANDS: readonly string[] = ["daemon", "config", "keybinds", "theme"];
@@ -142,6 +143,9 @@ export async function runInteractive(
 		initialInstanceId: result.record.instanceId,
 		rediscover,
 		stderr,
+		cleanup: () => {
+			killRegisteredTerminalGroups();
+		},
 	});
 	return await lifecycle.done;
 }

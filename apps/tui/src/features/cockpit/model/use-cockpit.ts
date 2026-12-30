@@ -46,9 +46,11 @@ import type { FocusPane, RightTab, ShellMode } from "./types-enums";
 import {
 	TERMINAL_CHIPS,
 	TerminalOutputBuffer,
+	defaultReadGroupStarttime,
 	defaultReadProcStarttime,
 	defaultTerminalProcessGroup,
 	escapeNonAsciiCommand,
+	registerTerminalGroupKiller,
 	readTerminalRecords,
 	terminalLineFits,
 	terminalPasteText,
@@ -56,6 +58,7 @@ import {
 	writeTerminalRecords,
 	type TerminalChildProcess,
 	type TerminalProcessGroup,
+	type TerminalRecord,
 } from "./terminal";
 
 export type ReconnectTarget = {
@@ -112,6 +115,7 @@ export type CockpitOptions = {
 	) => TerminalChildProcess;
 	readonly terminalProcessGroup?: TerminalProcessGroup;
 	readonly readProcStarttime?: (pid: number) => Promise<string | null> | string | null;
+	readonly readGroupStarttime?: (pgid: number) => Promise<string | null> | string | null;
 	readonly clipboard?: {
 		readonly isOsc52Supported: () => boolean;
 		readonly copyOsc52: (text: string) => boolean;
@@ -387,6 +391,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const terminalProcessGroup = terminalProcessGroupRef.current;
 	const readProcStarttimeImpl =
 		options.readProcStarttime ?? ((pid: number) => defaultReadProcStarttime(pid));
+	const readGroupStarttimeImpl =
+		options.readGroupStarttime ?? ((pgid: number) => defaultReadGroupStarttime(pgid));
 	const stdoutRef = options.stdout ?? process.stdout;
 	const readLineImpl = options.readLine ?? (() => defaultReadLine());
 	const clipboardBackend = options.clipboard ?? {
@@ -1876,7 +1882,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				return;
 			}
 			const escaped = escapeNonAsciiCommand(command);
-			const prompt = `Execute você mesmo\n$ ${escaped}\nExecutar em ${rootPath}? [y/N] > `;
+			const prompt = `Execute você mesmo\n$ ${escaped}\nExecutar em ${sanitizeDisplay(rootPath)}? [y/N] > `;
 			processRef.on("SIGINT", noop);
 			processRef.on("SIGQUIT", noop);
 			handlersInstalled = true;
@@ -1987,6 +1993,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		focusedRunYourselfEntry,
 		now,
 		processRef,
+		readGroupStarttimeImpl,
 		readLineImpl,
 		rendererControl,
 		setStatusMessage,
@@ -2000,13 +2007,30 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		const recordPath = terminalRecordPathRef.current;
 		if (recordPath === null) return;
 		let cancelled = false;
+		const startAtOrAfter = (candidate: string, recorded: string): boolean => {
+			try {
+				return BigInt(candidate) >= BigInt(recorded);
+			} catch {
+				return candidate === recorded;
+			}
+		};
 		const sweep = async (): Promise<void> => {
 			const records = readTerminalRecords(recordPath);
 			if (records.length === 0) return;
+			const kept: TerminalRecord[] = [];
 			for (const record of records) {
 				if (cancelled) return;
 				const currentStart = await readProcStarttimeImpl(record.pid);
-				if (currentStart !== record.starttime) continue;
+				let matches = currentStart === record.starttime;
+				if (!matches) {
+					const groupStart = await readGroupStarttimeImpl(record.pgid);
+					matches =
+						groupStart !== null && startAtOrAfter(groupStart, record.starttime);
+				}
+				if (!matches) {
+					if (terminalProcessGroup.alive(record.pgid)) kept.push(record);
+					continue;
+				}
 				terminalProcessGroup.signal(record.pgid, "SIGTERM");
 				await sleepImpl(2000);
 				let attempts = 0;
@@ -2015,8 +2039,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					attempts += 1;
 					await sleepImpl(50);
 				}
+				if (terminalProcessGroup.alive(record.pgid)) kept.push(record);
 			}
-			if (!cancelled) writeTerminalRecords(recordPath, []);
+			if (!cancelled) writeTerminalRecords(recordPath, kept);
 		};
 		void sweep();
 		return () => {
@@ -2025,7 +2050,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	}, []);
 
 	useEffect(() => {
+		const unregister = registerTerminalGroupKiller(killAllTerminalGroups);
 		return () => {
+			unregister();
 			killAllTerminalGroups();
 		};
 	}, [killAllTerminalGroups]);
@@ -2905,11 +2932,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		const relPath = files.path === "" ? entry.name : `${files.path}/${entry.name}`;
 		if (entry.kind === "dir") {
 			if (files.scope === "projects_root" && files.root !== null) {
-				const fullPath = `${files.root.path}/${entry.name}`;
+				const fullPath = `${files.root.path}/${files.path === "" ? entry.name : `${files.path}/${entry.name}`}`;
 				const project = stateRef.current.projects.find(
-					(candidate) =>
-						candidate.rootPath === fullPath ||
-						candidate.rootPath.endsWith(`/${entry.name}`),
+					(candidate) => candidate.rootPath === fullPath,
 				);
 				if (project !== undefined) {
 					selectProjectContext(project.id);

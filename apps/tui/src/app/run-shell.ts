@@ -54,6 +54,12 @@ export function startShellLifecycle(options: RunTuiSessionOptions): ShellLifecyc
 			`error ${errorCode(error)}: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	};
+	const onUnhandledRejection = (reason: unknown): void => {
+		void shutdown(
+			1,
+			`error ${errorCode(reason)}: ${reason instanceof Error ? reason.message : String(reason)}`,
+		);
+	};
 	const shutdown = async (code: number, message?: string): Promise<void> => {
 		if (settled) {
 			return;
@@ -62,7 +68,10 @@ export function startShellLifecycle(options: RunTuiSessionOptions): ShellLifecyc
 		if (options.installSignals !== false) {
 			processRef.off("SIGTERM", onTerminate);
 			processRef.off("SIGHUP", onTerminate);
+			processRef.off("SIGINT", onTerminate);
+			processRef.off("SIGQUIT", onTerminate);
 			processRef.off("uncaughtException", onUncaught);
+			processRef.off("unhandledRejection", onUnhandledRejection);
 		}
 		if (message !== undefined) {
 			options.stderr?.write(`${message}\n`);
@@ -103,7 +112,10 @@ export function startShellLifecycle(options: RunTuiSessionOptions): ShellLifecyc
 	if (options.installSignals !== false) {
 		processRef.on("SIGTERM", onTerminate);
 		processRef.on("SIGHUP", onTerminate);
+		processRef.on("SIGINT", onTerminate);
+		processRef.on("SIGQUIT", onTerminate);
 		processRef.on("uncaughtException", onUncaught);
+		processRef.on("unhandledRejection", onUnhandledRejection);
 	}
 	return { shutdown, done };
 }

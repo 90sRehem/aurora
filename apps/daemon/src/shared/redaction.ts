@@ -101,6 +101,15 @@ export function createRedactor(initialSecrets: readonly string[] = []): Redactor
 		output = output.replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, REDACTION_MARKER);
 		output = output.replace(/\bxox[abp]-[A-Za-z0-9-]{10,}/g, REDACTION_MARKER);
 		output = output.replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTION_MARKER);
+		output = output.replace(
+			/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi,
+			"$1***@",
+		);
+		output = output.replace(
+			/\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(["']?)([^"'\s,;}\]]+)(\2)/gi,
+			(_match, prefix: string, quote: string, _value: string, closing: string) =>
+				`${prefix}${quote}***${closing}`,
+		);
 		return output;
 	}
 

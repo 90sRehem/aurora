@@ -14,6 +14,8 @@ export {
 	type ApprovalListResponse,
 	type AuroraClient,
 	type CreateSessionInput,
+	type DiffFileEntry,
+	type DiffResponse,
 	type FileContentResponse,
 	type FileEntry,
 	type FilesResponse,

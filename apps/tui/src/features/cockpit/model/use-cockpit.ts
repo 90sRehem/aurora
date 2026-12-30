@@ -330,6 +330,16 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			loading: false,
 			error: null,
 		},
+		diff: {
+			files: [],
+			unifiedDiff: "",
+			truncated: false,
+			worktreePath: null,
+			selected: 0,
+			loading: false,
+			error: null,
+		},
+		expandedDiffSeqs: [],
 		editor: {
 			path: "",
 			text: "",
@@ -1621,6 +1631,98 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[openEditorFile],
 	);
 
+	const loadDiff = useCallback(
+		async (sessionId: string): Promise<void> => {
+			if (client.getSessionDiff === undefined) {
+				setState((prev) => ({
+					...prev,
+					diff: { ...prev.diff, loading: false, error: "Sem diff: no_git_root" },
+				}));
+				return;
+			}
+			setState((prev) => ({
+				...prev,
+				diff: { ...prev.diff, loading: true },
+			}));
+			try {
+				const response = await client.getSessionDiff(sessionId);
+				setState((prev) => ({
+					...prev,
+					diff: {
+						files: response.files,
+						unifiedDiff: response.unifiedDiff,
+						truncated: response.truncated,
+						worktreePath: response.worktreePath,
+						selected: Math.min(prev.diff.selected, Math.max(0, response.files.length - 1)),
+						loading: false,
+						error: null,
+					},
+				}));
+			} catch (error) {
+				const reason =
+					error instanceof ApiRequestError
+						? error.code === "diff_unavailable" && typeof error.body.reason === "string"
+							? error.body.reason
+							: error.code
+						: errorCodeOf(error);
+				setState((prev) => ({
+					...prev,
+					diff: {
+						...prev.diff,
+						files: [],
+						unifiedDiff: "",
+						truncated: false,
+						loading: false,
+						error: `Sem diff: ${sanitizeDisplay(reason)}`,
+					},
+				}));
+			}
+		},
+		[client],
+	);
+
+	const diffMove = useCallback((delta: number) => {
+		setState((current) => {
+			const count = current.diff.files.length;
+			if (count === 0) return current;
+			const selected = Math.max(0, Math.min(count - 1, current.diff.selected + delta));
+			return { ...current, diff: { ...current.diff, selected } };
+		});
+	}, []);
+
+	const diffOpenEditor = useCallback(() => {
+		const current = stateRef.current;
+		const file = current.diff.files[current.diff.selected];
+		if (file === undefined || current.activeSessionId === null) return;
+		if (file.contentOmitted !== null || file.binary) return;
+		void openEditorFile(file.path, { scope: "session", id: current.activeSessionId });
+	}, [openEditorFile]);
+
+	const toggleDiffCard = useCallback((seq: number) => {
+		setState((current) => ({
+			...current,
+			expandedDiffSeqs: current.expandedDiffSeqs.includes(seq)
+				? current.expandedDiffSeqs.filter((item) => item !== seq)
+				: [...current.expandedDiffSeqs, seq],
+		}));
+	}, []);
+
+	const diffCardVersion = state.entries.reduce(
+		(count, entry) => count + (entry.kind === "diff_card" ? 1 : 0),
+		0,
+	);
+	useEffect(() => {
+		if (state.activeSessionId === null || state.rightTab !== "diff") return;
+		void loadDiff(state.activeSessionId);
+	}, [
+		client,
+		loadDiff,
+		state.activeSessionId,
+		state.rightTab,
+		state.turnSettleVersion,
+		diffCardVersion,
+	]);
+
 	const filesOpenSelected = useCallback(() => {
 		const files = stateRef.current.files;
 		const entry = files.entries[files.selected];
@@ -2610,6 +2712,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				case "open_editor":
 					if (stateRef.current.focus === "files") {
 						filesOpenInEditor();
+					} else if (stateRef.current.focus === "diff") {
+						diffOpenEditor();
 					}
 					return;
 				case "open_external":
@@ -2714,6 +2818,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			adjustSidebar,
 			closeEditor,
 			cycleBoardFilter,
+			diffOpenEditor,
 			cycleLeftSidebar,
 			filesOpenInEditor,
 			filesOpenSelected,
@@ -3230,6 +3335,20 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		if (chord === null) {
 			return;
 		}
+		if (current.focus === "diff") {
+			if (key.name === "j" || key.name === "down") {
+				key.preventDefault();
+				key.stopPropagation();
+				diffMove(1);
+				return;
+			}
+			if (key.name === "k" || key.name === "up") {
+				key.preventDefault();
+				key.stopPropagation();
+				diffMove(-1);
+				return;
+			}
+		}
 		if (current.focus === "files") {
 			if (key.name === "j" || key.name === "down") {
 				key.preventDefault();
@@ -3273,6 +3392,38 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				key.preventDefault();
 				key.stopPropagation();
 				scrollEditor(0, key.shift === true ? "bottom" : 0);
+				return;
+			}
+		}
+		const latestDiffCard = current.entries
+			.toReversed()
+			.find((entry) => entry.kind === "diff_card");
+		if (current.focus === "chat" && current.mode === "NORMAL" && latestDiffCard !== undefined) {
+			if (key.name === "enter" || key.name === "return") {
+				key.preventDefault();
+				key.stopPropagation();
+				toggleDiffCard(latestDiffCard.seq);
+				return;
+			}
+			if (key.name === "o") {
+				key.preventDefault();
+				key.stopPropagation();
+				openRightPane("diff", "diff");
+				return;
+			}
+			if (key.name === "e") {
+				key.preventDefault();
+				key.stopPropagation();
+				const payload = latestDiffCard.payload as { readonly diff?: unknown };
+				const diffText = typeof payload.diff === "string" ? payload.diff : "";
+				const match = /^\+\+\+ b\/(.+)$/m.exec(diffText);
+				const firstPath = match?.[1]?.trim() ?? "";
+				if (firstPath !== "" && current.activeSessionId !== null) {
+					void openEditorFile(firstPath, {
+						scope: "session",
+						id: current.activeSessionId,
+					});
+				}
 				return;
 			}
 		}

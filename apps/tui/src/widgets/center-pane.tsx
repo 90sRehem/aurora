@@ -37,6 +37,30 @@ function payloadText(entry: Entry): string {
 	return "";
 }
 
+function diffCardOf(entry: Entry): {
+	readonly title: string;
+	readonly diff: string;
+	readonly truncated: boolean;
+	readonly added: number;
+	readonly removed: number;
+} {
+	const payload = entry.payload as Record<string, unknown>;
+	const diff = typeof payload.diff === "string" ? payload.diff : "";
+	let added = 0;
+	let removed = 0;
+	for (const line of diff.split("\n")) {
+		if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+		if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+	}
+	return {
+		title: typeof payload.title === "string" ? payload.title : "arquivos alterados",
+		diff,
+		truncated: payload.truncated === true,
+		added,
+		removed,
+	};
+}
+
 function entryGlyph(entry: Entry): string {
 	if (entry.role === "user") return "você";
 	if (entry.role === "assistant") return "◆";
@@ -161,11 +185,53 @@ export function CenterPane(props: CenterPaneProps) {
 				stickyScroll
 				stickyStart="bottom"
 			>
-				{state.entries.map((entry) => (
-					<text key={`entry-${entry.seq}`} fg={palette.fg} bg={bg}>
-						{`${entryGlyph(entry)} ${sanitizeDisplay(payloadText(entry))}`}
-					</text>
-				))}
+				{state.entries.map((entry) => {
+					if (entry.kind === "diff_card") {
+						const card = diffCardOf(entry);
+						const expanded = state.expandedDiffSeqs.includes(entry.seq);
+						if (!expanded) {
+							return (
+								<text key={`entry-${entry.seq}`} fg={palette.fg} bg={bg} wrapMode="none" truncate>
+									{`▸ ${sanitizeDisplay(card.title)}  +${card.added} -${card.removed} · [abrir Diff →] · [e] editor`}
+								</text>
+							);
+						}
+						return (
+							<box key={`entry-${entry.seq}`} flexDirection="column" backgroundColor={bg} flexShrink={0}>
+								<text fg={palette.accent} bg={bg} wrapMode="none" truncate>
+									{`▾ ${sanitizeDisplay(card.title)}  +${card.added} -${card.removed} · [abrir Diff →] · [e] editor`}
+								</text>
+								{card.diff.split("\n").slice(0, 80).map((line, index) => (
+									<text
+										key={`card-${entry.seq}-${index}`}
+										fg={
+											line.startsWith("+") && !line.startsWith("+++")
+												? palette.diffAdded
+												: line.startsWith("-") && !line.startsWith("---")
+													? palette.diffRemoved
+													: palette.fgMuted
+										}
+										bg={bg}
+										wrapMode="none"
+										truncate
+									>
+										{sanitizeDisplay(line)}
+									</text>
+								))}
+								{card.truncated ? (
+									<text fg={palette.fgDim} bg={bg}>
+										{"… truncado"}
+									</text>
+								) : null}
+							</box>
+						);
+					}
+					return (
+						<text key={`entry-${entry.seq}`} fg={palette.fg} bg={bg}>
+							{`${entryGlyph(entry)} ${sanitizeDisplay(payloadText(entry))}`}
+						</text>
+					);
+				})}
 				{state.fragment !== null ? (
 					<text fg={palette.fg} bg={bg}>
 						{`◆ ${sanitizeDisplay(state.fragment.text)}`}

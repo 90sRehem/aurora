@@ -79,6 +79,23 @@ export type FilesViewState = {
 	readonly error: string | null;
 };
 
+export type DiffViewState = {
+	readonly files: readonly {
+		readonly path: string;
+		readonly status: "M" | "A" | "D" | "R" | "?";
+		readonly added: number;
+		readonly removed: number;
+		readonly binary: boolean;
+		readonly contentOmitted: "sensitive" | "symlink" | "not_regular" | null;
+	}[];
+	readonly unifiedDiff: string;
+	readonly truncated: boolean;
+	readonly worktreePath: string | null;
+	readonly selected: number;
+	readonly loading: boolean;
+	readonly error: string | null;
+};
+
 export type EditorViewState = {
 	readonly path: string;
 	readonly text: string;
@@ -130,6 +147,8 @@ export type CockpitState = {
 	readonly approvalNotice: { readonly approvalId: string; readonly text: string } | null;
 	readonly noteField: { readonly approvalId: string; readonly text: string; readonly error: string | null } | null;
 	readonly files: FilesViewState;
+	readonly diff: DiffViewState;
+	readonly expandedDiffSeqs: readonly number[];
 	readonly editor: EditorViewState;
 	readonly editorScope: "projects_root" | "project" | "session" | null;
 	readonly editorId: string | null;

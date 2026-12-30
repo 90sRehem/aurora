@@ -186,7 +186,7 @@ export function ShellFrame(props: ShellFrameProps) {
 						focus={state.focus}
 						tab={state.rightTab}
 						approvals={state.approvals}
-						diffCount={0}
+						diffCount={state.diff.files.length}
 						projects={state.projects}
 						sessions={state.sessions}
 					/>
@@ -225,7 +225,7 @@ export function ShellFrame(props: ShellFrameProps) {
 						focus={state.focus}
 						tab={state.rightTab}
 						approvals={state.approvals}
-						diffCount={0}
+						diffCount={state.diff.files.length}
 						projects={state.projects}
 						sessions={state.sessions}
 					/>

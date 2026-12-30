@@ -71,6 +71,25 @@ export type FileContentResponse = {
 	readonly text: string;
 };
 
+export type DiffFileEntry = {
+	readonly path: string;
+	readonly status: "M" | "A" | "D" | "R" | "?";
+	readonly added: number;
+	readonly removed: number;
+	readonly binary: boolean;
+	readonly contentOmitted: "sensitive" | "symlink" | "not_regular" | null;
+};
+
+export type DiffResponse = {
+	readonly files: readonly DiffFileEntry[];
+	readonly unifiedDiff: string;
+	readonly truncated: boolean;
+	readonly worktreePath: string | null;
+	readonly root: { readonly kind: string; readonly path: string; readonly label: string };
+	readonly base: { readonly sha: string };
+	readonly head: { readonly sha: string };
+};
+
 export type UpdateSessionInput = Partial<{
 	readonly title: string;
 	readonly modelRef: string;
@@ -90,6 +109,7 @@ export type AuroraClient = {
 	getFiles(input: { readonly scope: FilesScope; readonly id?: string; readonly path?: string }): Promise<FilesResponse>;
 	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
 	getSessionRoot(sessionId: string): Promise<{ readonly root: { readonly kind: string; readonly path: string; readonly label: string } }>;
+	getSessionDiff?(sessionId: string): Promise<DiffResponse>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
 	releaseWorktree?(
 		id: string,
@@ -250,6 +270,12 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 			return await request<{ root: { kind: string; path: string; label: string } }>(
 				"GET",
 				`/api/sessions/${encodeURIComponent(sessionId)}/root`,
+			);
+		},
+		async getSessionDiff(sessionId) {
+			return await request<DiffResponse>(
+				"GET",
+				`/api/sessions/${encodeURIComponent(sessionId)}/diff`,
 			);
 		},
 		async updateSession(id, input) {

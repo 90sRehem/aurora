@@ -18,6 +18,39 @@ export type RightPaneProps = {
 	readonly sessions: readonly Session[];
 };
 
+function diffSectionsByPath(unifiedDiff: string): Map<string, string> {
+	const map = new Map<string, string>();
+	const lines = unifiedDiff.split("\n");
+	let currentPath: string | null = null;
+	let currentLines: string[] = [];
+	const flush = (): void => {
+		if (currentPath !== null) map.set(currentPath, currentLines.join("\n"));
+	};
+	for (const line of lines) {
+		if (line.startsWith("diff --git ")) {
+			flush();
+			currentPath = null;
+			currentLines = [line];
+			continue;
+		}
+		if (currentLines.length === 0) continue;
+		currentLines.push(line);
+		if (line.startsWith("+++ b/")) {
+			currentPath = line.slice("+++ b/".length).trim();
+		} else if (line.startsWith("--- a/") && currentPath === null) {
+			currentPath = line.slice("--- a/".length).trim();
+		}
+	}
+	flush();
+	return map;
+}
+
+function omittedLabel(reason: "sensitive" | "symlink" | "not_regular"): string {
+	if (reason === "sensitive") return "conteúdo omitido (sensível)";
+	if (reason === "symlink") return "symlink não seguido";
+	return "arquivo não regular";
+}
+
 function approvalKindLabel(approval: Approval): string {
 	if (approval.kind === "factory_gate") return "gate";
 	if (approval.kind === "merge_authorization") return "merge";
@@ -228,8 +261,111 @@ export function RightPane(props: RightPaneProps) {
 			) : null}
 			{props.tab === "diff" ? (
 				<box flexDirection="column" backgroundColor={bg} flexGrow={1}>
-					<text fg={palette.fgDim} bg={bg}>
-						{"Diff"}
+					{props.controller.state.diff.error !== null ? (
+						<text fg={palette.warning} bg={bg} wrapMode="word">
+							{sanitizeDisplay(props.controller.state.diff.error)}
+						</text>
+					) : props.controller.state.diff.loading ? (
+						<text fg={palette.fgDim} bg={bg}>
+							{"carregando…"}
+						</text>
+					) : props.controller.state.diff.files.length === 0 ? (
+						<text fg={palette.fgDim} bg={bg}>
+							{"Sem alterações"}
+						</text>
+					) : (
+						<>
+							<scrollbox
+								flexShrink={0}
+								height={Math.min(
+									8,
+									Math.max(2, props.controller.state.diff.files.length),
+								)}
+								flexDirection="column"
+								backgroundColor={bg}
+							>
+								{props.controller.state.diff.files.map((file, index) => {
+									const selected = index === props.controller.state.diff.selected;
+									return (
+										<text
+											key={`diff-file-${file.path}-${index}`}
+											fg={selected ? palette.accent : palette.fg}
+											bg={bg}
+											wrapMode="none"
+											truncate
+										>
+											{`${selected ? "›" : " "} ${file.status} ${sanitizeDisplay(file.path)} +${file.added} -${file.removed}`}
+										</text>
+									);
+								})}
+							</scrollbox>
+							{(() => {
+								const diffState = props.controller.state.diff;
+								const selected =
+									diffState.files[diffState.selected] ?? diffState.files[0];
+								if (selected === undefined) return null;
+								if (selected.contentOmitted !== null) {
+									return (
+										<text fg={palette.warning} bg={bg} wrapMode="word">
+											{omittedLabel(selected.contentOmitted)}
+										</text>
+									);
+								}
+								if (selected.binary) {
+									return (
+										<text fg={palette.fgMuted} bg={bg}>
+											{"arquivo binário"}
+										</text>
+									);
+								}
+								const sections = diffSectionsByPath(diffState.unifiedDiff);
+								const section = sections.get(selected.path) ?? "";
+								if (section === "") {
+									return (
+										<text fg={palette.fgDim} bg={bg}>
+											{"Sem hunk"}
+										</text>
+									);
+								}
+								return (
+									<scrollbox
+										flexGrow={1}
+										flexDirection="column"
+										backgroundColor={bg}
+									>
+										{section.split("\n").map((line, index) => {
+											const color =
+												line.startsWith("+") && !line.startsWith("+++")
+													? palette.diffAdded
+													: line.startsWith("-") && !line.startsWith("---")
+														? palette.diffRemoved
+														: line.startsWith("@@") || line.startsWith("diff --git") || line.startsWith("---") || line.startsWith("+++")
+															? palette.fgDim
+															: palette.fg;
+											return (
+												<text
+													key={`diff-line-${index}`}
+													fg={color}
+													bg={bg}
+													wrapMode="none"
+													truncate
+												>
+													{sanitizeDisplay(line)}
+												</text>
+											);
+										})}
+									</scrollbox>
+								);
+							})()}
+							{props.controller.state.diff.truncated ? (
+								<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+									{"… diff truncado"}
+								</text>
+							) : null}
+						</>
+					)}
+					<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+						{"j/k arquivo · e editor"}
 					</text>
 				</box>
 			) : null}

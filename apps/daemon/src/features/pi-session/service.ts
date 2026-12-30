@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import {
 	contextFromUsage,
@@ -93,6 +93,7 @@ import {
 	type SessionTurnRecord,
 } from "../../entities/session";
 import { AppError, sanitizeMessage } from "../../shared/errors";
+import { gitRunAsync } from "../../shared/git";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
 import { newPrefixedId } from "../../shared/ids";
 import type {
@@ -123,10 +124,14 @@ import {
 	type EffectContext,
 } from "../../shared/effect-context";
 import {
+	OPEN_PATH_FLAG,
 	createShellRunner,
 	createWorktreePool,
 	createWorkspaceFs,
 	ignoredManifestSensitivePaths,
+	openBeneathConstrained,
+	openProcFdReadOnly,
+	openRootDirectory,
 	parseIgnoredManifest,
 	serializeIgnoredManifest,
 	type ReleaseOutcome,
@@ -135,6 +140,7 @@ import {
 	type WorktreeSettings,
 	type WorkspaceFs,
 } from "../../shared/adapters";
+import { isSensitivePath } from "../../shared/sensitive";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 
 export type PiSessionLogger = (line: string) => void;
@@ -232,6 +238,7 @@ export type PiSessionService = {
 	): Promise<{ readonly session: SessionDto; readonly recoveryRef: string }>;
 	probeSessionLease(session: SessionRecord): Promise<"live" | "gone" | "error">;
 	markSessionWorktreeLost(sessionId: string): void;
+	getSessionDiff(id: string): Promise<SessionDiffResponse>;
 	recoverWorktrees(): Promise<void>;
 	reconcileWorktrees(): Promise<void>;
 	forkSession(id: string, input?: ForkRequest): Promise<SessionDto>;
@@ -884,6 +891,178 @@ function throwWorktreeOutcome(outcome: ReleaseOutcome): void {
 }
 
 
+export type SessionDiffFile = {
+	readonly path: string;
+	readonly status: "M" | "A" | "D" | "R" | "?";
+	readonly added: number;
+	readonly removed: number;
+	readonly binary: boolean;
+	readonly contentOmitted: "sensitive" | "symlink" | "not_regular" | null;
+};
+
+export type SessionDiffResponse = {
+	readonly files: readonly SessionDiffFile[];
+	readonly unifiedDiff: string;
+	readonly truncated: boolean;
+	readonly worktreePath: string | null;
+	readonly root: {
+		readonly kind: "worktree" | "project" | "cwd";
+		readonly path: string;
+		readonly label: string;
+	};
+	readonly base: { readonly sha: string };
+	readonly head: { readonly sha: string };
+};
+
+const DIFF_DEADLINE_MS = 5000;
+const DIFF_MAX_FILES = 300;
+const DIFF_FILE_CAP_BYTES = 64 * 1024;
+const DIFF_GLOBAL_CAP_BYTES = 256 * 1024;
+const DIFF_UNTRACKED_READ_CAP = 64 * 1024;
+
+function diffUnavailable(reason: "no_git_root" | "worktree_released" | "worktree_lost"): AppError {
+	return new AppError("diff_unavailable", "The diff is unavailable.", 409, { reason });
+}
+
+function diffTimeout(): AppError {
+	return new AppError("diff_timeout", "The git diff timed out.", 503);
+}
+
+function parseNameStatusZ(stdout: string): readonly {
+	readonly path: string;
+	readonly status: "M" | "A" | "D" | "R";
+}[] {
+	const tokens = stdout.split("\0");
+	const files: Array<{ path: string; status: "M" | "A" | "D" | "R" }> = [];
+	let index = 0;
+	while (index < tokens.length) {
+		const codeToken = tokens[index] ?? "";
+		if (codeToken === "") {
+			index += 1;
+			continue;
+		}
+		const code = codeToken[0] ?? "";
+		if (code === "R" || code === "C") {
+			const next = tokens[index + 2] ?? "";
+			if (next !== "") files.push({ path: next, status: "R" });
+			index += 3;
+			continue;
+		}
+		const path = tokens[index + 1] ?? "";
+		if (path !== "") {
+			files.push({
+				path,
+				status: code === "A" ? "A" : code === "D" ? "D" : "M",
+			});
+		}
+		index += 2;
+	}
+	return files;
+}
+
+function parseNumstatZ(stdout: string): ReadonlyMap<string, { added: number; removed: number; binary: boolean }> {
+	const tokens = stdout.split("\0");
+	const stats = new Map<string, { added: number; removed: number; binary: boolean }>();
+	let index = 0;
+	while (index < tokens.length) {
+		const token = tokens[index] ?? "";
+		index += 1;
+		if (token === "") continue;
+		const parts = token.split("\t");
+		if (parts.length < 3) continue;
+		let path = parts[2] ?? "";
+		if (path === "") {
+			path = tokens[index + 1] ?? "";
+			index += 2;
+		}
+		const addedRaw = parts[0] ?? "0";
+		const removedRaw = parts[1] ?? "0";
+		const binary = addedRaw === "-" || removedRaw === "-";
+		stats.set(path, {
+			added: binary ? 0 : Number(addedRaw) || 0,
+			removed: binary ? 0 : Number(removedRaw) || 0,
+			binary,
+		});
+	}
+	return stats;
+}
+
+function splitDiffSections(text: string): string[] {
+	const lines = text.split("\n");
+	const sections: string[] = [];
+	let current: string[] = [];
+	for (const line of lines) {
+		if (line.startsWith("diff --git ")) {
+			if (current.length > 0) sections.push(current.join("\n"));
+			current = [line];
+		} else if (current.length > 0) {
+			current.push(line);
+		}
+	}
+	if (current.length > 0) sections.push(current.join("\n"));
+	return sections;
+}
+
+function sectionPathOf(section: string): string | null {
+	for (const line of section.split("\n")) {
+		if (line.startsWith("rename to ")) return line.slice("rename to ".length).trim();
+		if (line.startsWith("+++ b/")) return line.slice("+++ b/".length).trim();
+		if (line.startsWith("--- a/")) return line.slice("--- a/".length).trim();
+	}
+	return null;
+}
+
+function capDiffSection(
+	section: string,
+	maxBytes: number,
+): { readonly text: string; readonly truncated: boolean } {
+	if (Buffer.byteLength(section, "utf8") <= maxBytes) {
+		return { text: section, truncated: false };
+	}
+	const lines = section.split("\n");
+	const header: string[] = [];
+	const hunks: string[][] = [];
+	let current: string[] | null = null;
+	for (const line of lines) {
+		if (line.startsWith("@@")) {
+			if (current !== null) hunks.push(current);
+			current = [line];
+		} else if (current === null) {
+			header.push(line);
+		} else {
+			current.push(line);
+		}
+	}
+	if (current !== null) hunks.push(current);
+	let out = header.join("\n");
+	let truncated = false;
+	for (const hunk of hunks) {
+		const hunkText = `${out.endsWith("\n") ? "" : "\n"}${hunk.join("\n")}`;
+		if (Buffer.byteLength(hunkText, "utf8") <= maxBytes) {
+			out = hunkText;
+			continue;
+		}
+		const remaining = maxBytes - Buffer.byteLength(out, "utf8");
+		if (remaining > 0) {
+			const keptLines: string[] = [];
+			let used = out.endsWith("\n") ? 0 : 1;
+			for (const line of hunk) {
+				const bytes = Buffer.byteLength(line, "utf8") + 1;
+				if (used + bytes > remaining) break;
+				keptLines.push(line);
+				used += bytes;
+			}
+			if (keptLines.length > 0) {
+				out = `${out.endsWith("\n") ? "" : "\n"}${keptLines.join("\n")}`;
+			}
+		}
+		truncated = true;
+		break;
+	}
+	return { text: out, truncated };
+}
+
+
 export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionService {
 	const { store, authority, projectRepository, executor, redaction } = deps;
 	const now = deps.now ?? (() => new Date());
@@ -914,6 +1093,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	const worktreePool = deps.worktreePool ?? createWorktreePool();
 	const leaseProbeCache = new Map<string, { readonly at: number; readonly leaseId: string }>();
 	const sessionShellWork = new Map<string, Set<Promise<unknown>>>();
+	const turnWrittenFiles = new Map<string, Set<string>>();
 	const resolveProjectRoot = (projectId: string | null, sessionId?: string | null) => {
 		if (projectId === null) {
 			return null;
@@ -2249,6 +2429,15 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			clearTurnRuntime(sessionId, turnId);
 			runtime.acceptedStatus.delete(turnId);
+			const writtenPaths = turnWrittenFiles.get(turnId);
+			turnWrittenFiles.delete(turnId);
+			if (writtenPaths !== undefined && writtenPaths.size > 0) {
+				void appendDiffCard(sessionId, turnId, [...writtenPaths]).catch((error: unknown) => {
+					logLine(
+						`diff_card_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			}
 			void promoteQueued(sessionId).catch((error: unknown) => {
 				logLine(
 					`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -5666,6 +5855,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				status: "completed",
 				gateRef: request.approvalId ?? null,
 			});
+			const written = turnWrittenFiles.get(turn.id) ?? new Set<string>();
+			written.add(parsed.path);
+			turnWrittenFiles.set(turn.id, written);
 			return {
 				output:
 					request.toolName === "write"
@@ -6176,6 +6368,475 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 	}
 
+	async function buildSessionDiff(
+		session: SessionRecord,
+		onlyPaths?: readonly string[],
+	): Promise<SessionDiffResponse> {
+		const pathFilter = onlyPaths === undefined ? null : new Set(onlyPaths);
+		let rootPath: string;
+		let gitDir: string;
+		let kind: "worktree" | "project" | "cwd";
+		let label: string;
+		let worktreePath: string | null = null;
+		let baseRef = "HEAD";
+		if (session.worktreeProvider !== null) {
+			const state = session.worktreeState;
+			if (state === "released") throw diffUnavailable("worktree_released");
+			if (state === "lost") throw diffUnavailable("worktree_lost");
+			if (state === "releasing" || state === "discarding") {
+				throw diffUnavailable("worktree_released");
+			}
+			if (session.worktreePath === null || session.worktreeGitDir === null || session.worktreeRootIdentity === null) {
+				throw diffUnavailable("no_git_root");
+			}
+			if (state === "leased") {
+				if (session.status !== "open") throw diffUnavailable("worktree_released");
+				const liveness = await probeSessionLease(session);
+				if (liveness === "gone") {
+					markSessionWorktreeLost(session.id);
+					throw new AppError("worktree_lost", "The worktree lease is gone.", 409);
+				}
+				if (liveness === "error") {
+					throw new AppError("root_unavailable", "The session root is unavailable.", 409);
+				}
+				try {
+					verifySessionWorktreeIdentity(session);
+				} catch {
+					throw new AppError("root_unavailable", "The session root is unavailable.", 409);
+				}
+			}
+			rootPath = session.worktreePath;
+			gitDir = session.worktreeGitDir;
+			kind = "worktree";
+			label = session.worktreeLabel ?? "";
+			worktreePath = session.worktreePath;
+			baseRef = session.worktreeBaseSha ?? "HEAD";
+		} else if (session.projectId !== null) {
+			const project = unitOfWork(store, (tx) =>
+				projectRepository.findById(tx, session.projectId ?? ""),
+			);
+			if (project === null) throw diffUnavailable("no_git_root");
+			rootPath = project.rootPath;
+			const pointer = sessionGitPointer(rootPath);
+			if (pointer === null) throw diffUnavailable("no_git_root");
+			gitDir = pointer;
+			kind = "project";
+			label = "";
+		} else {
+			rootPath = session.cwd;
+			const pointer = sessionGitPointer(rootPath);
+			if (pointer === null) throw diffUnavailable("no_git_root");
+			gitDir = pointer;
+			kind = "cwd";
+			label = "";
+		}
+		const deadline = Date.now() + DIFF_DEADLINE_MS;
+		const runDiffGit = async (args: readonly string[]): Promise<string> => {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw diffTimeout();
+			const result = await gitRunAsync(args, {
+				gitDir,
+				workTree: rootPath,
+				timeoutMs: remaining,
+				maxBytes: 8 * 1024 * 1024,
+			});
+			if (result.timedOut || result.truncated) throw diffTimeout();
+			if (result.exitCode !== 0) throw diffUnavailable("no_git_root");
+			return result.stdout;
+		};
+		const headResult = await gitRunAsync(["rev-parse", "HEAD"], {
+			gitDir,
+			workTree: rootPath,
+			timeoutMs: 3000,
+			maxBytes: 4096,
+		});
+		const headSha = headResult.exitCode === 0 ? headResult.stdout.trim() : "";
+		let baseSha = headSha;
+		if (baseRef !== "HEAD" && baseRef !== "") {
+			const baseResult = await gitRunAsync(["rev-parse", baseRef], {
+				gitDir,
+				workTree: rootPath,
+				timeoutMs: 3000,
+				maxBytes: 4096,
+			});
+			if (baseResult.exitCode === 0) baseSha = baseResult.stdout.trim();
+		}
+		const pathspec =
+			pathFilter === null
+				? []
+				: ["--", ...[...pathFilter].map((path) => `:(literal)${path}`)];
+		const nameStatusOut = await runDiffGit([
+			"diff",
+			"--name-status",
+			"-z",
+			"-M",
+			baseRef,
+			...pathspec,
+		]);
+		const numstatOut = await runDiffGit([
+			"diff",
+			"--numstat",
+			"-z",
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"-M",
+			baseRef,
+			...pathspec,
+		]);
+		const rawDiff = await runDiffGit([
+			"diff",
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"-M",
+			"-z",
+			baseRef,
+			...pathspec,
+		]);
+		const untrackedArgs = ["ls-files", "--others", "--exclude-standard", "-z"];
+		if (pathFilter !== null) {
+			untrackedArgs.push("--", ...[...pathFilter].map((path) => `:(literal)${path}`));
+		}
+		const untrackedOut = await runDiffGit(untrackedArgs);
+		const tracked = parseNameStatusZ(nameStatusOut);
+		const stats = parseNumstatZ(numstatOut);
+		const sections = splitDiffSections(rawDiff);
+		const sectionByPath = new Map<string, string>();
+		for (const section of sections) {
+			const sectionPath = sectionPathOf(section);
+			if (sectionPath !== null) sectionByPath.set(sectionPath, section);
+		}
+		const untracked = untrackedOut
+			.split("\0")
+			.filter((path) => path !== "")
+			.filter((path) => pathFilter === null || pathFilter.has(path));
+		const files: SessionDiffFile[] = [];
+		let truncated = false;
+		let unified = "";
+		let stopped = false;
+		const appendSection = (section: string, fileCap = DIFF_FILE_CAP_BYTES): string => {
+			const capped = capDiffSection(section, fileCap);
+			if (capped.truncated) truncated = true;
+			if (stopped) return capped.text;
+			const remaining = DIFF_GLOBAL_CAP_BYTES - Buffer.byteLength(unified, "utf8");
+			if (remaining <= 0) {
+				stopped = true;
+				truncated = true;
+				return capped.text;
+			}
+			const full = `${unified}${unified === "" ? "" : "\n"}${capped.text}`;
+			if (Buffer.byteLength(full, "utf8") <= DIFF_GLOBAL_CAP_BYTES) {
+				unified = full;
+				return capped.text;
+			}
+			const partial = capDiffSection(
+				`${unified}${unified === "" ? "" : "\n"}${capped.text}`,
+				DIFF_GLOBAL_CAP_BYTES,
+			);
+			unified = partial.text;
+			truncated = true;
+			stopped = true;
+			return capped.text;
+		};
+		for (const file of tracked.slice(0, DIFF_MAX_FILES)) {
+			const stat = stats.get(file.path);
+			const added = stat?.added ?? 0;
+			const removed = stat?.removed ?? 0;
+			if (isSensitivePath(file.path)) {
+				files.push({
+					path: redaction.redact(file.path),
+					status: file.status,
+					added: 0,
+					removed: 0,
+					binary: false,
+					contentOmitted: "sensitive",
+				});
+				continue;
+			}
+			const section = sectionByPath.get(file.path) ?? "";
+			const binary = stat?.binary === true || section.includes("Binary files ");
+			if (binary) {
+				files.push({
+					path: redaction.redact(file.path),
+					status: file.status,
+					added: 0,
+					removed: 0,
+					binary: true,
+					contentOmitted: null,
+				});
+				continue;
+			}
+			files.push({
+				path: redaction.redact(file.path),
+				status: file.status,
+				added,
+				removed,
+				binary: false,
+				contentOmitted: null,
+			});
+			if (section !== "") appendSection(section);
+		}
+		if (tracked.length + untracked.length > DIFF_MAX_FILES || tracked.length > DIFF_MAX_FILES) {
+			truncated = true;
+		}
+		const remainingFiles = Math.max(0, DIFF_MAX_FILES - files.length);
+		const rootOpen = openRootDirectory(rootPath);
+		try {
+			for (const relPath of untracked.slice(0, remainingFiles)) {
+				if (isSensitivePath(relPath)) {
+					files.push({
+						path: redaction.redact(relPath),
+						status: "?",
+						added: 0,
+						removed: 0,
+						binary: false,
+						contentOmitted: "sensitive",
+					});
+					continue;
+				}
+				if (rootOpen.fd < 0) {
+					files.push({
+						path: redaction.redact(relPath),
+						status: "?",
+						added: 0,
+						removed: 0,
+						binary: false,
+						contentOmitted: "not_regular",
+					});
+					continue;
+				}
+				const opened = openBeneathConstrained(
+					rootOpen.fd,
+					relPath,
+					OPEN_PATH_FLAG | 0x20000 | 0x80000,
+					0,
+					{ noSymlinks: false },
+				);
+				if (opened.fd < 0) {
+					files.push({
+						path: redaction.redact(relPath),
+						status: "?",
+						added: 0,
+						removed: 0,
+						binary: false,
+						contentOmitted: "not_regular",
+					});
+					continue;
+				}
+				try {
+					const fileStats = fstatSync(opened.fd, { bigint: true });
+					if (fileStats.isSymbolicLink()) {
+						files.push({
+							path: redaction.redact(relPath),
+							status: "?",
+							added: 0,
+							removed: 0,
+							binary: false,
+							contentOmitted: "symlink",
+						});
+						continue;
+					}
+					if (!fileStats.isFile() || fileStats.nlink !== 1n) {
+						files.push({
+							path: redaction.redact(relPath),
+							status: "?",
+							added: 0,
+							removed: 0,
+							binary: false,
+							contentOmitted: "not_regular",
+						});
+						continue;
+					}
+					const readFd = openProcFdReadOnly(opened.fd);
+					try {
+						const cap = Math.min(Number(fileStats.size), DIFF_UNTRACKED_READ_CAP);
+						const buffer = Buffer.alloc(cap);
+						let offset = 0;
+						while (offset < cap) {
+							const read = readSync(readFd, buffer, offset, cap - offset, offset);
+							if (read <= 0) break;
+							offset += read;
+						}
+						const bytes = buffer.subarray(0, offset);
+						const binary = bytes.subarray(0, 8192).includes(0);
+						if (binary) {
+							files.push({
+								path: redaction.redact(relPath),
+								status: "?",
+								added: 0,
+								removed: 0,
+								binary: true,
+								contentOmitted: null,
+							});
+							continue;
+						}
+						const content = bytes.toString("utf8");
+						const contentLines = content === "" ? [] : content.replace(/\n$/, "").split("\n");
+						if (Number(fileStats.size) > DIFF_UNTRACKED_READ_CAP) truncated = true;
+						files.push({
+							path: redaction.redact(relPath),
+							status: "?",
+							added: contentLines.length,
+							removed: 0,
+							binary: false,
+							contentOmitted: null,
+						});
+						const section = [
+							`diff --git a/${relPath} b/${relPath}`,
+							"new file mode 100644",
+							"--- /dev/null",
+							`+++ b/${relPath}`,
+							`@@ -0,0 +1,${contentLines.length} @@`,
+							...contentLines.map((line) => `+${line}`),
+						].join("\n");
+						appendSection(section);
+					} finally {
+						closeSync(readFd);
+					}
+				} finally {
+					closeSync(opened.fd);
+				}
+			}
+		} finally {
+			if (rootOpen.fd >= 0) closeSync(rootOpen.fd);
+		}
+		// Git omits special files (FIFOs, sockets, devices) from untracked listings.
+		let ignoredOut = "";
+		try {
+			ignoredOut = await runDiffGit([
+				"status",
+				"--porcelain=v1",
+				"-z",
+				"--ignored=matching",
+				"--untracked-files=normal",
+			]);
+		} catch {
+			ignoredOut = "";
+		}
+		const ignoredPrefixes = ignoredOut
+			.split("\0")
+			.filter((token) => token.startsWith("!! "))
+			.map((token) => token.slice(3).replace(/\/+$/, ""));
+		const specialFiles: string[] = [];
+		let scanned = 0;
+		const specialDeadline = Math.min(deadline, Date.now() + 1000);
+		const walkSpecial = (relDir: string): void => {
+			if (scanned >= 20000 || Date.now() > specialDeadline) return;
+			let names: string[];
+			try {
+				names = readdirSync(relDir === "" ? rootPath : `${rootPath}/${relDir}`);
+			} catch {
+				return;
+			}
+			for (const name of names) {
+				if (scanned >= 20000 || Date.now() > specialDeadline) return;
+				if (name.toLowerCase() === ".git") continue;
+				const rel = relDir === "" ? name : `${relDir}/${name}`;
+				if (ignoredPrefixes.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`))) {
+					continue;
+				}
+				if (pathFilter !== null && !pathFilter.has(rel) && ![...pathFilter].some((filter) => filter.startsWith(`${rel}/`))) {
+					continue;
+				}
+				scanned += 1;
+				let entryStats: ReturnType<typeof lstatSync>;
+				try {
+					entryStats = lstatSync(`${rootPath}/${rel}`);
+				} catch {
+					continue;
+				}
+				if (entryStats.isSymbolicLink()) continue;
+				if (entryStats.isDirectory()) {
+					walkSpecial(rel);
+					continue;
+				}
+				if (!entryStats.isFile()) {
+					specialFiles.push(rel);
+				}
+			}
+		};
+		if (files.length < DIFF_MAX_FILES) walkSpecial("");
+		for (const relPath of specialFiles) {
+			if (files.length >= DIFF_MAX_FILES) {
+				truncated = true;
+				break;
+			}
+			if (files.some((file) => file.path === redaction.redact(relPath))) continue;
+			files.push({
+				path: redaction.redact(relPath),
+				status: "?",
+				added: 0,
+				removed: 0,
+				binary: false,
+				contentOmitted: "not_regular",
+			});
+		}
+		return {
+			files,
+			unifiedDiff: redaction.redact(unified),
+			truncated,
+			worktreePath,
+			root: {
+				kind,
+				path: redaction.redact(rootPath),
+				label: redaction.redact(label),
+			},
+			base: { sha: baseSha },
+			head: { sha: headSha },
+		};
+	}
+
+	async function getSessionDiff(id: string): Promise<SessionDiffResponse> {
+		const session = unitOfWork(store, (tx) => findSessionById(tx, id));
+		if (session === null) throw sessionNotFound();
+		return await buildSessionDiff(session);
+	}
+
+	async function appendDiffCard(
+		sessionId: string,
+		turnId: string,
+		paths: readonly string[],
+	): Promise<void> {
+		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (session === null) return;
+		let diff: SessionDiffResponse;
+		try {
+			diff = await buildSessionDiff(session, paths);
+		} catch (error) {
+			logLine(
+				`diff_card_failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return;
+		}
+		if (diff.files.length === 0) return;
+		const capped = capDiffSection(diff.unifiedDiff, DIFF_FILE_CAP_BYTES);
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		const entry = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) =>
+				appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId,
+					role: "system",
+					kind: "diff_card",
+					partial: false,
+					payloadJson: JSON.stringify({
+						title: `${diff.files.length} arquivos alterados`,
+						diff: capped.text,
+						truncated: diff.truncated || capped.truncated,
+					}),
+					createdAt,
+					minRev: runtime.transientRev,
+				}).entry,
+			undefined,
+		);
+		touchRuntimeRev(sessionId, entry.rev);
+		publishEntry(sessionId, entry);
+	}
+
 	function listSnapshotSessions(): readonly SessionDto[] {
 		return unitOfWork(store, (tx) => {
 			const rows = listSessionRecords(tx);
@@ -6240,6 +6901,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		grantWorktreeDiscard,
 		probeSessionLease,
 		markSessionWorktreeLost,
+		getSessionDiff,
 		recoverWorktrees,
 		reconcileWorktrees,
 		forkSession,
@@ -6465,6 +7127,18 @@ export function worktreeDiscardRoute(service: PiSessionService): RouteDefinition
 				input,
 			);
 			return jsonResponse(200, result);
+		},
+	};
+}
+
+export function diffSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "GET",
+		path: "/api/sessions/:id/diff",
+		allowedDetails: ["reason"],
+		handler: async ({ params }) => {
+			const diff = await service.getSessionDiff(params.id ?? "");
+			return jsonResponse(200, diff);
 		},
 	};
 }

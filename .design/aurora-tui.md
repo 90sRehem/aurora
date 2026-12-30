@@ -27,8 +27,7 @@ In: monorepo limpo com Turborepo e Bun; daemon local em segundo plano com HTTP +
 Out:
 - Cliente Mobile Web/PWA, exposição Tailscale Serve e Web Push — Fase 2; entra depois sobre os mesmos contratos HTTP + SSE e a mesma fila `ApprovalQueue` deste daemon.
 - Emulador de terminal PTY embutido (multiplexador estilo TUIOS/tmux) — shell e `$EDITOR` (`nvim`) seguem no terminal/Hyprland do usuário, com abertura externa em 1 tecla.
-- Bots autônomos com memória própria e agendamentos (cron) — bots pessoais seguem no Orca; não fazem parte da V1.
-- `Aurora Graph` (mapa visual de commits/sessões) e `Aurora Blueprint` (canvas visual pré-código) — escopo de conhecimento V2.
+- `Aurora Graph`, `Aurora Blueprint`, Generative UI multi-superfície (usando `TML` do `tuios` como referência declarativa para TUI + Web/Mobile) e bots autônomos com agendamentos/conectores MCP — roadmap pós-V1 sobre o mesmo daemon.
 - App Store de plugins de terceiros e editor web `code-server` — fora do escopo V1.
 - Multiusuário / multi-tenant — produto single-owner local; sem gestão de equipes ou papéis organizacionais.
 
@@ -68,8 +67,8 @@ A alternativa mais pesada — armazenar todas as entidades de produto (projetos,
 | [DaemonAndAuthority](#daemonandauthority) | Ciclo de vida do `AuroraDaemon`, SQLite com migrações e backup, `FactRegistry`, `EffectBoundary`, `AuthGrant` e `Project` | clear |
 | [PiSession](#pisession) | Sessões multi-modelo duráveis, SSE com cursor/resync, recuperação pós-crash e `ProviderExecutor` (`pi-durable` primário validado sob Bun 1.5.0 + fallback CLI) | clear |
 | [ApprovalQueue](#approvalqueue) | Fila unificada `ApprovalRequest` (permissões de ferramenta + gates + merge) com resolução atômica e stream SSE para TUI e Mobile | clear |
-| [FactoryRun](#factoryrun) | Board `Task` com faixa `Blocked` derivada, runs por estágios, fix-loop (2 rodadas → pausa `--draft`), evidências redigidas e `DeliveryReceipt` | clear |
-| [TuiShell](#tuishell) | Shell OpenTUI/React de 3 colunas 100% teclado (Esquerda: sessões/runs, Centro: chat/board/diff, Direita: aprovações/contexto), Command Bar, which-key e handoff `$EDITOR` | design |
+| [FactoryRun](#factoryrun) | Board `Task` com ciclo de vida TUIOS (`todo..done`, `holder`, `manual/pull/auto`, `verify`, circuit breaker), fix-loop (2 rodadas → pausa `--draft`), `ship` seguro por `headSha` e `delegate`/`fan` sobre `fob` | clear |
+| [TuiShell](#tuishell) | Shell OpenTUI/React (`@opentui/core` + `@opentui/react`) de 3 colunas com resize/3 estados (`Navegação` à esquerda, `Chat`/`Board` no centro, `Needs You`/`Diff`/`Limits` à direita), estados ricos/contexto de sessão e adaptador `fob` (`--lease`) para sessões em worktree isolada | clear |
 | [QuotaAndArtifacts](#quotaandartifacts) | `ProviderQuota` (cotas Claude/Codex com guarda de segredos) e `Artifact` (planos, reviews, ADRs, diffs com visualização no Centro) | spike |
 
 Order: `DaemonAndAuthority` → `ConfigAndTheme` → `PiSession` → `ApprovalQueue` → `FactoryRun` → `TuiShell` → `QuotaAndArtifacts`.
@@ -313,7 +312,7 @@ sequenceDiagram
 
 ### FactoryRun
 
-**Delivers** board Kanban `Task` (com faixa `Blocked` derivada de `awaiting_decision` sem duplicar cartões), execução por estágios `FactoryRun` com fix-loop automático limitado a 2 rodadas → pausa `awaiting_decision` com PR `--draft` e achados redigidos, e `DeliveryReceipt` com autoridade de merge presa ao `headSha`. **Status: clear.** Sustenta Key decisions 2, 3 e 5.
+**Delivers** board durável `Task` com o ciclo de vida operacional do `tuios` (`todo → plan → doing → verify → review → shipped → done`, posse única `holder` via `claim`/`release`, marcações `blocked` e `ask_first`, dispatch `manual | pull | auto` com `cap`, `verify` automático na worktree sem agente fechar `done`, auto-stage por eventos de PR e circuit breaker `pause`/`quiet`/3 falhas/`limit_reached`), integrado ao fix-loop de 2 rodadas → pausa `awaiting_decision` com PR `--draft`, `ship` seguro (`commit`/`merge`/`push`/`pr`) amarrado ao `headSha` exato e `delegate`/`fan` sobre worktrees isoladas do `fob`. **Status: clear.** Sustenta Key decisions 2, 3 e 5.
 
 | State | What should happen | Caller sees |
 |---|---|---|
@@ -431,22 +430,29 @@ sequenceDiagram
 
 ### TuiShell
 
-**Delivers** interface OpenTUI/React em Feature-Sliced Design com 3 colunas recolhíveis (Esquerda: Projetos, Sessões, Runs; Centro: Chat / Board / Diff-Artefato; Direita: fila `ApprovalQueue` + abas contextuais), navegação 100% teclado (which-key, Command Bar fuzzy, Vim, modo Foco) e handoff externo para `$EDITOR` e "Execute você mesmo". **Status: design.** Sustenta Key decisions 1, 5, 6 e 7.
+**Delivers** interface OpenTUI/React (`@opentui/core` + `@opentui/react`) em Feature-Sliced Design (`app → widgets → features → entities → shared`, sem `pages/`) conectada ao daemon local via HTTP + SSE, com **Esquerda (`Navegação`)** agrupando seções recolhíveis (`Sessões` primeiro, `Telas` com `Board`, `Projetos` abaixo) em 3 estados (`expanded` 18–42 cols → `rail` 5 cols só ícones → `hidden` 0 cols), **Centro** limpo alternando entre `Chat` e `Board`, **Direita** (`Needs You` | `Diff` | `Limits`) ajustável em 28–60 cols e recolhível, navegação 100% teclado (`<Space>` which-key, `Ctrl+P` Command Bar fuzzy, `<`/`>` resize, modo Zen/Foco), estados ricos de sessão (`working`/`silent`/`needs_input`/`done`/`idle`/`errored`/`limit_reached`/`settled` + telemetria de contexto), handoff externo para `$EDITOR` e **adaptador de worktree `fob`** (`fob get --lease --json` / `fob return --if-lease-id`, com fallback git worktree) para criar sessões isoladas desde o dia 1. **Status: clear.** Sustenta Key decisions 1, 5, 6 e 7.
 
 | State | What should happen | Caller sees |
 |---|---|---|
-| Primeira abertura sem sessões nem projetos | Abre direto no chat pronto para digitar no `cwd`; barra esquerda exibe convite discreto para registrar projeto | Tela de 3 colunas sem tela vazia de boas-vindas |
-| Reabertura normal com sessões existentes | Restaura a última sessão ativa com replay/resync SSE no centro; atualiza badges da direita | Conversa exatamente onde parou |
-| Chega `ApprovalRequest` de outra sessão ou run | Mantém foco no centro sem interromper digitação; acende contador/destaque no topo da barra direita | Badge visível na direita; 1 atalho foca a fila (`a` aprovar, `d` negar, `r` responder, `Enter` ir para sessão dona) |
-| Operador aciona modo Foco / Zen | Recolhe barra esquerda e direita mantendo apenas o Centro + linha fina de status | Área máxima para chat, board Kanban ou diff |
-| Operador alterna view do Centro (`Chat` / `Board` / `Diff-Artefato`) | Troca conteúdo central preservando estado do composer e seleção da esquerda/direita | Alternância instantânea por teclado ou Command Bar |
+| Primeira abertura sem sessões nem projetos | Abre direto no chat pronto para digitar no `cwd`; barra esquerda exibe `▾ Sessões (0)` e convite discreto em `▾ Projetos` | Tela de 3 colunas sem tela vazia de boas-vindas |
+| Reabertura normal com sessões existentes | Restaura a última sessão ativa com replay/resync SSE no centro; atualiza badges da direita e telemetria de contexto | Conversa exatamente onde parou |
+| Nova sessão criada com isolamento de worktree (`fob`) | Daemon adquire lease durável via `fob get --lease --json` (ou fallback git worktree), persiste `worktree_path`/`lease_id` na sessão e inicia no diretório isolado; ao fechar a sessão, devolve via `fob return --if-lease-id` somente se limpa (ou preserva se dirty) | Sessão aberta em worktree isolada sem conflito com outras sessões no mesmo repo |
+| Chega `ApprovalRequest` de outra sessão ou run | Mantém foco no centro sem interromper digitação; acende contador/destaque no topo da barra direita e na aba `Needs You` | Badge visível na direita; `<Space> g` abre/foca a fila (`a` aprovar, `s` sessão, `d` negar, `r` nota, `Enter` ir para sessão dona) |
+| Operador cicla barra Esquerda (`expanded → rail → hidden`) ou redimensiona (`<`/`>`) | Alterna entre lista completa (18–42c), rail de ícones (5c) e oculta (0c); resize respeita mínimo/máximo e largura mínima protegida do Centro | Transição instantânea e persistida no estado da sessão/config |
+| Operador abre aba `Diff` na barra Direita | Lista arquivos alterados e exibe diff unificado do workspace/worktree da sessão ativa ao lado do chat; `e` abre no `$EDITOR` (`nvim`) | Diff legível ao lado do chat sem perder a conversa no Centro |
+| Operador aciona modo Foco / Zen | Recolhe barra esquerda e direita mantendo apenas o Centro + linha fina de status com badge discreto de aprovações | Área máxima para chat ou board |
+| Operador seleciona `▤ Board` na navegação esquerda | Troca o Centro para a tela `Board` (pronta no shell para receber os endpoints do `FactoryRun`) mantendo `Needs You` e `Diff` acessíveis na direita | Alternância instantânea sem recarregar streams SSE |
 | Operador abre arquivo no `$EDITOR` ou dispara "Execute você mesmo" | Suspende renderização raw da TUI de forma limpa (ou copia comando para clipboard conforme escolha), executa `$EDITOR` e restaura a TUI no retorno | Terminal limpo no `nvim` e retorno intacto ao Aurora |
 | Daemon cai ou perde conexão enquanto TUI está aberta | Exibe faixa de reconexão com backoff exponencial sem apagar o que está na tela; ao reconectar faz replay/resync | Indicador de reconexão → recuperação automática |
-| Terminal estreito (< 120 colunas) | Recolhe automaticamente a barra lateral menos prioritária (ou alterna em drawer modal sob demanda) sem quebrar layout | Layout legível sem sobreposição de bordas |
+| Terminal estreito (< 120 colunas) | Recolhe automaticamente a barra esquerda para `rail` (ou `hidden` abaixo de 90 cols) preservando Centro + `Needs You` legíveis | Layout legível sem sobreposição de bordas |
 
-Alternativas consideradas: `@opentui/solid` em vez de `@opentui/react` — vence se benchmarks de renderização no OpenTUI mostrarem gargalo de FPS no streaming longo com React; manter `@opentui/react` alinha regras (`aurora/react-effects`) e modelo mental com o futuro cliente Mobile React/TanStack.
+`GET /api/sessions/:id/diff` → `200` `{ files, unifiedDiff, truncated, worktreePath }`
+`POST /api/sessions` (extensão) `{ projectId?, cwd?, worktree?: "none" | "isolated", title?, modelRef?, permissionMode? }` → `201` `{ session }`
+`PATCH /api/sessions/:id` (extensão) `{ settled?: boolean }` → `200` `{ session }`
 
-- Design: wireframe de proporções e densidade das 3 colunas em 120 cols vs 200 cols, anatomia dos cartões da fila `ApprovalQueue` na barra direita, overlay do which-key e barra superior/status bar — precisa responder aos estados de terminal estreito, badge de aprovação paralela sem sequestro de foco e alternância Chat/Board/Diff no Centro.
+Alternativas consideradas: `@opentui/solid` em vez de `@opentui/react` — descartada pelo comandante na V1 (O1) para preservar alinhamento React (`aurora/react-effects`) com o futuro cliente Mobile; `Ink` e `@mariozechner/pi-tui` descartados por flicker/limitações de layout de 3 colunas.
+
+Design aprovado: wireframe interativo v3 confirmado pelo comandante em 2026-12-30 (proporções 18–42c esquerda / flex centro / 28–60c direita, 3 estados da esquerda, `Sessões` e `Projetos` recolhíveis, `Board` na navegação esquerda e `Diff` na aba direita).
 
 ---
 
@@ -489,4 +495,5 @@ Table `artifact`; sem alterações em tabelas existentes.
 - Mapa arquitetural Onda 2 (`aurora-ex-01`, 2026-12-29) — fundamentou projeção `Blocked` derivada por `taskId`, guardas de segurança do `ProviderQuota` e regras de redação/fix-loop.
 - Arquitetura e recuperação de sessão do `pantheon-v2` (2026-11-25) — fundamentou servidor modular flat-by-aggregate em Bun + Elysia + `bun:sqlite`/Drizzle, `FactRegistry`, `EffectBoundary`, `AuthGrant`, SSE cursor/resync, delivery vinculado a `headSha` e lint `fsd-layer-imports` + `theme-tokens`.
 - Configuração e sincronização de temas do `tuios` na máquina local (2026-12-29) — fundamentou hot-reload seguro de `config.toml`, semântica de 3 estados para keybinds, `background = 'off'|'theme'|'#hex'` e sincronização com Omarchy.
-- Pacote `@opentui/core` (`0.9.17`) e documentação `@earendil-works/pi-durable` (`1.12.0`) — fundamentou suporte nativo do OpenTUI em Bun `1.5.0` (vs `--experimental-ffi` em Node 26) e o isolamento obrigatório do `pi-durable` atrás de adaptador.
+- Pacote `@opentui/core` (`0.9.17`/`0.9.19`) e documentação `@earendil-works/pi-durable` (`1.12.0`) — fundamentou suporte nativo do OpenTUI em Bun `1.5.0` (vs `--experimental-ffi` em Node 26) e o isolamento obrigatório do `pi-durable` atrás de adaptador.
+- Documentação embutida `tuios --skill` (`tasks`, `fleet`, `lead`, `inbox`, `mail`, `ship`, `tml`) e `fob` (`~/Projects/squad/packages/fob`, instalado em `~/.local/bin/fob`) — fundamentou o adaptador de pool de worktrees com leases duráveis (`fob get --lease --json`), o ciclo de vida operacional do Board (`todo..done`, `holder`, `manual/pull/auto`, `verify`, circuit breaker), estados ricos de agente (`silent`/`limit_reached`/`settled`/contexto) e `TML` como referência de Generative UI pós-V1.

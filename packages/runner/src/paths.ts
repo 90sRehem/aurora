@@ -9,6 +9,7 @@ export type AuroraPaths = {
 	readonly omarchyStateDir: string;
 	readonly omarchyConfigDir: string;
 	readonly profileDir: string;
+	readonly piAuthPath: string;
 };
 
 export type PathAuditHook = (path: string) => void;
@@ -51,6 +52,7 @@ export function resolveAuroraPaths(
 		firstSet(env.AURORA_OMARCHY_CONFIG_DIR) ?? join(xdgConfigHome, "omarchy"),
 	);
 	const profileDir = existsSync(dataDir) ? realpathSync(dataDir) : dataDir;
+	const piAuthPath = join(home, ".pi", "agent", "auth.json");
 
 	const paths: AuroraPaths = {
 		configDir,
@@ -59,6 +61,7 @@ export function resolveAuroraPaths(
 		omarchyStateDir,
 		omarchyConfigDir,
 		profileDir,
+		piAuthPath,
 	};
 	for (const path of [
 		configDir,
@@ -67,6 +70,7 @@ export function resolveAuroraPaths(
 		omarchyStateDir,
 		omarchyConfigDir,
 		profileDir,
+		piAuthPath,
 	]) {
 		auditPath(path);
 	}

@@ -10,7 +10,12 @@ import {
 	updateSessionRoute,
 } from "../features/pi-session";
 import { createRedactor } from "../shared/redaction";
-import { createRefusingExecutor } from "../shared/provider-executor";
+import {
+	createPiAuthFileStore,
+	createPiDurableExecutor,
+	type ProviderExecutor,
+	type ProviderRegistration,
+} from "../shared/provider-executor";
 import { themeOverrideMigrations } from "../entities/theme-override";
 import {
 	createConfigService,
@@ -59,73 +64,108 @@ function environmentSecrets(env: Record<string, string | undefined>): readonly s
 	return secrets;
 }
 
-export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
-	const redactor = createRedactor([context.token, ...environmentSecrets(process.env)]);
-	const logger = (line: string): void => {
-		context.logger(redactor.redact(line));
-	};
-	const authority = createAuthority({
-		store: context.store,
-		now: context.now,
-		logger,
-	});
-	const projectRepository = createProjectRepository();
-	const projectService = createRegisterProject({
-		store: context.store,
-		authority,
-		now: context.now,
-		logger,
-	});
-	const grantService = createGrantAuthority({
-		store: context.store,
-		projectRepository,
-		authority,
-		now: context.now,
-		logger,
-	});
-	const configService = createConfigService({
-		paths: context.paths,
-		now: context.now,
-		store: context.store,
-		authority,
-		logger,
-	});
-	const piSessionService = createPiSessionService({
-		store: context.store,
-		authority,
-		projectRepository,
-		executor: createRefusingExecutor(),
-		redaction: redactor,
-		now: context.now,
-		logger,
-	});
-	context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
-	configService.loadInitial();
-	configService.startWatching();
-	context.registerShutdownHook(() => {
-		configService.stop();
-	});
-	context.registerShutdownHook(async () => {
-		await piSessionService.closeExecutor(1000);
-	});
-	return {
-		routes: [
-			listProjectsRoute(projectService),
-			registerProjectRoute(projectService),
-			grantCreateRoute(grantService),
-			grantRevokeRoute(grantService),
-			getConfigRoute(configService),
-			getThemeRoute(configService),
-			updateThemeRoute(configService),
-			listSessionsRoute(piSessionService),
-			createSessionRoute(piSessionService),
-			updateSessionRoute(piSessionService),
-			sendMessageRoute(piSessionService),
-			sessionEventsRoute(piSessionService),
-		],
-		redaction: {
-			redactText: (text) => redactor.redact(text),
-			redactValue: (value) => redactor.redactValue(value),
-		},
+export type ComposeOptions = {
+	readonly registerProviders?: ProviderRegistration;
+	readonly executor?: ProviderExecutor;
+};
+
+export function createComposedPrepare(
+	composeOptions: ComposeOptions = {},
+): (context: DaemonPrepareContext) => DaemonPrepared {
+	return function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
+		const redactor = createRedactor([context.token, ...environmentSecrets(process.env)]);
+		const logger = (line: string): void => {
+			context.logger(redactor.redact(line));
+		};
+		const authority = createAuthority({
+			store: context.store,
+			now: context.now,
+			logger,
+		});
+		const projectRepository = createProjectRepository();
+		const projectService = createRegisterProject({
+			store: context.store,
+			authority,
+			now: context.now,
+			logger,
+		});
+		const grantService = createGrantAuthority({
+			store: context.store,
+			projectRepository,
+			authority,
+			now: context.now,
+			logger,
+		});
+		const configService = createConfigService({
+			paths: context.paths,
+			now: context.now,
+			store: context.store,
+			authority,
+			logger,
+		});
+		const authStore = createPiAuthFileStore({
+			path: context.paths.piAuthPath,
+			redactor,
+		});
+		authStore.preload();
+		const executor =
+			composeOptions.executor ??
+			createPiDurableExecutor({
+				profileDir: context.profileDir,
+				redactor,
+				credentials: authStore,
+				registerProviders: composeOptions.registerProviders,
+				now: context.now,
+				logger,
+			});
+		const piSessionService = createPiSessionService({
+			store: context.store,
+			authority,
+			projectRepository,
+			executor,
+			redaction: redactor,
+			now: context.now,
+			logger,
+		});
+		context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
+		configService.loadInitial();
+		configService.startWatching();
+		const readyController = new AbortController();
+		context.registerShutdownHook(() => {
+			configService.stop();
+		});
+		context.registerShutdownHook(async (deadlineMs) => {
+			readyController.abort();
+			await piSessionService.closeExecutor(Math.max(1, deadlineMs));
+		});
+		return {
+			routes: [
+				listProjectsRoute(projectService),
+				registerProjectRoute(projectService),
+				grantCreateRoute(grantService),
+				grantRevokeRoute(grantService),
+				getConfigRoute(configService),
+				getThemeRoute(configService),
+				updateThemeRoute(configService),
+				listSessionsRoute(piSessionService),
+				createSessionRoute(piSessionService),
+				updateSessionRoute(piSessionService),
+				sendMessageRoute(piSessionService),
+				sessionEventsRoute(piSessionService),
+			],
+			redaction: {
+				redactText: (text) => redactor.redact(text),
+				redactValue: (value) => redactor.redactValue(value),
+			},
+			onListening: () => {
+				void executor.ready(readyController.signal).catch((error: unknown) => {
+					logger(
+						`executor_ready_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			},
+		};
 	};
 }
+
+export const composedPrepare = createComposedPrepare();

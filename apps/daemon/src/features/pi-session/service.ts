@@ -401,6 +401,33 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 	}
 
+	async function awaitExecutorReady(): Promise<void> {
+		const controller = new AbortController();
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, 5000);
+		try {
+			await executor.ready(controller.signal);
+		} catch (error) {
+			const code =
+				typeof error === "object" && error !== null && "code" in error
+					? String((error as { code?: unknown }).code)
+					: "";
+			if (code === "executor_unavailable") {
+				throw new AppError("executor_unavailable", "The executor is unavailable.", 503);
+			}
+			throw new AppError(
+				"executor_starting",
+				timedOut ? "The executor is still starting." : "The executor is starting.",
+				503,
+			);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
 	function publish(sessionId: string, event: SsePublishedEvent): void {
 		if (event.rev !== undefined) {
 			touchRuntimeRev(sessionId, event.rev);
@@ -1378,11 +1405,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	): Promise<SendMessageResult> {
 		return withSessionLock(id, async () => {
 			const mode = input.mode ?? "send";
-			const redactedContent = redaction.redact(input.content);
 			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
 			if (existing === null) {
 				throw sessionNotFound();
 			}
+			await awaitExecutorReady();
+			let redactedContent = redaction.redact(input.content);
 			const replayEntry = unitOfWork(store, (tx) => findEntryByRequestId(tx, id, input.requestId));
 			if (replayEntry !== null) {
 				const storedText = (() => {
@@ -1457,6 +1485,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					detail: "executor_unavailable",
 				};
 			}
+			redactedContent = redaction.redact(input.content);
 			if (!preflight.ok) {
 				return commitRefused(id, input.requestId, redactedContent, preflight);
 			}

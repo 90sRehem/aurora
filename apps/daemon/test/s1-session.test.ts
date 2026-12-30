@@ -448,7 +448,7 @@ describe("S1 sessions and messages over HTTP", () => {
 				requestId: "req-refused-0001",
 				acceptedStatus: "refused",
 				currentStatus: "refused",
-				error: { code: "provider_not_configured", detail: "executor_unavailable" },
+				error: { code: "provider_not_configured", detail: expect.stringMatching(/no_credential|executor_unavailable/) },
 			});
 
 			const replay = await post(`/api/sessions/${session.session.id}/messages`, {
@@ -477,7 +477,7 @@ describe("S1 sessions and messages over HTTP", () => {
 				[1, "user", "message"],
 				[2, "system", "notice"],
 			]);
-			expect(entries[1]?.payload_json).toContain("executor_unavailable");
+			expect(entries[1]?.payload_json).toMatch(/no_credential|executor_unavailable/);
 
 			const unknown = await post("/api/sessions/ses_missing/messages", {
 				requestId: "req-missing-0001",

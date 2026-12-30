@@ -72,6 +72,7 @@ export type DaemonRedaction = {
 export type DaemonPrepared = {
 	readonly routes?: readonly RouteDefinition[];
 	readonly redaction?: DaemonRedaction;
+	readonly onListening?: () => void;
 };
 
 export type AllowedHostsOption =
@@ -463,6 +464,12 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 			startedAt: now().toISOString(),
 		});
 		published = true;
+		try {
+			prepared.onListening?.();
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger(`startup_hook_failed: ${sanitizeMessage(message)}`);
+		}
 
 		if (options.installSignalHandlers !== false) {
 			process.on("SIGTERM", signalHandler);

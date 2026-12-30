@@ -184,3 +184,18 @@ export function createRefusingExecutor(): ProviderExecutor {
 		async close() {},
 	};
 }
+
+export {
+	createPiDurableExecutor,
+	type AuroraCredentialStore,
+	type PiDurableExecutorOptions,
+	type ProviderRegistration,
+} from "./pi-durable/driver";
+export {
+	AuthFileError,
+	PiAuthFileReadOnlyStore,
+	ProviderAuthExpiredError,
+	createPiAuthFileStore,
+	type PiAuthFileStoreOptions,
+} from "./credentials/pi-auth-file";
+export { AuroraApprovalDecision, createAuroraExtension, redactToolResult } from "./pi-durable/tools";

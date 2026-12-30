@@ -64,4 +64,5 @@ export const infraPaths: readonly string[] = [
 	"app/daemon-lifecycle.ts",
 	"app/cli.ts",
 	"shared/git/index.ts",
+	"shared/executor-storage.ts",
 ];

@@ -76,6 +76,18 @@ export function collectTableSlices(
 	return result;
 }
 
+function declaredMigrationPaths(claims: readonly FactClaimLike[]): ReadonlySet<string> {
+	const paths = new Set<string>();
+	for (const claim of claims) {
+		for (const writerPath of claim.writerPaths) {
+			if (writerPath.endsWith("/migrations.ts")) {
+				paths.add(writerPath);
+			}
+		}
+	}
+	return paths;
+}
+
 export function checkFactOwnership(input: FactOwnershipInput): readonly OwnershipViolation[] {
 	const violations: OwnershipViolation[] = [];
 	const seen = new Map<string, string>();
@@ -95,7 +107,9 @@ export function checkFactOwnership(input: FactOwnershipInput): readonly Ownershi
 		}
 	}
 
-	const references = findTableReferences(input.files);
+	const references = findTableReferences(input.files, {
+		exemptMigrationPaths: declaredMigrationPaths(input.claims),
+	});
 	for (const reference of references) {
 		if (reference.table === null) {
 			continue;

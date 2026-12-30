@@ -222,6 +222,22 @@ export function findLiveSessionDefaultReadGrant(
 	return row === undefined ? null : toGrant(row);
 }
 
+export function hasAnySessionDefaultReadGrant(
+	tx: TxScope,
+	sessionId: string,
+	projectId: string,
+): boolean {
+	const row = tx.db
+		.select({ id: authGrant.id })
+		.from(authGrant)
+		.where(
+			sql`capability = 'read' AND scope = 'session' AND provenance = 'session_default' AND project_id = ${projectId} AND session_id = ${sessionId}`,
+		)
+		.limit(1)
+		.get();
+	return row !== undefined;
+}
+
 export function findLiveSessionAutoGrant(
 	tx: TxScope,
 	sessionId: string,

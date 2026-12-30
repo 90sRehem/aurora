@@ -142,19 +142,28 @@ type ModuleImport = {
 	readonly locals: readonly string[];
 	readonly unsafe: boolean;
 	readonly typeOnly: boolean;
+	readonly valueFlags: readonly boolean[];
+	readonly hasValue: boolean;
 };
 
 function parseImportClause(clause: string): {
 	names: string[];
 	locals: string[];
+	valueFlags: boolean[];
+	hasValue: boolean;
 	unsafe: boolean;
 } {
 	const trimmed = clause.trim();
 	const names: string[] = [];
 	const locals: string[] = [];
+	const valueFlags: boolean[] = [];
+	let hasValue = false;
 	let unsafe = false;
-	if (trimmed === "" || trimmed === "*" || trimmed.startsWith("*")) {
-		return { names, locals, unsafe: true };
+	if (trimmed === "") {
+		return { names, locals, valueFlags, hasValue: false, unsafe: false };
+	}
+	if (trimmed === "*" || trimmed.startsWith("*")) {
+		return { names, locals, valueFlags, hasValue: true, unsafe: true };
 	}
 	let rest = trimmed;
 	if (!rest.startsWith("{")) {
@@ -164,6 +173,8 @@ function parseImportClause(clause: string): {
 		if (defaultPart !== "") {
 			names.push("default");
 			locals.push(defaultPart);
+			valueFlags.push(true);
+			hasValue = true;
 			unsafe = true;
 		}
 		rest = braceIndex === -1 ? "" : rest.slice(braceIndex);
@@ -176,19 +187,25 @@ function parseImportClause(clause: string): {
 			if (part === "") {
 				continue;
 			}
+			const inlineType = /^type\s+/.test(part);
 			part = part.replace(/^type\s+/, "");
 			const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
 			if (match === null) {
 				unsafe = true;
+				hasValue = true;
 				continue;
 			}
 			const imported = match[1] ?? "";
 			const local = match[2] ?? imported;
 			names.push(imported);
 			locals.push(local);
+			valueFlags.push(!inlineType);
+			if (!inlineType) {
+				hasValue = true;
+			}
 		}
 	}
-	return { names, locals, unsafe };
+	return { names, locals, valueFlags, hasValue, unsafe };
 }
 
 function readModuleImports(text: string): readonly ModuleImport[] {
@@ -201,14 +218,14 @@ function readModuleImports(text: string): readonly ModuleImport[] {
 		}
 		const typeOnly = (match[2] ?? "") !== "";
 		const parsed = parseImportClause(match[3] ?? "");
-		// Inline `import { type X }` members are also type-only, but a value member in the
-		// same clause still requires the source scan.
 		imports.push({
 			specifier,
 			names: parsed.names,
 			locals: parsed.locals,
 			unsafe: parsed.unsafe,
 			typeOnly,
+			valueFlags: parsed.valueFlags.map((flag) => !typeOnly && flag),
+			hasValue: !typeOnly && parsed.hasValue,
 		});
 	}
 	for (const match of text.matchAll(/\bimport\s*["']([^"']+)["']/g)) {
@@ -218,6 +235,8 @@ function readModuleImports(text: string): readonly ModuleImport[] {
 			locals: [],
 			unsafe: true,
 			typeOnly: false,
+			valueFlags: [],
+			hasValue: true,
 		});
 	}
 	for (const match of text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']/g)) {
@@ -227,6 +246,19 @@ function readModuleImports(text: string): readonly ModuleImport[] {
 			locals: [],
 			unsafe: true,
 			typeOnly: false,
+			valueFlags: [],
+			hasValue: true,
+		});
+	}
+	for (const match of text.matchAll(/\brequire\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+		imports.push({
+			specifier: match[1] ?? "",
+			names: [],
+			locals: [],
+			unsafe: true,
+			typeOnly: false,
+			valueFlags: [],
+			hasValue: true,
 		});
 	}
 	return imports;
@@ -454,17 +486,26 @@ export function checkEffectBoundary(
 	input: EffectBoundaryInput,
 ): readonly EffectBoundaryViolation[] {
 	const violations: EffectBoundaryViolation[] = [];
+	const declaredMigrationPaths = new Set<string>();
+	for (const claim of input.claims) {
+		for (const writerPath of claim.writerPaths) {
+			if (writerPath.endsWith("/migrations.ts")) {
+				declaredMigrationPaths.add(writerPath);
+			}
+		}
+	}
 	for (const file of input.files) {
-		for (const specifier of readImportSpecifiers(file.text)) {
+		const moduleImports = readModuleImports(file.text);
+		for (const entry of moduleImports) {
 			if (
-				(specifier === "bun:sqlite" || specifier.startsWith("drizzle-orm/bun-sqlite")) &&
+				(entry.specifier === "bun:sqlite" || entry.specifier.startsWith("drizzle-orm/bun-sqlite")) &&
 				!anyPathMatches(["shared/store/index.ts"], file.path) &&
-				!/\bimport\s+type\b[^;]*\bfrom\s*["']bun:sqlite["']/.test(file.text)
+				entry.hasValue
 			) {
 				violations.push({
 					file: file.path,
 					rule: "raw-db-import",
-					detail: `"${file.path}" imports "${specifier}"; only shared/store may open SQLite.`,
+					detail: `"${file.path}" imports "${entry.specifier}"; only shared/store may open SQLite.`,
 				});
 			}
 		}
@@ -499,7 +540,6 @@ export function checkEffectBoundary(
 			}
 		}
 
-		const moduleImports = readModuleImports(file.text);
 		const masked = stripCommentsAndStrings(file.text);
 		const mintCalls = /(?<!function\s)\b(createEffectContext|createEffectPermit)\s*\(/g;
 		const casts = /\bas\s+(?:unknown\s+as\s+)?(EffectContext|EffectPermit)\b/g;
@@ -508,6 +548,9 @@ export function checkEffectBoundary(
 			for (const entry of moduleImports) {
 				for (let index = 0; index < entry.names.length; index += 1) {
 					const name = entry.names[index] ?? "";
+					if (entry.typeOnly || entry.valueFlags[index] === false) {
+						continue;
+					}
 					if (!MINT_IMPORT_NAMES.has(name)) {
 						continue;
 					}
@@ -540,7 +583,7 @@ export function checkEffectBoundary(
 		if (!isAllowedRawMutator(file.path, input)) {
 			const openLocals: Array<{ local: string; imported: string }> = [];
 			for (const entry of moduleImports) {
-				if (entry.typeOnly) {
+				if (entry.typeOnly || !entry.hasValue) {
 					continue;
 				}
 				if (entry.specifier === "bun") {
@@ -562,9 +605,12 @@ export function checkEffectBoundary(
 				if (!FS_MODULES.has(entry.specifier)) {
 					continue;
 				}
-				let bad = entry.unsafe || entry.names.length === 0;
+				let bad = entry.unsafe;
 				if (!entry.unsafe) {
 					for (let index = 0; index < entry.names.length; index += 1) {
+						if (entry.valueFlags[index] === false) {
+							continue;
+						}
 						const name = entry.names[index] ?? "";
 						if (!FS_ALLOWED_IMPORT_BINDINGS.has(name)) {
 							bad = true;
@@ -613,40 +659,17 @@ export function checkEffectBoundary(
 					});
 				}
 			}
-			if (/\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*Bun\b/.test(masked)) {
+			for (const match of masked.matchAll(/\bBun\b/g)) {
+				const index = match.index ?? 0;
+				if (/^Bun\s*\.\s*serve\b/.test(masked.slice(index))) {
+					continue;
+				}
 				violations.push({
 					file: file.path,
 					rule: "raw-mutator",
-					detail: `"${file.path}" destructures a binding from Bun outside adapterPaths and infraPaths.`,
+					detail: `"${file.path}" references Bun outside adapterPaths and infraPaths.`,
 				});
-			}
-			if (/\bBun\s*\.\s*(?:spawn|spawnSync)\s*\(/.test(masked)) {
-				violations.push({
-					file: file.path,
-					rule: "raw-mutator",
-					detail: `"${file.path}" calls Bun.spawn or Bun.spawnSync outside adapterPaths and infraPaths.`,
-				});
-			}
-			if (/\bBun\s*\.\s*\$/.test(masked)) {
-				violations.push({
-					file: file.path,
-					rule: "raw-mutator",
-					detail: `"${file.path}" uses Bun.$ outside adapterPaths and infraPaths.`,
-				});
-			}
-			if (/\bBun\s*\.\s*file\s*\([^;]{0,300}?\)\s*\.\s*writer\b/.test(masked)) {
-				violations.push({
-					file: file.path,
-					rule: "raw-mutator",
-					detail: `"${file.path}" uses Bun.file(...).writer outside adapterPaths and infraPaths.`,
-				});
-			}
-			if (/\bBun\.write\s*\(/.test(masked)) {
-				violations.push({
-					file: file.path,
-					rule: "raw-mutator",
-					detail: `"${file.path}" calls Bun.write outside adapterPaths and infraPaths.`,
-				});
+				break;
 			}
 			if (/(?:\bglobalThis\s*\.\s*fetch|\bBun\s*\.\s*fetch|(?<![.\w$])fetch)\s*\(/.test(masked)) {
 				violations.push({
@@ -658,14 +681,16 @@ export function checkEffectBoundary(
 		}
 	}
 
-	const references = findTableReferences(input.files);
+	const references = findTableReferences(input.files, {
+		exemptMigrationPaths: declaredMigrationPaths,
+	});
 	const functionCache = new Map<string, readonly FunctionSpan[]>();
 	const textCache = new Map(input.files.map((file) => [file.path, file.text]));
 	for (const reference of references) {
 		if (reference.kind !== "write" || reference.table === null) {
 			continue;
 		}
-		if (reference.file.endsWith("/migrations.ts")) {
+		if (declaredMigrationPaths.has(reference.file)) {
 			continue;
 		}
 		const text = textCache.get(reference.file) ?? "";

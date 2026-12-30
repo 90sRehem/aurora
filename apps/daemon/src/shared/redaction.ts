@@ -5,11 +5,17 @@ export type RedactionStreamResult = {
 	readonly heldBack: number;
 };
 
+export type RedactionSplitResult = {
+	readonly head: string;
+	readonly tail: string;
+};
+
 export type Redactor = {
 	addSecret(value: string): void;
 	redact(text: string): string;
 	redactValue(value: unknown): unknown;
 	redactStream(cumulativeRaw: string): RedactionStreamResult;
+	redactSplit(headRaw: string, tailRaw: string): RedactionSplitResult;
 };
 
 type PatternRule = {
@@ -98,8 +104,18 @@ export function createRedactor(initialSecrets: readonly string[] = []): Redactor
 		return output;
 	}
 
+	function longestSecretLength(): number {
+		let longest = 0;
+		for (const secret of secrets) {
+			if (secret.length > longest) {
+				longest = secret.length;
+			}
+		}
+		return longest;
+	}
+
 	function computeHoldback(raw: string): number {
-		const window = Math.min(128, raw.length);
+		const window = Math.min(Math.max(128, longestSecretLength()), raw.length);
 		const start = raw.length - window;
 		for (let index = start; index < raw.length; index += 1) {
 			const suffix = raw.slice(index);
@@ -134,11 +150,67 @@ export function createRedactor(initialSecrets: readonly string[] = []): Redactor
 		if (value !== null && typeof value === "object") {
 			const output: Record<string, unknown> = {};
 			for (const [key, entry] of Object.entries(value)) {
-				output[key] = redactValue(entry);
+				output[redact(key)] = redactValue(entry);
 			}
 			return output;
 		}
 		return value;
+	}
+
+	function redactSplit(headRaw: string, tailRaw: string): RedactionSplitResult {
+		let head = headRaw;
+		let tail = tailRaw;
+		let cutPem = false;
+		const pemStarts = [...head.matchAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g)];
+		const lastStart = pemStarts[pemStarts.length - 1];
+		if (lastStart !== undefined && lastStart.index !== undefined) {
+			const fromStart = head.slice(lastStart.index);
+			if (!PEM_TAIL_PATTERN.test(fromStart)) {
+				head = head.slice(0, lastStart.index);
+				cutPem = true;
+			}
+		}
+		if (cutPem) {
+			const endMatch = tail.match(/-----END [A-Z0-9 ]*PRIVATE KEY-----/);
+			if (endMatch !== null && endMatch.index !== undefined) {
+				tail = tail.slice(endMatch.index + endMatch[0].length);
+			} else {
+				const blank = tail.search(/\n\s*\n/);
+				tail = blank === -1 ? "" : tail.slice(blank);
+			}
+		}
+		const sorted = sortedSecrets();
+		for (let pass = 0; pass < 2; pass += 1) {
+			let changed = false;
+			for (const secret of sorted) {
+				const maxHead = Math.min(secret.length - 1, head.length);
+				for (let length = maxHead; length > 0; length -= 1) {
+					if (secret.startsWith(head.slice(head.length - length))) {
+						head = head.slice(0, head.length - length);
+						changed = true;
+						break;
+					}
+				}
+				const maxTail = Math.min(secret.length - 1, tail.length);
+				for (let length = maxTail; length > 0; length -= 1) {
+					if (secret.endsWith(tail.slice(0, length))) {
+						tail = tail.slice(length);
+						changed = true;
+						break;
+					}
+				}
+			}
+			if (!changed) {
+				break;
+			}
+		}
+		head = redact(head);
+		tail = redact(tail);
+		// Trim the fragments next to the cut back to a delimiter so an open-ended token
+		// (sk-..., github_pat_..., xox..., or a PEM body) cannot leak in part.
+		head = head.replace(/[A-Za-z0-9_+/=-]+$/, "");
+		tail = tail.replace(/^[A-Za-z0-9_+/=-]+/, "");
+		return { head, tail };
 	}
 
 	return {
@@ -150,6 +222,7 @@ export function createRedactor(initialSecrets: readonly string[] = []): Redactor
 		redact,
 		redactValue,
 		redactStream,
+		redactSplit,
 	};
 }
 

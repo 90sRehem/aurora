@@ -240,9 +240,15 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 			await markDeliveryFailed(approval, attempts, owner);
 		})();
 		deliveries.add(promise);
-		void promise.finally(() => {
-			deliveries.delete(promise);
-		});
+		void promise
+			.catch((error: unknown) => {
+				logLine(
+					`approval_delivery_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			})
+			.finally(() => {
+				deliveries.delete(promise);
+			});
 	}
 
 	function listApprovals(status: "pending" | "all"): ApprovalListResponse {
@@ -377,16 +383,27 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 							422,
 						);
 					}
-					const grant = authority.mintSessionGrant(tx, {
+					const boundGrant = authority.mintSessionGrant(tx, {
 						projectId,
-						sessionId: grantScope === "always" ? null : current.sourceId,
+						sessionId: current.sourceId,
 						capability,
-						scope: grantScope,
+						scope: "once",
 						provenance: "approval",
-						boundApprovalId: grantScope === "once" ? current.id : null,
-						boundTarget: grantScope === "once" ? target : null,
+						boundApprovalId: current.id,
+						boundTarget: target,
 					});
-					grantId = grant.id;
+					grantId = boundGrant.id;
+					if (grantScope !== "once") {
+						authority.mintSessionGrant(tx, {
+							projectId,
+							sessionId: grantScope === "always" ? null : current.sourceId,
+							capability,
+							scope: grantScope,
+							provenance: "approval",
+							boundApprovalId: null,
+							boundTarget: null,
+						});
+					}
 				}
 				const rev = nextApprovalRev(tx);
 				const nextStatus =

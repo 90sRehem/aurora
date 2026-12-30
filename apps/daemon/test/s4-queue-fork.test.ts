@@ -7,6 +7,7 @@ import { startDaemon } from "../src/app/daemon-lifecycle";
 import { createAuthority, type Authority } from "../src/entities/authority";
 import { createProjectRepository } from "../src/entities/project";
 import {
+	appendSessionEntry as appendEntry,
 	findSessionById,
 	findTurnById,
 	insertSession,
@@ -382,6 +383,125 @@ describe("S4 queue, steer and model patching", () => {
 			expect(JSON.parse(notice?.payloadJson ?? "{}")).toMatchObject({
 				text: "This steer was not sent.",
 			});
+		} finally {
+			world.store.sqlite.close();
+		}
+	});
+
+	test("a confirmed settle without its own final entry interrupts the turn and its queued successors", async () => {
+		const world = openWorld();
+		try {
+			const session = makeSession(world.store, world.authority);
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-empty-final-1",
+				content: "first",
+			});
+			await waitFor(() => world.executor.startInputs.length === 1);
+			const second = await world.service.sendMessage(session.id, {
+				requestId: "req-empty-final-2",
+				content: "second",
+			});
+			const third = await world.service.sendMessage(session.id, {
+				requestId: "req-empty-final-3",
+				content: "third",
+			});
+			world.executor.sinks[0]?.settled(first.receipt.turnId, { kind: "confirmed" });
+			const turns = unitOfWork(world.store, (tx) => listTurns(tx, session.id));
+			expect(turns.map((turn) => turn.status)).toEqual([
+				"interrupted",
+				"interrupted",
+				"interrupted",
+			]);
+			expect(turns.map((turn) => turn.errorReason)).toEqual([
+				"provider_failed",
+				"provider_failed",
+				"provider_failed",
+			]);
+			expect(second.receipt.acceptedStatus).toBe("queued");
+			expect(third.receipt.acceptedStatus).toBe("queued");
+			expect(world.executor.startInputs.length).toBe(1);
+			const fourth = await world.service.sendMessage(session.id, {
+				requestId: "req-empty-final-4",
+				content: "fourth",
+			});
+			expect(fourth.receipt.acceptedStatus).toBe("running");
+			await waitFor(() => world.executor.startInputs.length === 2);
+		} finally {
+			world.store.sqlite.close();
+		}
+	});
+
+	test("a confirmed settle requires its own final entry, not an earlier assistant message", async () => {
+		const world = openWorld();
+		try {
+			const session = makeSession(world.store, world.authority);
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-own-final-1",
+				content: "first",
+			});
+			await waitFor(() => world.executor.startInputs.length === 1);
+			const sink = world.executor.sinks[0];
+			sink?.entry(first.receipt.turnId, {
+				executorEntryId: "900",
+				parts: [{ role: "assistant", kind: "message", payload: { text: "earlier text" } }],
+			});
+			sink?.settled(first.receipt.turnId, { kind: "confirmed" });
+			const turn = unitOfWork(world.store, (tx) => findTurnById(tx, first.receipt.turnId));
+			expect(turn?.status).toBe("interrupted");
+			expect(turn?.errorReason).toBe("provider_failed");
+		} finally {
+			world.store.sqlite.close();
+		}
+	});
+
+	test("sendMessage promotes a stale queued turn when no turn is active", async () => {
+		const world = openWorld();
+		try {
+			const session = makeSession(world.store, world.authority);
+			const createdAt = new Date().toISOString();
+			world.authority.run(
+				"session.message",
+				{ origin: "operator", projectId: null, sessionId: session.id },
+				(ctx, tx) => {
+					insertTurn(ctx, tx, {
+						id: "trn_stale_queued",
+						sessionId: session.id,
+						status: "queued",
+						modelRef: "faux/faux-1",
+						thinkingLevel: "high",
+						providerCalls: 0,
+						errorReason: null,
+						executorGeneration: null,
+						executorRef: "conv_scripted_1",
+						usageJson: null,
+						rev: 0,
+						createdAt,
+						startedAt: null,
+						finishedAt: null,
+					});
+					appendEntry(ctx, tx, {
+						sessionId: session.id,
+						turnId: "trn_stale_queued",
+						role: "user",
+						kind: "message",
+						partial: false,
+						payloadJson: JSON.stringify({ text: "stale" }),
+						execKey: "exe_stale_queued",
+						requestId: "req-stale-queued",
+						createdAt,
+						minRev: 0,
+					});
+				},
+				undefined,
+			);
+			const sent = await world.service.sendMessage(session.id, {
+				requestId: "req-after-stale",
+				content: "new",
+			});
+			expect(sent.receipt.acceptedStatus).toBe("queued");
+			await waitFor(() => world.executor.startInputs.length === 1);
+			expect(world.executor.startInputs[0]?.turnId).toBe("trn_stale_queued");
+			expect(world.executor.startInputs[0]?.content).toBe("stale");
 		} finally {
 			world.store.sqlite.close();
 		}

@@ -23,7 +23,7 @@ import {
 import { createRedactor } from "../src/shared/redaction";
 import { sanitizedGitEnv } from "../src/shared/git";
 import { openStore, runMigrations, unitOfWork, type Store } from "../src/shared/store";
-import { testRoot, waitFor } from "./support";
+import { isPidAlive, testRoot, waitFor } from "./support";
 
 function makeRepo(name: string): string {
 	const path = join(testRoot(), `${name}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -376,6 +376,158 @@ describe("S7 shell runner", () => {
 		}
 	}, 10000);
 
+	test("abort and timeout kill the whole process group including a TERM-ignoring descendant", async () => {
+		const world = shellWorld();
+		const cleanupPids: number[] = [];
+		try {
+			const runner = createShellRunner({
+				resolveProject: world.resolveProject,
+				timeoutMs: 5000,
+				killGraceMs: 100,
+			});
+			const pidFile = join(testRoot(), "s7-term-ignore.pid");
+			const argv = [
+				"sh",
+				"-lc",
+				`(trap "" TERM; exec sleep 613 >/dev/null 2>&1) & echo $! > ${pidFile}; wait`,
+			];
+			const approvalId = "apr_s7_term_ignore";
+			world.mintGrant(argv, approvalId);
+			const controller = new AbortController();
+			const running = world.authority.runExternal(
+				"shell.exec",
+				{
+					origin: "session",
+					projectId: world.projectId,
+					sessionId: "ses_shell",
+					argv,
+					approvalId,
+				},
+				async (permit) => runner.run(permit, argv, controller.signal),
+			);
+			await waitFor(() => existsSync(pidFile), 2000, 10);
+			const childPid = Number(readFileSync(pidFile, "utf8").trim());
+			cleanupPids.push(childPid);
+			controller.abort();
+			await expect(running).rejects.toMatchObject({ code: "aborted" });
+			await waitFor(() => !isPidAlive(childPid), 2000, 20);
+
+			const timeoutPidFile = join(testRoot(), "s7-timeout-term-ignore.pid");
+			const timeoutArgv = [
+				"sh",
+				"-lc",
+				`(trap "" TERM; exec sleep 614 >/dev/null 2>&1) & echo $! > ${timeoutPidFile}; wait`,
+			];
+			const timeoutApproval = "apr_s7_timeout_term_ignore";
+			world.mintGrant(timeoutArgv, timeoutApproval);
+			const timeoutRunner = createShellRunner({
+				resolveProject: world.resolveProject,
+				timeoutMs: 150,
+				killGraceMs: 100,
+			});
+			await expect(
+				world.authority.runExternal(
+					"shell.exec",
+					{
+						origin: "session",
+						projectId: world.projectId,
+						sessionId: "ses_shell",
+						argv: timeoutArgv,
+						approvalId: timeoutApproval,
+					},
+					async (permit) => timeoutRunner.run(permit, timeoutArgv),
+				),
+			).rejects.toBeInstanceOf(EffectIndeterminate);
+			await waitFor(() => existsSync(timeoutPidFile), 1000, 10);
+			const timeoutPid = Number(readFileSync(timeoutPidFile, "utf8").trim());
+			cleanupPids.push(timeoutPid);
+			await waitFor(() => !isPidAlive(timeoutPid), 2000, 20);
+		} finally {
+			for (const pid of cleanupPids) {
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {
+					// Already gone.
+				}
+			}
+			world.store.sqlite.close();
+		}
+	}, 10000);
+
+	test("bounds shell output memory and never leaks tokens at the cut", async () => {
+		const world = shellWorld();
+		try {
+			const yesRunner = createShellRunner({
+				resolveProject: world.resolveProject,
+				timeoutMs: 400,
+				killGraceMs: 100,
+			});
+			const yesArgv = ["yes"];
+			const yesApproval = "apr_s7_yes";
+			world.mintGrant(yesArgv, yesApproval);
+			const before = process.memoryUsage().rss;
+			await expect(
+				world.authority.runExternal(
+					"shell.exec",
+					{
+						origin: "session",
+						projectId: world.projectId,
+						sessionId: "ses_shell",
+						argv: yesArgv,
+						approvalId: yesApproval,
+					},
+					async (permit) => yesRunner.run(permit, yesArgv),
+				),
+			).rejects.toBeInstanceOf(EffectIndeterminate);
+			const growth = process.memoryUsage().rss - before;
+			expect(growth).toBeLessThan(64 * 1024 * 1024);
+
+			const canary = "CANARY_SPLIT_SECRET_12345";
+			const redactor = createRedactor([canary]);
+			const command = [
+				"printf 'A%.0s' {1..499}",
+				"printf '\\n'",
+				"printf 'sk-'",
+				"printf 'Q%.0s' {1..40}",
+				"printf '\\n'",
+				"printf 'C%.0s' {1..470}",
+				`printf '${canary}'`,
+				"printf 'D%.0s' {1..500}",
+				"printf '\\n'",
+			].join("; ");
+			const cutArgv = ["bash", "-lc", command];
+			const cutApproval = "apr_s7_cut";
+			world.mintGrant(cutArgv, cutApproval);
+			const cutRunner = createShellRunner({
+				resolveProject: world.resolveProject,
+				redactor,
+				maxOutputBytes: 512,
+				timeoutMs: 5000,
+			});
+			const result = await world.authority.runExternal(
+				"shell.exec",
+				{
+					origin: "session",
+					projectId: world.projectId,
+					sessionId: "ses_shell",
+					argv: cutArgv,
+					approvalId: cutApproval,
+				},
+				async (permit) => cutRunner.run(permit, cutArgv),
+			);
+			const output = result.stdout + result.stderr;
+			expect(Buffer.byteLength(output, "utf8")).toBeLessThanOrEqual(512);
+			expect(output).toContain("truncated");
+			expect(output).not.toContain(canary);
+			expect(output).not.toContain("CANARY_SPLIT");
+			expect(output).not.toContain("SECRET_12345");
+			expect(output).not.toContain("sk-");
+			expect(output).not.toContain("QQQQ");
+		} finally {
+			world.store.sqlite.close();
+		}
+	}, 10000);
+
 	test("phase 1 requires the exact bound once grant for shell.exec", async () => {
 		const world = shellWorld();
 		try {
@@ -590,6 +742,199 @@ describe("S7 bash tool approval flow", () => {
 			abort.abort();
 			daemon.requestStop(true);
 			await daemon.whenStopped;
+		}
+	}, 10000);
+});
+
+async function startBashDaemon(name: string, commands: readonly string[]) {
+	const paths = resolveAuroraPaths({
+		...process.env,
+		AURORA_DATA_DIR: join(testRoot(), `${name}-data-${Math.random().toString(16).slice(2)}`),
+	});
+	mkdirSync(join(paths.piAuthPath, ".."), { recursive: true, mode: 0o700 });
+	chmodSync(join(paths.piAuthPath, ".."), 0o700);
+	writeFileSync(
+		paths.piAuthPath,
+		JSON.stringify({ faux: { type: "api_key", key: "CANARY_FAKE_KEY_123456" } }),
+		{ mode: 0o600 },
+	);
+	const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+	faux.setResponses(
+		commands.map((command) => () =>
+			fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" }),
+		),
+	);
+	const daemon = startDaemon({
+		paths,
+		port: 0,
+		installSignalHandlers: false,
+		migrations: composedMigrations(),
+		recoveryHooks: composedRecoveryHooks(),
+		prepare: createComposedPrepare({
+			registerProviders: (models) => {
+				models.setProvider(faux.provider);
+			},
+		}),
+	});
+	const headers = { authorization: `Bearer ${daemon.token}`, "content-type": "application/json" };
+	const post = (path: string, body: unknown) =>
+		fetch(`http://127.0.0.1:${daemon.port}${path}`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+		});
+	const repo = makeRepo(name);
+	const project = (await (
+		await post("/api/projects", { name, rootPath: repo })
+	).json()) as { project: { id: string } };
+	const session = (await (
+		await post("/api/sessions", { projectId: project.project.id, modelRef: "faux/faux-1" })
+	).json()) as { session: { id: string } };
+	return {
+		daemon,
+		headers,
+		post,
+		port: daemon.port,
+		repo,
+		sessionId: session.session.id,
+	};
+}
+
+async function nextPendingApproval(port: number, headers: Record<string, string>) {
+	const response = await fetch(`http://127.0.0.1:${port}/api/approvals`, { headers });
+	const body = (await response.json()) as { approvals: Array<{ id: string }> };
+	return body.approvals[0];
+}
+
+describe("S7 bash child lifecycle", () => {
+	test("abort and close terminate the running shell process group", async () => {
+		const world = await startBashDaemon("s7-abort-close", [
+			"sleep 621 & echo $! > abort-child.pid; wait",
+			"sleep 622 & echo $! > close-child.pid; wait",
+		]);
+		try {
+			const first = await world.post(`/api/sessions/${world.sessionId}/messages`, {
+				requestId: "req-s7-abort-child-1",
+				content: "run aborting command",
+			});
+			expect(first.status).toBe(202);
+			const firstApproval = await waitFor(
+				() => nextPendingApproval(world.port, world.headers),
+				5000,
+				20,
+			);
+			expect(
+				(
+					await world.post(`/api/approvals/${firstApproval?.id ?? ""}/resolve`, {
+						action: "approve",
+					})
+				).status,
+			).toBe(200);
+			await waitFor(() => existsSync(join(world.repo, "abort-child.pid")), 5000, 10);
+			const abortPid = Number(readFileSync(join(world.repo, "abort-child.pid"), "utf8").trim());
+			expect((await world.post(`/api/sessions/${world.sessionId}/abort`, {})).status).toBe(200);
+			await waitFor(() => !isPidAlive(abortPid), 3000, 20);
+
+			const second = await world.post(`/api/sessions/${world.sessionId}/messages`, {
+				requestId: "req-s7-close-child-2",
+				content: "run closing command",
+			});
+			expect(second.status).toBe(202);
+			const secondApproval = await waitFor(
+				() => nextPendingApproval(world.port, world.headers),
+				5000,
+				20,
+			);
+			expect(
+				(
+					await world.post(`/api/approvals/${secondApproval?.id ?? ""}/resolve`, {
+						action: "approve",
+					})
+				).status,
+			).toBe(200);
+			await waitFor(() => existsSync(join(world.repo, "close-child.pid")), 5000, 10);
+			const closePid = Number(readFileSync(join(world.repo, "close-child.pid"), "utf8").trim());
+			expect((await world.post(`/api/sessions/${world.sessionId}/close`, {})).status).toBe(200);
+			await waitFor(() => !isPidAlive(closePid), 3000, 20);
+		} finally {
+			world.daemon.requestStop(true);
+			await world.daemon.whenStopped;
+		}
+	}, 10000);
+
+	test("daemon stop terminates the running shell process group before resolving", async () => {
+		const world = await startBashDaemon("s7-stop-child", [
+			"sleep 623 & echo $! > stop-child.pid; wait",
+		]);
+		try {
+			const send = await world.post(`/api/sessions/${world.sessionId}/messages`, {
+				requestId: "req-s7-stop-child-1",
+				content: "run stop command",
+			});
+			expect(send.status).toBe(202);
+			const approval = await waitFor(
+				() => nextPendingApproval(world.port, world.headers),
+				5000,
+				20,
+			);
+			expect(
+				(
+					await world.post(`/api/approvals/${approval?.id ?? ""}/resolve`, {
+						action: "approve",
+					})
+				).status,
+			).toBe(200);
+			await waitFor(() => existsSync(join(world.repo, "stop-child.pid")), 5000, 10);
+			const childPid = Number(readFileSync(join(world.repo, "stop-child.pid"), "utf8").trim());
+			world.daemon.requestStop(true);
+			await world.daemon.whenStopped;
+			await waitFor(() => !isPidAlive(childPid), 2000, 20);
+		} finally {
+			if (!world.daemon.stopping) {
+				world.daemon.requestStop(true);
+				await world.daemon.whenStopped;
+			}
+		}
+	}, 10000);
+
+	test("an approved bash printing auth.json and an sk- token is redacted everywhere", async () => {
+		const world = await startBashDaemon("s7-redact-auth", [
+			"cat \"$HOME/.pi/agent/auth.json\"; printf 'sk-%s' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+		]);
+		try {
+			const send = await world.post(`/api/sessions/${world.sessionId}/messages`, {
+				requestId: "req-s7-redact-1",
+				content: "print auth",
+			});
+			expect(send.status).toBe(202);
+			const approval = await waitFor(
+				() => nextPendingApproval(world.port, world.headers),
+				5000,
+				20,
+			);
+			expect(
+				(
+					await world.post(`/api/approvals/${approval?.id ?? ""}/resolve`, {
+						action: "approve",
+					})
+				).status,
+			).toBe(200);
+			await waitFor(() => {
+				const rows = world.daemon.store.sqlite
+					.query("SELECT payload_json FROM session_entry WHERE session_id = ? ORDER BY seq;")
+					.all(world.sessionId) as Array<{ payload_json: string }>;
+				return rows.some((row) => row.payload_json.includes("exitCode: 0"));
+			}, 5000, 20);
+			const rows = world.daemon.store.sqlite
+				.query("SELECT payload_json FROM session_entry WHERE session_id = ? ORDER BY seq;")
+				.all(world.sessionId) as Array<{ payload_json: string }>;
+			const stored = rows.map((row) => row.payload_json).join("\n");
+			expect(stored).toContain("[redacted:aurora]");
+			expect(stored).not.toContain("CANARY_FAKE_KEY_123456");
+			expect(stored).not.toContain("sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+		} finally {
+			world.daemon.requestStop(true);
+			await world.daemon.whenStopped;
 		}
 	}, 10000);
 });

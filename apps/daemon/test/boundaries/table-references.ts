@@ -111,7 +111,14 @@ export function indexTableVariables(files: readonly SourceFile[]): ReadonlyMap<s
 	return variables;
 }
 
-export function findTableReferences(files: readonly SourceFile[]): readonly TableReference[] {
+export type FindTableReferencesOptions = {
+	readonly exemptMigrationPaths?: ReadonlySet<string>;
+};
+
+export function findTableReferences(
+	files: readonly SourceFile[],
+	options: FindTableReferencesOptions = {},
+): readonly TableReference[] {
 	const variables = indexTableVariables(files);
 	const references: TableReference[] = [];
 
@@ -137,7 +144,7 @@ export function findTableReferences(files: readonly SourceFile[]): readonly Tabl
 	}
 
 	for (const file of files) {
-		if (file.path.endsWith("/migrations.ts")) {
+		if (options.exemptMigrationPaths?.has(file.path) === true) {
 			continue;
 		}
 		for (const match of file.text.matchAll(TABLE_DECLARATION)) {

@@ -19,6 +19,7 @@ import {
 	findGrantById,
 	findLiveSessionAutoGrant,
 	findLiveSessionDefaultReadGrant,
+	hasAnySessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
@@ -53,6 +54,7 @@ export {
 	findGrantById,
 	findLiveSessionAutoGrant,
 	findLiveSessionDefaultReadGrant,
+	hasAnySessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
@@ -128,6 +130,7 @@ export type Authority = {
 	revokeSessionAutoGrants(tx: TxScope, sessionId: string): number;
 	findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null;
 	findSessionDefaultReadGrant(tx: TxScope, sessionId: string, projectId: string): AuthGrant | null;
+	hasSessionDefaultReadGrant(tx: TxScope, sessionId: string, projectId: string): boolean;
 	findSessionAutoGrant(tx: TxScope, sessionId: string, capability: GrantCapability): AuthGrant | null;
 	mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant;
 	grants: AuthorityGrantsFacade;
@@ -141,6 +144,7 @@ export type AuthorityOptions = {
 	readonly mergeAuthority?: MergeAuthority;
 	readonly executorIsolation?: ExecutorIsolation;
 	readonly effectEligibility?: EffectEligibility;
+	readonly isSessionOpen?: (tx: TxScope, sessionId: string) => boolean;
 	readonly isStopping?: () => boolean;
 	readonly logger?: (line: string) => void;
 };
@@ -148,6 +152,7 @@ export type AuthorityOptions = {
 export function createAuthority(options: AuthorityOptions): Authority {
 	const now = options.now ?? (() => new Date());
 	const newOperationId = options.newOperationId ?? defaultNewOperationId;
+	const isSessionOpen = options.isSessionOpen;
 	const boundary = createEffectBoundary({
 		store: options.store,
 		now,
@@ -210,6 +215,13 @@ export function createAuthority(options: AuthorityOptions): Authority {
 				400,
 			);
 		}
+		if (
+			input.sessionId !== null &&
+			isSessionOpen !== undefined &&
+			!isSessionOpen(tx, input.sessionId)
+		) {
+			throw new AppError("session_not_open", "The session is not open.", 409);
+		}
 		const provenance = input.provenance ?? "session_default";
 		const boundApprovalId = input.boundApprovalId ?? null;
 		const boundTarget = input.boundTarget ?? null;
@@ -259,6 +271,8 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		findEffectiveGrant: (tx, query) => findEffectiveGrant(tx, query),
 		findSessionDefaultReadGrant: (tx, sessionId, projectId) =>
 			findLiveSessionDefaultReadGrant(tx, sessionId, projectId),
+		hasSessionDefaultReadGrant: (tx, sessionId, projectId) =>
+			hasAnySessionDefaultReadGrant(tx, sessionId, projectId),
 		findSessionAutoGrant: (tx, sessionId, capability) =>
 			findLiveSessionAutoGrant(tx, sessionId, capability),
 		mintSessionGrant,

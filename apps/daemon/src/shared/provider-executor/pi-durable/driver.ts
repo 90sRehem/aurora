@@ -243,36 +243,42 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 		}
 	}
 
-	async function runScrub(): Promise<void> {
-			const { dbPath } = prepareExecutorDirectory(profileDir);
-			models.clearProviders();
-			await options.credentials.preloadSecrets?.();
-			const storage = await openNodeSqliteStorage(dbPath, { prefix: "pi_" });
-			restrictExecutorFileMode(dbPath);
-				extension = createAuroraExtension({
-				redactor,
-				tools: options.tools,
-				toolRuntime: options.toolRuntime?.() ?? null,
-				toolHooks: options.toolHooks,
-				onRunEnd: (conversationId, end, api, hookContext) =>
-					handleRunEnd(conversationId, end, api, hookContext),
-			});
-			const localRegistry = createRegistry();
-			localRegistry.install(extension);
-			const opened = await Harness.open(
-				storage,
-				{
-					models: () => models,
-					registry: localRegistry,
-					settings: {
-						afterFailedRun: "withdraw",
-						retry: { maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
-					},
-					onReport: handleReport,
+	async function runScrub(guard: { cancelled: boolean }): Promise<void> {
+		const { dbPath } = prepareExecutorDirectory(profileDir);
+		models.clearProviders();
+		await options.credentials.preloadSecrets?.();
+		if (guard.cancelled || shuttingDown) {
+			return;
+		}
+		const storage = await openNodeSqliteStorage(dbPath, { prefix: "pi_" });
+		restrictExecutorFileMode(dbPath);
+		const localExtension = createAuroraExtension({
+			redactor,
+			tools: options.tools,
+			toolRuntime: options.toolRuntime?.() ?? null,
+			toolHooks: options.toolHooks,
+			onRunEnd: (conversationId, end, api, hookContext) =>
+				handleRunEnd(conversationId, end, api, hookContext),
+		});
+		const localRegistry = createRegistry();
+		localRegistry.install(localExtension);
+		const opened = await Harness.open(
+			storage,
+			{
+				models: () => models,
+				registry: localRegistry,
+				settings: {
+					afterFailedRun: "withdraw",
+					retry: { maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
 				},
-				context,
-			);
-			harness = opened;
+				onReport: handleReport,
+			},
+			context,
+		);
+		if (guard.cancelled || shuttingDown) {
+			await opened.close(context).catch(() => undefined);
+			return;
+		}
 			const inspection = await opened.inspect(context);
 			const conversationIds = new Set<number>();
 			for (const task of inspection.tasks) {
@@ -298,6 +304,12 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			if (options.reconcileBeforeProviders !== undefined) {
 				await options.reconcileBeforeProviders();
 			}
+			if (guard.cancelled || shuttingDown) {
+				await opened.close(context).catch(() => undefined);
+				return;
+			}
+			extension = localExtension;
+			harness = opened;
 			currentProviderRegistration(models);
 			generationCounter += 1;
 			currentGeneration = `${instanceId}:${generationCounter}`;
@@ -305,12 +317,14 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 	}
 
 	async function openAndScrub(): Promise<void> {
+		const guard = { cancelled: false };
 		try {
-			await withBudget(runScrub());
+			await withBudget(runScrub(guard));
 		} catch (error) {
+			guard.cancelled = true;
 			status = "unavailable";
 			harness = null;
-				if (error instanceof Error && "code" in error && (error as { code?: unknown }).code === "executor_unavailable") {
+			if (error instanceof Error && "code" in error && (error as { code?: unknown }).code === "executor_unavailable") {
 				throw error;
 			}
 			throw errorWithCode(
@@ -1024,15 +1038,26 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			return entries;
 		},
 		async close(deadlineMs: number): Promise<void> {
-			void deadlineMs;
 			shuttingDown = true;
 			status = "closed";
 			clearActiveTurnsForLoss();
 			const current = harness;
 			harness = null;
-				models.clearProviders();
+			models.clearProviders();
 			if (current !== null) {
-				await current.close(context);
+				let timer: ReturnType<typeof setTimeout> | null = null;
+				try {
+					await Promise.race([
+						current.close(context),
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, Math.max(1, deadlineMs));
+						}),
+					]);
+				} finally {
+					if (timer !== null) {
+						clearTimeout(timer);
+					}
+				}
 			}
 		},
 	};

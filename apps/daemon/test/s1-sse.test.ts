@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { connect } from "node:net";
 import { createRedactor } from "../src/shared/redaction";
 import { createSseHub } from "../src/shared/sse";
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function readWithTimeout<T>(promise: Promise<T>, timeoutMs = 1000): Promise<T> {
 	return Promise.race([
@@ -130,5 +135,92 @@ describe("S1 SSE hub limits and demand", () => {
 		await response.body?.cancel();
 		expect(hub.subscriberCount(key)).toBe(0);
 		expect(hub.streamCount).toBe(0);
+	});
+
+	test("overflow plus drain and double close release a stream slot exactly once", async () => {
+		const hub = createSseHub({
+			redactor: createRedactor(),
+			maxStreams: 4,
+			maxPerKey: 4,
+			maxEvents: 2,
+		});
+		const healthyA = hub.acquire("session:a");
+		const healthyB = hub.acquire("session:b");
+		const slow = hub.acquire("session:slow");
+		const unsubscribe = hub.subscribe("session:slow", (event) => {
+			slow.enqueuePublished(event);
+		});
+		slow.setUnsubscribe(unsubscribe);
+		for (let index = 0; index < 4; index += 1) {
+			slow.enqueuePublished({ event: "entry", data: { seq: index }, rev: index + 1 });
+		}
+		expect(hub.streamCount).toBe(2);
+		const response = slow.createResponse();
+		const reader = (response.body as unknown as { getReader(): ReaderLike }).getReader();
+		const text = await readText(reader);
+		expect(text).toContain('"code":"stream_overflow"');
+		await readWithTimeout(reader.read());
+		await reader.cancel();
+		slow.cancel();
+		slow.close();
+		expect(hub.streamCount).toBe(2);
+		const third = hub.acquire("session:c");
+		const fourth = hub.acquire("session:d");
+		expect(hub.streamCount).toBe(4);
+		expect(() => hub.acquire("session:e")).toThrow("Too many event streams");
+		third.cancel();
+		third.cancel();
+		third.close();
+		expect(hub.streamCount).toBe(3);
+		healthyA.cancel();
+		healthyB.cancel();
+		fourth.cancel();
+		expect(hub.streamCount).toBe(0);
+	});
+
+	test("a slow raw TCP consumer hits the byte cap and overflow closes its stream", async () => {
+		const hub = createSseHub({
+			redactor: createRedactor(),
+			maxEvents: 1000,
+			maxBytes: 1024 * 1024,
+			heartbeatMs: 0,
+		});
+		const key = "session:ses_slow_tcp";
+		const channel = hub.acquire(key);
+		const unsubscribe = hub.subscribe(key, (event) => {
+			channel.enqueuePublished(event);
+		});
+		channel.setUnsubscribe(unsubscribe);
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				return channel.createResponse();
+			},
+		});
+		const socket = connect({ host: "127.0.0.1", port: server.port as number }, () => {
+			socket.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+		});
+		socket.on("error", () => {});
+		try {
+			await sleep(50);
+			const before = process.memoryUsage().rss;
+			const payload = "x".repeat(2000);
+			for (let index = 0; index < 5000; index += 1) {
+				hub.publish(key, {
+					event: "entry",
+					data: { seq: index, text: payload },
+					rev: index + 1,
+				});
+			}
+			await sleep(100);
+			expect(hub.streamCount).toBe(0);
+			const growth = process.memoryUsage().rss - before;
+			expect(growth).toBeLessThan(16 * 1024 * 1024);
+		} finally {
+			socket.destroy();
+			server.stop(true);
+			hub.closeAll();
+		}
 	});
 });

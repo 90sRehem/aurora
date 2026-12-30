@@ -27,12 +27,14 @@ export type ShellRunnerOptions = {
 
 export type ShellRunner = {
 	run(permit: EffectPermit, argv: readonly string[], signal?: AbortSignal): Promise<ShellRunResult>;
+	terminateAll(graceMs?: number): Promise<void>;
 };
 
 const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_KILL_GRACE_MS = 2000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const TRUNCATION_MARKER = "\n[... truncated ...]\n";
+const GROUP_POLL_MS = 10;
 
 function rootIdentityOf(stats: { readonly ino: bigint; readonly birthtimeNs: bigint }): string {
 	return stats.birthtimeNs === 0n ? String(stats.ino) : `${stats.ino}:${stats.birthtimeNs}`;
@@ -75,6 +77,10 @@ function sanitizedEnv(): Record<string, string> {
 		}
 	}
 	return env;
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function capHeadTail(text: string, maxBytes: number): string {
@@ -135,11 +141,137 @@ function capOutput(
 	};
 }
 
+class BoundedStreamBuffer {
+	readonly #headLimit: number;
+	readonly #tailLimit: number;
+	readonly #headChunks: Buffer[] = [];
+	readonly #tailChunks: Buffer[] = [];
+	#headBytes = 0;
+	#tailBytes = 0;
+	#totalBytes = 0;
+	#bytesSinceGc = 0;
+
+	constructor(limitBytes: number) {
+		this.#headLimit = Math.max(1, limitBytes);
+		this.#tailLimit = Math.max(1, limitBytes);
+	}
+
+	get overLimit(): boolean {
+		return this.#totalBytes > this.#headBytes + this.#tailBytes;
+	}
+
+	append(chunk: Buffer): void {
+		if (chunk.length === 0) {
+			return;
+		}
+		this.#totalBytes += chunk.length;
+		let remaining = chunk;
+		if (this.#headBytes < this.#headLimit) {
+			const take = Math.min(this.#headLimit - this.#headBytes, remaining.length);
+			this.#headChunks.push(remaining.subarray(0, take));
+			this.#headBytes += take;
+			remaining = remaining.subarray(take);
+		}
+		if (remaining.length === 0) {
+			return;
+		}
+		this.#tailChunks.push(remaining);
+		this.#tailBytes += remaining.length;
+		while (this.#tailBytes > this.#tailLimit) {
+			const excess = this.#tailBytes - this.#tailLimit;
+			const first = this.#tailChunks[0];
+			if (first === undefined) {
+				this.#tailBytes = 0;
+				break;
+			}
+			if (first.length <= excess) {
+				this.#tailChunks.shift();
+				this.#tailBytes -= first.length;
+			} else {
+				this.#tailChunks[0] = first.subarray(excess);
+				this.#tailBytes -= excess;
+			}
+		}
+		if (this.#totalBytes > this.#headBytes + this.#tailBytes) {
+			this.#bytesSinceGc += chunk.length;
+			if (this.#bytesSinceGc >= 4 * 1024 * 1024) {
+				this.#bytesSinceGc = 0;
+				if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+					Bun.gc(false);
+				}
+			}
+		}
+	}
+
+	render(redactor: Redactor): string {
+		const retained = this.#headBytes + this.#tailBytes;
+		if (this.#totalBytes <= retained) {
+			const all = Buffer.concat(
+				[...this.#headChunks, ...this.#tailChunks],
+				retained,
+			).toString("utf8");
+			return redactor.redact(all);
+		}
+		const headRaw = Buffer.concat(this.#headChunks, this.#headBytes).toString("utf8");
+		const tailRaw = Buffer.concat(this.#tailChunks, this.#tailBytes).toString("utf8");
+		const split = redactor.redactSplit(headRaw, tailRaw);
+		return `${split.head}${TRUNCATION_MARKER}${split.tail}`;
+	}
+}
+
+function groupAlive(pid: number): boolean {
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+	try {
+		process.kill(-pid, signal);
+	} catch {
+		// The process group may already be gone.
+	}
+}
+
 export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 	const redactor = options.redactor ?? createRedactor();
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 	const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+	const liveGroups = new Set<number>();
+
+	async function terminateAll(graceOverrideMs?: number): Promise<void> {
+		const pids = [...liveGroups];
+		if (pids.length === 0) {
+			return;
+		}
+		for (const pid of pids) {
+			signalGroup(pid, "SIGTERM");
+		}
+		const graceMs = Math.max(1, graceOverrideMs ?? killGraceMs);
+		const graceDeadline = Date.now() + graceMs;
+		while (Date.now() < graceDeadline && pids.some((pid) => groupAlive(pid))) {
+			await sleep(GROUP_POLL_MS);
+		}
+		for (const pid of pids) {
+			if (groupAlive(pid)) {
+				signalGroup(pid, "SIGKILL");
+			}
+		}
+		const killDeadline = Date.now() + 1000;
+		while (Date.now() < killDeadline && pids.some((pid) => groupAlive(pid))) {
+			for (const pid of pids) {
+				if (groupAlive(pid)) {
+					signalGroup(pid, "SIGKILL");
+				}
+			}
+			await sleep(GROUP_POLL_MS);
+		}
+	}
+
 	return {
 		async run(permit, argv, signal) {
 			claimEffectPermit(permit);
@@ -181,34 +313,56 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
-			const stdoutChunks: Buffer[] = [];
-			const stderrChunks: Buffer[] = [];
+			const pid = child.pid;
+			if (pid !== undefined) {
+				liveGroups.add(pid);
+			}
+			const stdoutBuffer = new BoundedStreamBuffer(maxOutputBytes);
+			const stderrBuffer = new BoundedStreamBuffer(maxOutputBytes);
 			let timedOut = false;
 			let aborted = false;
 			let killTimer: ReturnType<typeof setTimeout> | null = null;
-			const killGroup = (sig: NodeJS.Signals): void => {
-				const pid = child.pid;
+			let sigkillSent = false;
+
+			const scheduleEscalation = (): void => {
+				if (killTimer !== null || pid === undefined) {
+					return;
+				}
+				const tick = (): void => {
+					if (pid === undefined || !groupAlive(pid)) {
+						killTimer = null;
+						return;
+					}
+					if (!sigkillSent) {
+						sigkillSent = true;
+					}
+					signalGroup(pid, "SIGKILL");
+					killTimer = setTimeout(tick, GROUP_POLL_MS * 2);
+				};
+				killTimer = setTimeout(tick, killGraceMs);
+			};
+
+			const terminate = (): void => {
 				if (pid === undefined) {
 					return;
 				}
-				try {
-					process.kill(-pid, sig);
-				} catch {
-					try {
-						child.kill(sig);
-					} catch {
-						// The child may already be gone.
-					}
+				signalGroup(pid, "SIGTERM");
+				scheduleEscalation();
+			};
+
+			const waitGroupGone = async (): Promise<void> => {
+				if (pid === undefined) {
+					return;
+				}
+				if (!groupAlive(pid)) {
+					return;
+				}
+				terminate();
+				while (groupAlive(pid)) {
+					await sleep(GROUP_POLL_MS);
 				}
 			};
-			const terminate = (): void => {
-				killGroup("SIGTERM");
-				if (killTimer === null) {
-					killTimer = setTimeout(() => {
-						killGroup("SIGKILL");
-					}, killGraceMs);
-				}
-			};
+
 			const onAbort = (): void => {
 				aborted = true;
 				terminate();
@@ -224,53 +378,87 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 				timedOut = true;
 				terminate();
 			}, timeoutMs);
-			child.stdout?.on("data", (chunk: Buffer) => {
-				stdoutChunks.push(Buffer.from(chunk));
-			});
-			child.stderr?.on("data", (chunk: Buffer) => {
-				stderrChunks.push(Buffer.from(chunk));
-			});
-			const exitCode = await new Promise<number>((resolve, reject) => {
-				let settled = false;
-				const finish = (code: number): void => {
-					if (settled) {
-						return;
+			const throttleTimers: Array<ReturnType<typeof setTimeout>> = [];
+			const attachOutput = (
+				stream: NodeJS.ReadableStream | null,
+				buffer: BoundedStreamBuffer,
+			): void => {
+				if (stream === null) {
+					return;
+				}
+				let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+				stream.on("data", (chunk: Buffer) => {
+					buffer.append(chunk);
+					if (buffer.overLimit && throttleTimer === null) {
+						stream.pause();
+						throttleTimer = setTimeout(() => {
+							throttleTimer = null;
+							stream.resume();
+						}, 4);
+						throttleTimers.push(throttleTimer);
 					}
-					settled = true;
-					resolve(code);
-				};
-				child.once("error", (error) => {
-					if (!settled) {
+				});
+			};
+			attachOutput(child.stdout, stdoutBuffer);
+			attachOutput(child.stderr, stderrBuffer);
+			let exitCode = 1;
+			try {
+				exitCode = await new Promise<number>((resolve, reject) => {
+					let settled = false;
+					const finish = (code: number): void => {
+						if (settled) {
+							return;
+						}
 						settled = true;
-						reject(error);
-					}
-				});
-				child.once("close", (code, sig) => {
-					finish(code ?? (sig === null ? 1 : 128));
-				});
-				child.once("exit", (code, sig) => {
-					// Wait briefly for pipes to close; but do not hang on descendants.
-					const finalCode = code ?? (sig === null ? 1 : 128);
-					const drainTimer = setTimeout(() => {
-						child.stdout?.destroy();
-						child.stderr?.destroy();
-						finish(finalCode);
-					}, killGraceMs);
-					child.once("close", () => {
-						clearTimeout(drainTimer);
+						resolve(code);
+					};
+					child.once("error", (error) => {
+						if (!settled) {
+							settled = true;
+							reject(error);
+						}
+					});
+					child.once("close", (code, sig) => {
+						finish(code ?? (sig === null ? 1 : 128));
+					});
+					child.once("exit", (code, sig) => {
+						// Wait briefly for pipes to close; but do not hang on descendants.
+						const finalCode = code ?? (sig === null ? 1 : 128);
+						const drainTimer = setTimeout(() => {
+							child.stdout?.destroy();
+							child.stderr?.destroy();
+							finish(finalCode);
+						}, killGraceMs);
+						child.once("close", () => {
+							clearTimeout(drainTimer);
+						});
 					});
 				});
-			});
-			clearTimeout(timeoutTimer);
-			if (killTimer !== null) {
-				clearTimeout(killTimer);
+				// Background descendants must not outlive the call.
+				if (pid !== undefined && groupAlive(pid)) {
+					terminate();
+				}
+				await waitGroupGone();
+			} finally {
+				clearTimeout(timeoutTimer);
+				if (pid !== undefined) {
+					await waitGroupGone();
+				}
+				if (killTimer !== null) {
+					clearTimeout(killTimer);
+					killTimer = null;
+				}
+				for (const timer of throttleTimers) {
+					clearTimeout(timer);
+				}
+				if (pid !== undefined) {
+					liveGroups.delete(pid);
+				}
+				signal?.removeEventListener("abort", onAbort);
 			}
-			signal?.removeEventListener("abort", onAbort);
-			const rawStdout = Buffer.concat(stdoutChunks).toString("utf8");
-			const rawStderr = Buffer.concat(stderrChunks).toString("utf8");
-			const redactedStdout = redactor.redact(rawStdout);
-			const redactedStderr = redactor.redact(rawStderr);
-			const capped = capOutput(redactedStdout, redactedStderr, maxOutputBytes);
+			const rawStdout = stdoutBuffer.render(redactor);
+			const rawStderr = stderrBuffer.render(redactor);
+			const capped = capOutput(rawStdout, rawStderr, maxOutputBytes);
 			if (timedOut) {
 				throw new EffectIndeterminate("shell_timeout");
 			}
@@ -284,5 +472,6 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 				timedOut: false,
 			};
 		},
+		terminateAll,
 	};
 }

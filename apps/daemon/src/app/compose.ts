@@ -179,6 +179,10 @@ export function createComposedPrepare(
 			now: context.now,
 			logger,
 			effectEligibility,
+			isSessionOpen: (tx, sessionId) => {
+				const session = findSessionById(tx, sessionId);
+				return session !== null && session.status === "open";
+			},
 			isStopping: () => !context.admission.isOpen(),
 		});
 		const projectRepository = createProjectRepository();
@@ -254,6 +258,7 @@ export function createComposedPrepare(
 		});
 		context.registerShutdownHook(async (deadlineMs) => {
 			shutdownController.abort();
+			await piSessionService.terminateShells(deadlineMs);
 			await piSessionService.closeExecutor(Math.max(1, deadlineMs - Date.now()));
 		});
 		return {

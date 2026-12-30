@@ -199,6 +199,7 @@ export type PiSessionService = {
 	closeStreams(): void;
 	countActiveSessions(): number;
 	hub: SseHub;
+	terminateShells(deadlineMs: number): Promise<void>;
 	closeExecutor(deadlineMs: number): Promise<void>;
 };
 
@@ -632,20 +633,45 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			? null
 			: { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
 	};
-	const workspaceFs = deps.workspaceFs ?? createWorkspaceFs({ resolveProject: resolveProjectRoot });
+	function logLine(line: string): void {
+		logger(sanitizeMessage(redaction.redact(line)));
+	}
+
+	const workspaceFs =
+		deps.workspaceFs ??
+		createWorkspaceFs({
+			resolveProject: resolveProjectRoot,
+			logger: (line) => logLine(line),
+		});
 	const shellRunner = createShellRunner({
 		resolveProject: resolveProjectRoot,
 		redactor: redaction,
 	});
 	const runShell = shellRunner.run.bind(shellRunner);
+	const sessionToolControllers = new Map<string, Set<AbortController>>();
+
+	function abortToolCallsForSession(sessionId: string): void {
+		const controllers = sessionToolControllers.get(sessionId);
+		if (controllers === undefined) {
+			return;
+		}
+		sessionToolControllers.delete(sessionId);
+		for (const controller of controllers) {
+			controller.abort();
+		}
+	}
+
+	function abortAllToolCalls(): void {
+		for (const sessionId of Array.from(sessionToolControllers.keys())) {
+			abortToolCallsForSession(sessionId);
+		}
+	}
 
 	function shutdownRequested(): boolean {
 		return fenced || deps.shutdownSignal?.aborted === true;
 	}
 
-	function logLine(line: string): void {
-		logger(sanitizeMessage(redaction.redact(line)));
-	}
+	deps.shutdownSignal?.addEventListener("abort", abortAllToolCalls, { once: true });
 
 	function runtimeFor(sessionId: string): RuntimeState {
 		const existing = runtimes.get(sessionId);
@@ -1087,40 +1113,109 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		const minRev = runtime.transientRev;
 		const modelRef = turn.modelRef;
 
+		function interruptQueuedInTx(
+			ctx: EffectContext,
+			tx: TxScope,
+			entries: SessionEntryRecord[],
+			startMinRev: number,
+			errorReason: TurnErrorReason,
+			code: string,
+		): { readonly minNext: number; readonly extraTurns: SessionTurnRecord[] } {
+			let minNext = startMinRev;
+			const extraTurns: SessionTurnRecord[] = [];
+			const queued = listQueuedTurns(tx, sessionId);
+			for (const queuedTurn of queued) {
+				const queuedNotice = noticePart(
+					code,
+					"The earlier turn ended interrupted; this message was not sent.",
+				);
+				const queuedEntries = appendProjectedPartsInTx(
+					ctx,
+					tx,
+					sessionId,
+					queuedTurn.id,
+					`queued:${turnId}:${queuedTurn.id}`,
+					[queuedNotice],
+					0,
+					createdAt,
+					minNext,
+				);
+				entries.push(...queuedEntries);
+				const queuedRev = bumpSessionRev(
+					ctx,
+					tx,
+					sessionId,
+					createdAt,
+					Math.max(minNext, queuedEntries[queuedEntries.length - 1]?.rev ?? 0),
+				);
+				minNext = Math.max(minNext, queuedRev);
+				updateTurn(ctx, tx, queuedTurn.id, {
+					status: "interrupted",
+					errorReason,
+					finishedAt: createdAt,
+					rev: queuedRev,
+				});
+				const updatedQueued = findTurnById(tx, queuedTurn.id);
+				if (updatedQueued !== null) {
+					extraTurns.push(updatedQueued);
+				}
+			}
+			return { minNext, extraTurns };
+		}
+
+		function publishFailureOutcome(
+			outcome: SessionWriteResult,
+			code: string,
+			errorReason: TurnErrorReason,
+		): void {
+			for (const entry of outcome.entries) {
+				publishEntry(sessionId, entry);
+			}
+			if (outcome.turn !== null) {
+				publishTurn(sessionId, outcome.turn);
+			}
+			for (const extraTurn of outcome.extraTurns ?? []) {
+				publishTurn(sessionId, extraTurn);
+				runtime.acceptedStatus.delete(extraTurn.id);
+				runtime.errorDetail.set(extraTurn.id, errorReason);
+				clearTurnRuntime(sessionId, extraTurn.id);
+			}
+			clearTurnRuntime(sessionId, turnId);
+			runtime.acceptedStatus.delete(turnId);
+			runtime.errorDetail.set(turnId, code);
+			if (code !== "aborted") {
+				publishError(sessionId, turnId, code);
+			}
+		}
+
 		function applyConfirmed(): void {
-			const projects = settle.kind === "confirmed" && settle.finalEntry !== undefined
-				? projectEntry(settle.finalEntry)
-				: [];
+			const finalEntry = settle.kind === "confirmed" ? settle.finalEntry : undefined;
+			if (finalEntry === undefined) {
+				applyFailure("provider_failed");
+				return;
+			}
+			const projects = projectEntry(finalEntry);
 			const outcome = authority.run(
 				"session.record",
 				{ origin: "system", sessionId },
 				(ctx, tx): SessionWriteResult => {
-					let entries: SessionEntryRecord[] = [];
-					if (settle.kind === "confirmed" && settle.finalEntry !== undefined) {
-						entries = appendProjectedPartsInTx(
-							ctx,
+					let entries = appendProjectedPartsInTx(
+						ctx,
+						tx,
+						sessionId,
+						turnId,
+						finalEntry.executorEntryId,
+						projects,
+						0,
+						createdAt,
+						minRev,
+					);
+					const finalExists =
+						findEntryByExecutorRef(
 							tx,
 							sessionId,
-							turnId,
-							settle.finalEntry.executorEntryId,
-							projects,
-							0,
-							createdAt,
-							minRev,
-						);
-					}
-					let finalExists = false;
-					if (settle.kind === "confirmed" && settle.finalEntry !== undefined) {
-						finalExists =
-							findEntryByExecutorRef(
-								tx,
-								sessionId,
-								`${settle.finalEntry.executorEntryId}:0`,
-							) !== null;
-					} else {
-						finalExists =
-							findLatestEntryForTurn(tx, sessionId, turnId, "assistant", "message") !== null;
-					}
+							`${finalEntry.executorEntryId}:0`,
+						) !== null;
 					if (!finalExists) {
 						const partial = partialEntryProject(sessionId, turnId);
 						const failureProjects: ProjectedPart[] = [];
@@ -1151,9 +1246,23 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							finishedAt: createdAt,
 							rev: turnRev,
 						});
+						const queuedOutcome = interruptQueuedInTx(
+							ctx,
+							tx,
+							entries,
+							Math.max(minRev, turnRev),
+							"provider_failed",
+							"provider_failed",
+						);
 						expireApprovalsForTurn(tx, turnId, "turn_ended");
 						const updated = findTurnById(tx, turnId);
-						return { turn: updated, turnRev, entries, sessionRev: turnRev };
+						return {
+							turn: updated,
+							turnRev,
+							entries,
+							sessionRev: queuedOutcome.minNext,
+							extraTurns: queuedOutcome.extraTurns,
+						};
 					}
 					const usageJson = settle.kind === "confirmed" && settle.usage !== undefined
 						? JSON.stringify(redaction.redactValue(settle.usage))
@@ -1172,6 +1281,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				},
 				undefined,
 			);
+			if (outcome.turn?.status === "interrupted") {
+				publishFailureOutcome(outcome, "provider_failed", "provider_failed");
+				return;
+			}
 			for (const entry of outcome.entries) {
 				publishEntry(sessionId, entry);
 			}
@@ -1180,16 +1293,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			clearTurnRuntime(sessionId, turnId);
 			runtime.acceptedStatus.delete(turnId);
-			if (outcome.turn?.status === "interrupted") {
-				publishError(sessionId, turnId, "provider_failed");
-				runtime.errorDetail.set(turnId, "provider_failed");
-			} else {
-				void promoteQueued(sessionId).catch((error: unknown) => {
-					logLine(
-						`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				});
-			}
+			void promoteQueued(sessionId).catch((error: unknown) => {
+				logLine(
+					`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
 		}
 
 		function applyFailure(errorReason: TurnErrorReason): void {
@@ -1225,74 +1333,33 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						rev: turnRev,
 					});
 					const updated = findTurnById(tx, turnId);
-					const extraTurns: SessionTurnRecord[] = [];
-					const queued = listQueuedTurns(tx, sessionId);
-					for (const queuedTurn of queued) {
-						const queuedNotice = noticePart(
-							failure.code,
-							"The earlier turn ended interrupted; this message was not sent.",
-						);
-						const queuedEntries = appendProjectedPartsInTx(
-							ctx,
-							tx,
-							sessionId,
-							queuedTurn.id,
-							`queued:${turnId}:${queuedTurn.id}`,
-							[queuedNotice],
-							0,
-							createdAt,
-							minNext,
-						);
-						entries.push(...queuedEntries);
-						const queuedRev = bumpSessionRev(
-							ctx,
-							tx,
-							sessionId,
-							createdAt,
-							Math.max(minNext, queuedEntries[queuedEntries.length - 1]?.rev ?? 0),
-						);
-						minNext = Math.max(minNext, queuedRev);
-						updateTurn(ctx, tx, queuedTurn.id, {
-							status: "interrupted",
-							errorReason,
-							finishedAt: createdAt,
-							rev: queuedRev,
-						});
-						const updatedQueued = findTurnById(tx, queuedTurn.id);
-						if (updatedQueued !== null) {
-							extraTurns.push(updatedQueued);
-						}
-					}
+					const queuedOutcome = interruptQueuedInTx(
+						ctx,
+						tx,
+						entries,
+						minNext,
+						errorReason,
+						failure.code,
+					);
 					expireApprovalsForTurn(tx, turnId, "turn_ended");
 					return {
 						turn: updated,
 						turnRev,
 						entries,
-						sessionRev: minNext,
-						extraTurns,
+						sessionRev: queuedOutcome.minNext,
+						extraTurns: queuedOutcome.extraTurns,
 					};
 				},
 				undefined,
 			);
-			for (const entry of outcome.entries) {
-				publishEntry(sessionId, entry);
-			}
-			if (outcome.turn !== null) {
-				publishTurn(sessionId, outcome.turn);
-			}
-			for (const extraTurn of outcome.extraTurns ?? []) {
-				publishTurn(sessionId, extraTurn);
-				runtime.acceptedStatus.delete(extraTurn.id);
-			}
-			clearTurnRuntime(sessionId, turnId);
-			runtime.acceptedStatus.delete(turnId);
-			runtime.errorDetail.set(turnId, failure.code);
-			if (failure.code !== "aborted") {
-				publishError(sessionId, turnId, failure.code);
-			}
+			publishFailureOutcome(outcome, failure.code, errorReason);
 		}
 
 		if (settle.kind === "confirmed") {
+			if (settle.finalEntry === undefined || settle.finalEntry.parts.length === 0) {
+				applyFailure("provider_failed");
+				return;
+			}
 			applyConfirmed();
 			return;
 		}
@@ -1402,6 +1469,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (session === null || session.status !== "open" || turn === null || turn.status !== "running") {
 				return;
 			}
+			ensureSessionDefaultGrant(args.sessionId);
 			let executorRef = session.executorRef;
 			if (executorRef === null) {
 				const opened = await executor.openConversation({
@@ -1420,7 +1488,6 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					},
 					undefined,
 				);
-				ensureSessionDefaultGrant(args.sessionId);
 				session = unitOfWork(store, (tx) => findSessionById(tx, args.sessionId));
 				if (session === null) {
 					return;
@@ -1548,7 +1615,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			next(): SseFrame | null {
 				if (phase === 0) {
 					phase = 1;
-					const json = redaction.redact(JSON.stringify(header));
+					const json = JSON.stringify(redaction.redactValue(header));
 					return rawSseFrame(`event: resync\ndata: ${json.slice(0, -1)},"entries":[\n`, "resync", {
 						rev: snapshot.readRev,
 					});
@@ -1559,7 +1626,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					);
 					if (entry !== null) {
 						lastSeq = entry.seq;
-						const entryJson = redaction.redact(JSON.stringify(toEntryDto(entry)));
+						const entryJson = JSON.stringify(redaction.redactValue(toEntryDto(entry)));
 						const prefix = emittedEntries === 0 ? "" : ",";
 						emittedEntries += 1;
 						return rawSseFrame(`data: ${prefix}${entryJson}\n`, "resync", {
@@ -2028,7 +2095,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			readonly turnId?: string;
 		},
 	): Promise<SendMessageResult> {
-		return withSessionLock(id, async () => {
+		let promoteAfter = false;
+		const result = await withSessionLock(id, async () => {
 			const mode = input.mode ?? "send";
 			let existing = unitOfWork(store, (tx) => findSessionById(tx, id));
 			if (existing === null) {
@@ -2180,6 +2248,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			const activeNow = unitOfWork(store, (tx) => findActiveTurn(tx, id));
 			const queuedNow = unitOfWork(store, (tx) => listQueuedTurns(tx, id));
 			if (activeNow !== null || queuedNow.length > 0) {
+				promoteAfter = activeNow === null && queuedNow.length > 0;
 				const runtime = runtimeFor(id);
 				const createdAt = isoNow(now);
 				const turnId = newPrefixedId("trn");
@@ -2340,6 +2409,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			});
 			return { status: 202, receipt };
 		});
+		if (promoteAfter) {
+			void promoteQueued(id).catch((error: unknown) => {
+				logLine(
+					`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		}
+		return result;
 	}
 
 
@@ -2652,6 +2729,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					clearTurnRuntime(id, turn.id);
 				}
 			}
+			abortToolCallsForSession(id);
 			if (existing.executorRef !== null) {
 				void executor.abort(existing.executorRef).catch((error: unknown) => {
 					logLine(
@@ -3145,6 +3223,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			for (const event of events) {
 				event.apply();
 			}
+			abortToolCallsForSession(id);
 			if (hadActive && existing.executorRef !== null) {
 				void executor.abort(existing.executorRef).catch((error: unknown) => {
 					logLine(
@@ -3489,7 +3568,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (current === null || current.status !== "open" || current.projectId === null) {
 				return;
 			}
-			if (authority.findSessionDefaultReadGrant(tx, sessionId, projectId) !== null) {
+			if (authority.hasSessionDefaultReadGrant(tx, sessionId, projectId)) {
 				return;
 			}
 			authority.mintSessionGrant(tx, {
@@ -3553,9 +3632,21 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		return result === "delivered" || result === "duplicate" ? "delivered" : "failed";
 	}
 
-	function abortExecutorForSession(sessionId: string): void {
+	function abortExecutorForTurn(sessionId: string, turnId: string, generation: string | null): void {
+		if (generation === null) {
+			return;
+		}
+		const active = unitOfWork(store, (tx) => findActiveTurn(tx, sessionId));
+		if (
+			active === null ||
+			active.id !== turnId ||
+			active.status !== "running" ||
+			active.executorGeneration !== generation
+		) {
+			return;
+		}
 		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
-		if (session?.executorRef === null || session === null) {
+		if (session === null || session.executorRef === null) {
 			return;
 		}
 		void executor.abort(session.executorRef).catch((error: unknown) => {
@@ -3572,18 +3663,35 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 		const sessionId = approval.sourceId;
 		const turnId = approval.sourceTurnId;
+		const generation = approval.executorGeneration;
 		const createdAt = isoNow(now);
 		const apply = (
 			ctx: EffectContext,
 			tx: TxScope,
-		): { readonly entries: readonly SessionEntryRecord[]; readonly turns: readonly SessionTurnRecord[] } => {
+		): {
+			readonly entries: readonly SessionEntryRecord[];
+			readonly turns: readonly SessionTurnRecord[];
+			readonly interrupted: boolean;
+		} => {
+			const currentApproval = findApprovalById(tx, approval.id);
+			if (
+				currentApproval === null ||
+				currentApproval.sourceType !== "session" ||
+				currentApproval.sourceId !== sessionId ||
+				currentApproval.sourceTurnId !== turnId ||
+				currentApproval.executorGeneration !== generation ||
+				generation === null
+			) {
+				return { entries: [], turns: [], interrupted: false };
+			}
 			const turn = findTurnById(tx, turnId);
 			if (
 				turn === null ||
+				turn.sessionId !== sessionId ||
+				turn.executorGeneration !== generation ||
 				(turn.status !== "running" && turn.status !== "recovering")
 			) {
-				expireApprovalsForTurn(tx, turnId, "turn_ended");
-				return { entries: [], turns: [] };
+				return { entries: [], turns: [], interrupted: false };
 			}
 			const entries: SessionEntryRecord[] = [];
 			const turns: SessionTurnRecord[] = [];
@@ -3652,9 +3760,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				}
 			}
 			expireApprovalsForTurn(tx, turnId, "turn_ended");
-			return { entries, turns };
+			return { entries, turns, interrupted: true };
 		};
-		const publishOutcome = (outcome: { entries: readonly SessionEntryRecord[]; turns: readonly SessionTurnRecord[] }): void => {
+		const publishOutcome = (outcome: {
+			readonly entries: readonly SessionEntryRecord[];
+			readonly turns: readonly SessionTurnRecord[];
+		}): void => {
 			const events: Array<{ rev: number; apply: () => void }> = [];
 			for (const entry of outcome.entries) {
 				events.push({ rev: entry.rev, apply: () => publishEntry(sessionId, entry) });
@@ -3677,7 +3788,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			);
 			outerTx.afterCommit(() => {
 				publishOutcome(outcome);
-				abortExecutorForSession(sessionId);
+				if (outcome.interrupted) {
+					abortExecutorForTurn(sessionId, turnId, generation);
+				}
 			});
 		} else {
 			const outcome = authority.run(
@@ -3687,7 +3800,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				undefined,
 			);
 			publishOutcome(outcome);
-			abortExecutorForSession(sessionId);
+			if (outcome.interrupted) {
+				abortExecutorForTurn(sessionId, turnId, generation);
+			}
 		}
 	}
 
@@ -3875,8 +3990,17 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				return { kind: "block", reason: targetRead.error };
 			}
 			expectedRevision = targetRead.revision;
+			if (request.toolName === "edit" && !targetRead.content.includes(parsed.oldText ?? "")) {
+				return { kind: "block", reason: "edit_target_not_found" };
+			}
 		}
-		const approvalId = newPrefixedId("apr");
+		const approvalId = `apr_${sha256Hex(
+			JSON.stringify({
+				conversationRef: request.conversationRef,
+				taskRef: request.taskRef,
+				callId: request.callId,
+			}),
+		).slice(0, 32)}`;
 		let previewRaw: string;
 		let boundTarget: string;
 		let contentSha256: string;
@@ -3898,10 +4022,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			const oldText = parsed.oldText ?? "";
 			const newText = parsed.newText ?? "";
 			const index = targetRead.content.indexOf(oldText);
-			const newContent =
-				index === -1
-					? targetRead.content
-					: `${targetRead.content.slice(0, index)}${newText}${targetRead.content.slice(index + oldText.length)}`;
+			const newContent = `${targetRead.content.slice(0, index)}${newText}${targetRead.content.slice(index + oldText.length)}`;
 			previewRaw = unifiedDiff(targetRead.content, newContent, parsed.path);
 			boundTarget = workspaceTarget(project.id, parsed.path);
 			contentSha256 = toolContentSha(request.toolName, parsed);
@@ -3960,7 +4081,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				sessionId: session.id,
 				projectId: project.id,
 			},
-			(ctx, tx): ApprovalRecord => {
+			(ctx, tx): { readonly record: ApprovalRecord; readonly created: boolean } => {
+				const existing = findApprovalById(tx, approvalId);
+				if (existing !== null) {
+					return { record: existing, created: false };
+				}
 				const checked = resolveToolContext(tx, request.conversationRef);
 				if (!checked.ok) {
 					throw new AppError(
@@ -3997,11 +4122,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					createdAt,
 				};
 				insertApproval(ctx, tx, created);
-				return created;
+				return { record: created, created: true };
 			},
 			undefined,
 		);
-		publishApprovalCreatedEvent(record);
+		if (record.created) {
+			publishApprovalCreatedEvent(record.record);
+		}
 		recordTool(turn.id, {
 			callId: request.callId,
 			name: request.toolName,
@@ -4144,7 +4271,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			const newText = parsed.newText ?? "";
 			const index = currentContent.indexOf(oldText);
 			if (index === -1) {
-				return { output: "workspace_revision_conflict", isError: true };
+				recordTool(turn.id, {
+					callId: request.callId,
+					name: request.toolName,
+					status: "failed",
+					gateRef: request.approvalId ?? null,
+				});
+				return { output: "edit_target_not_found", isError: true };
 			}
 			newContent = `${currentContent.slice(0, index)}${newText}${currentContent.slice(index + oldText.length)}`;
 		}
@@ -4157,30 +4290,44 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		try {
 			if (request.toolName === "bash") {
 				const argv = ["bash", "-lc", parsed.command ?? ""];
-				const runResult = await authority.runExternal(
-					"shell.exec",
-					{
-						origin: "session",
-						projectId: project.id,
-						sessionId: session.id,
-						turnId: turn.id,
-						generation: executor.generation(),
-						argv,
-						approvalId: request.approvalId,
-					},
-					async (permit) => runShell(permit, argv),
-				);
-				const combined = `exitCode: ${runResult.exitCode}\n${runResult.stdout}${runResult.stderr}`;
-				recordTool(turn.id, {
-					callId: request.callId,
-					name: request.toolName,
-					status: runResult.exitCode === 0 ? "completed" : "failed",
-					gateRef: request.approvalId ?? null,
-				});
-				return {
-					output: capRedactedToolOutput(redaction, combined),
-					isError: runResult.exitCode !== 0,
-				};
+				const controller = new AbortController();
+				const controllers = sessionToolControllers.get(session.id) ?? new Set<AbortController>();
+				controllers.add(controller);
+				sessionToolControllers.set(session.id, controllers);
+				if (shutdownRequested()) {
+					controller.abort();
+				}
+				try {
+					const runResult = await authority.runExternal(
+						"shell.exec",
+						{
+							origin: "session",
+							projectId: project.id,
+							sessionId: session.id,
+							turnId: turn.id,
+							generation: executor.generation(),
+							argv,
+							approvalId: request.approvalId,
+						},
+						async (permit) => runShell(permit, argv, controller.signal),
+					);
+					const combined = `exitCode: ${runResult.exitCode}\n${runResult.stdout}${runResult.stderr}`;
+					recordTool(turn.id, {
+						callId: request.callId,
+						name: request.toolName,
+						status: runResult.exitCode === 0 ? "completed" : "failed",
+						gateRef: request.approvalId ?? null,
+					});
+					return {
+						output: capRedactedToolOutput(redaction, combined),
+						isError: runResult.exitCode !== 0,
+					};
+				} finally {
+					controllers.delete(controller);
+					if (controllers.size === 0 && sessionToolControllers.get(session.id) === controllers) {
+						sessionToolControllers.delete(session.id);
+					}
+				}
 			}
 			if (request.toolName === "read") {
 				const result = await authority.runExternal(
@@ -4275,6 +4422,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 	}
 
+	async function terminateShells(deadlineMs: number): Promise<void> {
+		abortAllToolCalls();
+		const remaining = deadlineMs - Date.now();
+		await shellRunner.terminateAll(
+			remaining > 100 ? Math.min(remaining - 100, 5000) : 50,
+		);
+	}
+
 	async function closeExecutor(deadlineMs: number): Promise<void> {
 		await executor.close(deadlineMs);
 	}
@@ -4300,6 +4455,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			return unitOfWork(store, (tx) => countActiveSessionRows(tx));
 		},
 		hub,
+		terminateShells,
 		closeExecutor,
 	};
 }

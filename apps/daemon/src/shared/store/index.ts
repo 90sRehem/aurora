@@ -18,6 +18,11 @@ export type Store = {
 	readonly sqlite: Database;
 	readonly db: DrizzleDb;
 	readonly path: string;
+	readonly hookErrorLogger?: (line: string) => void;
+};
+
+export type OpenStoreOptions = {
+	readonly logger?: (line: string) => void;
 };
 
 export type StoreStartupErrorCode =
@@ -117,7 +122,7 @@ export function readStoreVersion(path: string): number {
 	}
 }
 
-export function openStore(path: string, latestVersion: number): Store {
+export function openStore(path: string, latestVersion: number, options?: OpenStoreOptions): Store {
 	if (existsSync(path)) {
 		const current = readStoreVersion(path);
 		if (current > latestVersion) {
@@ -140,7 +145,12 @@ export function openStore(path: string, latestVersion: number): Store {
 	sqlite.exec("PRAGMA foreign_keys = ON;");
 	sqlite.exec("PRAGMA synchronous = FULL;");
 	sqlite.exec("PRAGMA journal_mode = WAL;");
-	return { sqlite, db: drizzle(sqlite), path };
+	return {
+		sqlite,
+		db: drizzle(sqlite),
+		path,
+		...(options?.logger === undefined ? {} : { hookErrorLogger: options.logger }),
+	};
 }
 
 export function closeStore(store: Store): void {
@@ -452,6 +462,18 @@ export function unitOfWork<T>(
 	fn: (tx: TxScope) => T,
 	options?: UnitOfWorkOptions,
 ): T {
+	const effectiveOptions: UnitOfWorkOptions | undefined =
+		options?.onHookError !== undefined
+			? options
+			: store.hookErrorLogger !== undefined
+				? {
+						...options,
+						onHookError(error: unknown): void {
+							const message = error instanceof Error ? error.message : String(error);
+							store.hookErrorLogger?.(`hook_failed: ${message}`);
+						},
+					}
+				: options;
 	const { scope, state } = createScope();
 	Object.defineProperty(scope, "db", { value: store.db, enumerable: true });
 	let result: T;
@@ -473,7 +495,7 @@ export function unitOfWork<T>(
 		state.pendingRollback.length = 0;
 		state.afterRollback.length = 0;
 		for (const callback of rollbacks) {
-			invokeHook(callback, options, "rollback");
+			invokeHook(callback, effectiveOptions, "rollback");
 		}
 		scopeStates.delete(scope);
 		throw error;
@@ -483,10 +505,10 @@ export function unitOfWork<T>(
 	const pendingRollbacks = state.pendingRollback.splice(0);
 	scopeStates.delete(scope);
 	for (const callback of commits) {
-		invokeHook(callback, options, "commit");
+		invokeHook(callback, effectiveOptions, "commit");
 	}
 	for (const callback of pendingRollbacks) {
-		invokeHook(callback, options, "rollback");
+		invokeHook(callback, effectiveOptions, "rollback");
 	}
 	return result;
 }

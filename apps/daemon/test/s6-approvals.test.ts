@@ -1363,4 +1363,144 @@ describe("S8 auto edit mode", () => {
 			world.store.sqlite.close();
 		}
 	});
+
+	test("approving with once, session or always runs the parked call cleanly", async () => {
+		for (const scope of ["once", "session", "always"] as const) {
+			const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+			faux.setResponses(
+				scope === "once"
+					? [
+							() =>
+								fauxAssistantMessage(
+									[fauxToolCall("write", { path: "a.txt", content: "one" })],
+									{ stopReason: "toolUse" },
+								),
+							() => fauxAssistantMessage("done"),
+						]
+					: [
+							() =>
+								fauxAssistantMessage(
+									[fauxToolCall("write", { path: "a.txt", content: "one" })],
+									{ stopReason: "toolUse" },
+								),
+							() =>
+								fauxAssistantMessage(
+									[fauxToolCall("write", { path: "b.txt", content: "two" })],
+									{ stopReason: "toolUse" },
+								),
+							() => fauxAssistantMessage("done"),
+						],
+			);
+			const world = await openWorld({ faux });
+			try {
+				const session = world.service.createSession({
+					projectId: world.projectId,
+					modelRef: "faux/faux-1",
+				});
+				const send = await world.service.sendMessage(session.id, {
+					requestId: `req-s6-scope-${scope}`,
+					content: "write a.txt",
+				});
+				await waitFor(
+					() => world.approvals.listApprovals("pending").pendingCount === 1,
+					5000,
+					20,
+				);
+				const approval = world.approvals.listApprovals("pending").approvals[0];
+				const resolved = world.approvals.resolveApproval(approval?.id ?? "", {
+					action: "approve",
+					grantScope: scope,
+				});
+				expect(resolved.status).toBe("approved");
+				expect(await waitTurnTerminal(world.store, send.receipt.turnId, 8000)).toBe("confirmed");
+				expect(readFileSync(join(world.repo, "a.txt"), "utf8")).toBe("one");
+				if (scope !== "once") {
+					expect(readFileSync(join(world.repo, "b.txt"), "utf8")).toBe("two");
+					expect(world.approvals.listApprovals("pending").pendingCount).toBe(0);
+				}
+				const stored = unitOfWork(world.store, (tx) =>
+					findApprovalById(tx, approval?.id ?? ""),
+				);
+				const boundGrant = world.store.sqlite
+					.query("SELECT scope, spent_at FROM auth_grant WHERE bound_approval_id = ?;")
+					.all(approval?.id ?? "") as Array<{ scope: string; spent_at: string | null }>;
+				expect(boundGrant.length).toBe(1);
+				expect(boundGrant[0]?.scope).toBe("once");
+				expect(boundGrant[0]?.spent_at).not.toBeNull();
+				expect(stored?.resolutionGrantId).not.toBeNull();
+				if (scope === "session") {
+					const unbound = world.store.sqlite
+						.query("SELECT id FROM auth_grant WHERE scope = 'session' AND capability = 'edit' AND provenance = 'approval' AND session_id = ? AND bound_approval_id IS NULL AND revoked_at IS NULL;")
+						.all(session.id) as Array<{ id: string }>;
+					expect(unbound.length).toBe(1);
+				} else if (scope === "always") {
+					const unbound = world.store.sqlite
+						.query("SELECT id FROM auth_grant WHERE scope = 'always' AND capability = 'edit' AND provenance = 'approval' AND session_id IS NULL AND bound_approval_id IS NULL AND revoked_at IS NULL;")
+						.all() as Array<{ id: string }>;
+					expect(unbound.length).toBe(1);
+				}
+			} finally {
+				await world.approvals.close(Date.now() + 2000);
+				await world.driver.close(1000);
+				world.store.sqlite.close();
+			}
+		}
+	}, 20000);
+
+	test("a stale delivery-failure repair never aborts the next turn", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		faux.setResponses([
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "parked.txt", content: "x" })],
+					{ stopReason: "toolUse" },
+				),
+			async () => {
+				await sleep(1600);
+				return fauxAssistantMessage("second answer");
+			},
+		]);
+		const world = await openWorld({ faux, ownerDeliver: async () => "failed" });
+		try {
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-stale-first",
+				content: "write parked.txt",
+			});
+			await waitFor(
+				() => world.approvals.listApprovals("pending").pendingCount === 1,
+				5000,
+				20,
+			);
+			const approval = world.approvals.listApprovals("pending").approvals[0];
+			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			await sleep(50);
+			await world.service.abortSession(session.id);
+			await sleep(150);
+			const second = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-stale-second",
+				content: "second turn",
+			});
+			expect(second.receipt.acceptedStatus).toBe("running");
+			expect(first.receipt.turnId).not.toBe(second.receipt.turnId);
+			await waitFor(
+				() => {
+					const current = unitOfWork(world.store, (tx) =>
+						findApprovalById(tx, approval?.id ?? ""),
+					);
+					return current?.deliveryState === "failed";
+				},
+				4000,
+				20,
+			);
+			expect(await waitTurnTerminal(world.store, second.receipt.turnId, 5000)).toBe("confirmed");
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	}, 10000);
 });

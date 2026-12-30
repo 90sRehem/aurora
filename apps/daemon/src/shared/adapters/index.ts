@@ -8,6 +8,7 @@ import {
 	fsyncSync,
 	openSync,
 	readFileSync,
+	readdirSync,
 	writeSync,
 } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -29,6 +30,7 @@ export type ProjectRootResolver = (projectId: string | null) => ProjectRoot | nu
 export type WorkspaceFsOptions = {
 	readonly resolveProject: ProjectRootResolver;
 	readonly disableOpenAt2?: boolean;
+	readonly logger?: (line: string) => void;
 	readonly syscalls?: {
 		readonly openBeneath?: (
 			dirfd: number,
@@ -83,6 +85,8 @@ export type WorkspaceFs = {
 	): WorkspaceWriteResult;
 };
 
+const MAX_WORKSPACE_TARGET_BYTES = 16 * 1024 * 1024;
+const STALE_TEMP_AGE_MS = 60 * 1000;
 const SYS_OPENAT2_X64 = 437n;
 const RESOLVE_NO_XDEV = 0x01n;
 const RESOLVE_NO_MAGICLINKS = 0x02n;
@@ -199,6 +203,9 @@ function assertRegularFile(fd: number): void {
 			"The workspace path is not a regular file.",
 			400,
 		);
+	}
+	if (stats.size > MAX_WORKSPACE_TARGET_BYTES) {
+		throw new AppError("workspace_fs_error", "The workspace file is too large.", 400);
 	}
 }
 
@@ -405,6 +412,9 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 					400,
 				);
 			}
+			if (stats.size > MAX_WORKSPACE_TARGET_BYTES) {
+				throw new AppError("workspace_fs_error", "The workspace file is too large.", 400);
+			}
 			const bytes = readFileSync(opened.fd);
 			return {
 				kind: "present",
@@ -414,6 +424,41 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 			};
 		} finally {
 			closeSync(opened.fd);
+		}
+	}
+
+	function sweepStaleTemps(parentFd: number): void {
+		let entries: string[];
+		try {
+			entries = readdirSync(`/proc/self/fd/${parentFd}`);
+		} catch {
+			return;
+		}
+		const nowMs = Date.now();
+		for (const entry of entries) {
+			if (!/^\.aurora-tmp-[0-9a-f]{16}$/.test(entry)) {
+				continue;
+			}
+			const opened = openBeneathWith(
+				parentFd,
+				entry,
+				fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC | fsConstants.O_NOFOLLOW,
+				0,
+			);
+			if (opened.fd < 0) {
+				continue;
+			}
+			try {
+				const stats = fstatSync(opened.fd);
+				if (!stats.isFile() || nowMs - stats.mtimeMs < STALE_TEMP_AGE_MS) {
+					continue;
+				}
+				unlinkAt(parentFd, entry);
+			} catch {
+				// Stale temp sweeping is best-effort.
+			} finally {
+				closeSync(opened.fd);
+			}
 		}
 	}
 
@@ -460,6 +505,7 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 			let tempCreated = false;
 			let tempName = "";
 			try {
+				sweepStaleTemps(parentFd);
 				const initial = probeTarget(parentFd, baseName);
 				assertRevision(initial, replaceOptions.expectedRevision);
 				const beforeRevision =
@@ -519,7 +565,13 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 				}
 				renameAt(parentFd, tempName, parentFd, baseName);
 				tempCreated = false;
-				fsyncFd(parentFd);
+				try {
+					fsyncFd(parentFd);
+				} catch (error) {
+					options.logger?.(
+						`workspace_fsync_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
 				return {
 					path: relPath,
 					bytes: buffer.byteLength,

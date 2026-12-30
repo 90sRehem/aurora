@@ -323,7 +323,7 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 		const latestVersion = migrations[migrations.length - 1]?.version ?? 0;
 		const storePath = join(profileDir, "aurora.sqlite");
 		try {
-			store = openStore(storePath, latestVersion);
+			store = openStore(storePath, latestVersion, { logger });
 		} catch (error) {
 			if (error instanceof StoreStartupError) {
 				throw new DaemonStartupError(error.code, error.message, 1);

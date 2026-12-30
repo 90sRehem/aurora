@@ -49,7 +49,7 @@ export function jsonSseFrame(
 	data: unknown,
 	meta: { readonly rev?: number; readonly fragmentTurnId?: string } = {},
 ): SseFrame {
-	const json = redactor.redact(JSON.stringify(data));
+	const json = JSON.stringify(redactor.redactValue(data));
 	const text = `event: ${event}\ndata: ${json}\n\n`;
 	return rawSseFrame(text, event, meta);
 }
@@ -159,6 +159,10 @@ export class SseChannel {
 		if (this.#closed || this.#overflowed) {
 			return;
 		}
+		if (frame.bytes > this.#options.maxFrameBytes) {
+			this.#triggerOverflow();
+			return;
+		}
 		if (frame.fragmentTurnId !== undefined) {
 			for (let index = this.#queue.length - 1; index >= 0; index -= 1) {
 				const existing = this.#queue[index];
@@ -208,14 +212,26 @@ export class SseChannel {
 			{ turnId: null, code: "stream_overflow", rev: this.#lastRev },
 			{ rev: this.#lastRev },
 		);
-		this.#queue.push(errorFrame);
-		this.#queueBytes += errorFrame.bytes;
 		this.#stopHeartbeat();
 		if (this.#unsubscribe !== null) {
 			this.#unsubscribe();
 			this.#unsubscribe = null;
 		}
 		this.#options.hub.release(this.#options.key, this);
+		const controller = this.#controllerRef;
+		if (controller !== null) {
+			try {
+				controller.enqueue(Buffer.from(errorFrame.text, "utf8"));
+				controller.close();
+			} catch {
+				// The stream was already cancelled or closed by the consumer.
+			}
+			this.#cleanup();
+		} else {
+			this.#closingAfterDrain = true;
+			this.#queue.push(errorFrame);
+			this.#queueBytes += errorFrame.bytes;
+		}
 		this.#notify();
 	}
 
@@ -253,6 +269,10 @@ export class SseChannel {
 		if (!this.#initialDone && this.#initialSource !== null) {
 			const frame = this.#initialSource.next();
 			if (frame !== null) {
+				if (frame.bytes > this.#options.maxFrameBytes) {
+					this.#triggerOverflow();
+					return null;
+				}
 				return frame;
 			}
 			this.#initialDone = true;
@@ -348,7 +368,7 @@ export class SseChannel {
 					this.#cleanup();
 				},
 			},
-			{ highWaterMark: 65536 },
+			new ByteLengthQueuingStrategy({ highWaterMark: 65536 }),
 		);
 		if (requestSignal !== undefined) {
 			if (requestSignal.aborted) {
@@ -440,8 +460,8 @@ export class SseHub {
 	}
 
 	release(key: string, channel?: SseChannel): void {
-		if (channel !== undefined) {
-			this.#channels.delete(channel);
+		if (channel !== undefined && !this.#channels.delete(channel)) {
+			return;
 		}
 		this.#total = Math.max(0, this.#total - 1);
 		const current = this.#perKey.get(key) ?? 0;

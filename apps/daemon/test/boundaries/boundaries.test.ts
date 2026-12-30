@@ -103,7 +103,14 @@ describe("fact ownership", () => {
 	});
 
 	test("each claimed table is reached from its owner slice only", () => {
-		const slices = collectTableSlices(findTableReferences(realFiles()));
+		const migrationPaths = new Set(
+			factClaims.flatMap((claim) =>
+				claim.writerPaths.filter((writerPath) => writerPath.endsWith("/migrations.ts")),
+			),
+		);
+		const slices = collectTableSlices(
+			findTableReferences(realFiles(), { exemptMigrationPaths: migrationPaths }),
+		);
 		for (const claim of factClaims) {
 			for (const table of claim.tables) {
 				expect(slices.get(table) ?? []).toEqual([claim.ownerSlice]);
@@ -119,6 +126,31 @@ describe("fact ownership", () => {
 		const foreign = violations.find((violation) => violation.file === "features/x/feature.ts");
 		expect(foreign?.rule).toBe("foreign-table-write");
 		expect(foreign?.table).toBe("project");
+	});
+
+	test("fails a migrations.ts outside the declared owner paths as a foreign write", () => {
+		const files = fixtureFiles("migrations-name-evasion");
+		const ownership = checkFactOwnership({ files, claims: factClaims });
+		expect(
+			ownership.some(
+				(violation) =>
+					violation.file === "features/x/migrations.ts" &&
+					violation.rule === "foreign-table-write",
+			),
+		).toBe(true);
+		const boundary = checkEffectBoundary({
+			files,
+			claims: factClaims,
+			adapterPaths,
+			infraPaths,
+		});
+		expect(
+			boundary.some(
+				(violation) =>
+					violation.file === "features/x/migrations.ts" &&
+					violation.rule === "missing-effect-context",
+			),
+		).toBe(true);
 	});
 
 	test("fails a foreign Drizzle write through an aliased handle", () => {
@@ -334,6 +366,40 @@ describe("effect boundary source checks", () => {
 		}
 	});
 
+	test("fails a mixed type and value bun:sqlite import", () => {
+		const violations = checkFixture("bun-sqlite-mixed");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/raw.ts" &&
+					violation.rule === "raw-db-import",
+			),
+		).toBe(true);
+	});
+
+	test("passes an inline type-only import from bun", () => {
+		const violations = checkFixture("bun-inline-type");
+		expect(violations).toEqual([]);
+	});
+
+	test("fails bun aliases, bracket access, globalThis.Bun and require", () => {
+		for (const name of [
+			"bun-globalthis-spawn",
+			"bun-alias-spawn",
+			"bun-bracket-spawn",
+			"bun-require-spawn",
+		]) {
+			const violations = checkFixture(name);
+			expect(
+				violations.some(
+					(violation) =>
+						violation.file.startsWith("features/x/") &&
+						violation.rule === "raw-mutator",
+				),
+			).toBe(true);
+		}
+	});
+
 	test("passes a type-only import from bun", () => {
 		const violations = checkEffectBoundary({
 			files: [
@@ -378,5 +444,7 @@ describe("effect boundary source checks", () => {
 		expect(checkFixture("exempt-dir-sibling").length).toBeGreaterThan(0);
 		expect(checkFixture("earendil-outside-adapter").length).toBeGreaterThan(0);
 		expect(checkFixture("coding-tools-import").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-sqlite-mixed").length).toBeGreaterThan(0);
+		expect(checkFixture("migrations-name-evasion").length).toBeGreaterThan(0);
 	});
 });

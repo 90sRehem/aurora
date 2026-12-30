@@ -2,12 +2,14 @@
 import {
 	closeSync,
 	constants as fsConstants,
+	lstatSync,
 	mkdirSync,
 	openSync,
+	renameSync,
+	unlinkSync,
 	writeSync,
 } from "node:fs";
-import { join } from "node:path";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HealthResponseSchema, PROTOCOL_VERSION } from "@aurora/contracts";
 import { KEYBIND_CATALOG, KEYBIND_SCOPES, keybindsDoctor, resolveKeymap } from "@aurora/domain";
@@ -19,12 +21,14 @@ import {
 } from "@aurora/runner";
 import {
 	CONFIG_FILE_MAX_BYTES,
+	OMARCHY_AURORA_TEMPLATE,
 	configInitTemplate,
 	invalidConfigFile,
 	parseConfigText,
 	readBoundedRegularFile,
 } from "../features/config";
 import { sanitizeMessage } from "../shared/errors";
+import { newPrefixedId } from "../shared/ids";
 import { resolveDaemonPort, startDaemon } from "./daemon-lifecycle";
 import { composedMigrations, composedPrepare, composedRecoveryHooks } from "./compose";
 
@@ -289,6 +293,91 @@ function runKeybinds(
 	return findings.length === 0 ? 0 : 1;
 }
 
+function writeThemeTemplateExclusive(target: string): void {
+	const fd = openSync(
+		target,
+		fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+		0o644,
+	);
+	try {
+		writeSync(fd, OMARCHY_AURORA_TEMPLATE, null, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function runTheme(
+	subcommand: string | undefined,
+	rest: readonly string[],
+	env: Record<string, string | undefined>,
+): number {
+	if (subcommand !== "install-omarchy") {
+		writeErr("usage: aurora theme install-omarchy [--force]");
+		return 1;
+	}
+	let force = false;
+	for (const argument of rest) {
+		if (argument === "--force") {
+			force = true;
+			continue;
+		}
+		writeErr("usage: aurora theme install-omarchy [--force]");
+		return 1;
+	}
+	const paths = resolveAuroraPaths(env);
+	const target = join(paths.omarchyConfigDir, "themed", "aurora.json.tpl");
+	try {
+		mkdirSync(dirname(target), { recursive: true });
+		if (!force) {
+			writeThemeTemplateExclusive(target);
+		} else {
+			let exists = true;
+			try {
+				lstatSync(target);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+					exists = false;
+				} else {
+					throw error;
+				}
+			}
+			if (!exists) {
+				writeThemeTemplateExclusive(target);
+			} else {
+				const stats = lstatSync(target);
+				if (!stats.isFile()) {
+					writeErr("error not_regular_file: existing template path is not a regular file");
+					return 1;
+				}
+				const temp = join(dirname(target), `.aurora.json.tpl.${newPrefixedId("tpl")}.tmp`);
+				try {
+					writeThemeTemplateExclusive(temp);
+					renameSync(temp, target);
+				} catch (error) {
+					try {
+						unlinkSync(temp);
+					} catch {
+						// The temp file may not have been created.
+					}
+					throw error;
+				}
+			}
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EEXIST" || code === "ELOOP") {
+			writeErr("error path_exists: template already exists; pass --force to replace it");
+			return 1;
+		}
+		writeErr(`error theme_install_failed: ${code ?? "unknown"}`);
+		return 1;
+	}
+	writeOut(
+		`installed ${target}; run omarchy-theme-refresh or switch the Omarchy theme to render it`,
+	);
+	return 0;
+}
+
 export async function main(
 	argv: readonly string[],
 	env: Record<string, string | undefined> = process.env,
@@ -301,6 +390,8 @@ export async function main(
 			return runConfig(subcommand, env);
 		case "keybinds":
 			return runKeybinds(subcommand, rest, env);
+		case "theme":
+			return runTheme(subcommand, rest, env);
 		default:
 			writeErr("usage: aurora <daemon|config|keybinds|theme> ...");
 			return 1;

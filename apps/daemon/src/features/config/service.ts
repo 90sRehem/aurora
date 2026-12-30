@@ -132,7 +132,9 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 	let lastObservedHash: string | null = null;
 	let lastPresent = false;
 
-	let lastSignature = "";
+	let lastConfigSignature = "";
+	let lastOmarchySignature = "";
+	let omarchyDirty = false;
 	let stopped = false;
 	let queue: Promise<unknown> = Promise.resolve();
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -152,7 +154,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		return run;
 	}
 
-	function fileSignature(): string {
+	function configSignature(): string {
 		try {
 			const linkStat = lstatSync(configPath);
 			let target: string | null = null;
@@ -176,6 +178,40 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		}
 	}
 
+	function omarchySignature(): string {
+		const currentDir = join(paths.omarchyStateDir, "current");
+		const themeDir = join(currentDir, "theme");
+		const manifestPath = join(themeDir, "aurora.json");
+		try {
+			const currentStats = statSync(currentDir);
+			if (!currentStats.isDirectory()) {
+				return JSON.stringify({ current: false });
+			}
+			let themePart = "missing";
+			let manifestPart = "missing";
+			try {
+				const themeStats = statSync(themeDir);
+				if (themeStats.isDirectory()) {
+					themePart = String(themeStats.ino);
+					try {
+						const manifestStats = statSync(manifestPath);
+						manifestPart = `${manifestStats.ino}:${manifestStats.size}:${manifestStats.mtimeMs}`;
+					} catch {
+						manifestPart = "missing";
+					}
+				}
+			} catch {
+				// The theme directory is absent.
+			}
+			return JSON.stringify({
+				current: String(currentStats.ino),
+				theme: themePart,
+				manifest: manifestPart,
+			});
+		} catch {
+			return JSON.stringify({ current: false });
+		}
+	}
 	function buildSnapshot(): ConfigView {
 		const errors: ConfigError[] = [];
 		if (configError !== null) {
@@ -259,6 +295,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 
 		revision += 1;
 		generation += 1;
+		omarchyDirty = false;
 		const view: ConfigView = {
 			revision,
 			theme,
@@ -275,6 +312,12 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		return view;
 	}
 
+	function repaintIfOmarchyDirty(): void {
+		if (omarchyDirty) {
+			buildSnapshot();
+		}
+	}
+
 	function processStableRead(read: BoundedReadResult): void {
 		if (read.kind === "ok") {
 			if (read.text.length === 0) {
@@ -288,6 +331,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 					lastObservedHash === hash &&
 					sameConfigError(configError, parsed.error)
 				) {
+					repaintIfOmarchyDirty();
 					return;
 				}
 				configError = parsed.error;
@@ -301,6 +345,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				lastAppliedHash === hash &&
 				configError === null
 			) {
+				repaintIfOmarchyDirty();
 				return;
 			}
 			appliedConfig = parsed.config;
@@ -313,6 +358,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		}
 		if (read.kind === "missing") {
 			if (!lastPresent && configError === null) {
+				repaintIfOmarchyDirty();
 				return;
 			}
 			appliedConfig = defaultParsedConfig();
@@ -332,6 +378,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		const error = invalidConfigFile(reason).error;
 		const marker = `invalid-kind:${reason}`;
 		if (lastPresent && lastObservedHash === marker && sameConfigError(configError, error)) {
+			repaintIfOmarchyDirty();
 			return;
 		}
 		if (error !== null) {
@@ -444,6 +491,23 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		} catch {
 			// The config directory watch still covers a missing or broken target.
 		}
+		const currentDir = join(paths.omarchyStateDir, "current");
+		try {
+			const currentStats = statSync(currentDir);
+			dirs.add(
+				currentStats.isDirectory() ? currentDir : nearestExistingAncestor(currentDir),
+			);
+		} catch {
+			dirs.add(nearestExistingAncestor(currentDir));
+		}
+		try {
+			const themeStats = statSync(join(currentDir, "theme"));
+			if (themeStats.isDirectory()) {
+				dirs.add(join(currentDir, "theme"));
+			}
+		} catch {
+			// The inner theme directory appears after the first Omarchy render.
+		}
 		return [...dirs];
 	}
 
@@ -515,15 +579,26 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			return;
 		}
 		ensureWatches();
-		const signature = fileSignature();
-		if (signature !== lastSignature) {
-			lastSignature = signature;
+		let changed = false;
+		const omarchySig = omarchySignature();
+		if (omarchySig !== lastOmarchySignature) {
+			lastOmarchySignature = omarchySig;
+			omarchyDirty = true;
+			changed = true;
+		}
+		const configSig = configSignature();
+		if (configSig !== lastConfigSignature) {
+			lastConfigSignature = configSig;
+			changed = true;
+		}
+		if (changed) {
 			scheduleReload();
 		}
 	}
 
 	function loadInitial(): void {
-		const preSignature = fileSignature();
+		const preConfigSignature = configSignature();
+		const preOmarchySignature = omarchySignature();
 		const read = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
 		if (read.kind === "missing") {
 			appliedConfig = defaultParsedConfig();
@@ -567,7 +642,9 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			lastObservedHash = `invalid-kind:${reason}`;
 			lastPresent = true;
 		}
-		lastSignature = preSignature;
+		lastConfigSignature = preConfigSignature;
+		lastOmarchySignature = preOmarchySignature;
+		omarchyDirty = false;
 		buildSnapshot();
 	}
 

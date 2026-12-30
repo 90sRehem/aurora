@@ -17,6 +17,7 @@ export {
 } from "./grant-authority/index";
 export {
 	CONFIG_FILE_MAX_BYTES,
+	OMARCHY_AURORA_TEMPLATE,
 	OMARCHY_MANIFEST_MAX_BYTES,
 	configInitTemplate,
 	createConfigService,

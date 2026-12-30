@@ -1,5 +1,31 @@
 import { KEYBIND_CATALOG, KEYBIND_SCOPES } from "@aurora/domain";
 
+export const OMARCHY_AURORA_TEMPLATE = `{
+  "name": "omarchy",
+  "mode": "{{ mode }}",
+  "palette": {
+    "bg": "{{ background }}",
+    "bgAlt": "{{ mix background foreground 4% }}",
+    "surface": "{{ mix background foreground 6% }}",
+    "surfaceAlt": "{{ mix background foreground 10% }}",
+    "border": "{{ mix background foreground 30% }}",
+    "borderMuted": "{{ mix background foreground 20% }}",
+    "fg": "{{ foreground }}",
+    "fgMuted": "{{ mix foreground background 34% }}",
+    "fgDim": "{{ mix foreground background 52% }}",
+    "accent": "{{ accent }}",
+    "selectionBg": "{{ selection_background }}",
+    "selectionFg": "{{ selection_foreground }}",
+    "success": "{{ green }}",
+    "warning": "{{ yellow }}",
+    "error": "{{ red }}",
+    "info": "{{ cyan }}",
+    "diffAdded": "{{ green }}",
+    "diffRemoved": "{{ red }}"
+  }
+}
+`;
+
 export function configInitTemplate(): string {
 	const lines: string[] = [
 		"# Aurora configuration",

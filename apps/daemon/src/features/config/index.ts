@@ -20,4 +20,4 @@ export {
 export { OMARCHY_MANIFEST_MAX_BYTES, readOmarchyManifest, type OmarchyReadState } from "./omarchy";
 export { isPresetTheme, themePresets, type ThemePreset } from "./presets";
 export { readBoundedRegularFile, type BoundedReadResult } from "./read-safe";
-export { configInitTemplate } from "./template";
+export { OMARCHY_AURORA_TEMPLATE, configInitTemplate } from "./template";

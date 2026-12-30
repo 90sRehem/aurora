@@ -1,0 +1,257 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { composedMigrations } from "../../src/app/compose";
+import { adapterPaths, factClaims, infraPaths } from "../../src/app/fact-registry";
+import { openStore, runMigrations } from "../../src/shared/store";
+import { testRoot } from "../support";
+import { checkEffectBoundary } from "./effect-boundary";
+import { checkFactOwnership, collectTableSlices, type FactClaimLike } from "./fact-ownership";
+import { checkImportDirection, checkReexportLeaks } from "./import-direction";
+import { loadSourceTree, type SourceFile } from "./source-tree";
+import { findTableReferences } from "./table-references";
+
+const realSourceRoot = join(import.meta.dir, "../../src");
+const fixturesRoot = join(import.meta.dir, "fixtures");
+
+function realFiles(): readonly SourceFile[] {
+	return loadSourceTree(realSourceRoot);
+}
+
+function fixtureFiles(name: string): readonly SourceFile[] {
+	return loadSourceTree(join(fixturesRoot, name, "src"));
+}
+
+function migratedStoreTables(): readonly string[] {
+	const profileDir = join(testRoot(), "boundary-store");
+	mkdirSync(profileDir, { recursive: true });
+	const store = openStore(join(profileDir, "aurora.sqlite"), composedMigrations().length);
+	runMigrations({
+		store,
+		migrations: composedMigrations(),
+		profileDir,
+		instanceId: "boundary",
+		now: () => new Date("2026-12-29T12:00:00.000Z"),
+	});
+	const rows = store.sqlite
+		.query(
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+		)
+		.all() as Array<{ name: string }>;
+	const names = rows.map((row) => row.name).toSorted();
+	store.sqlite.close();
+	return names;
+}
+
+describe("import direction", () => {
+	test("passes on the real source tree", () => {
+		expect(checkImportDirection(realFiles())).toEqual([]);
+		expect(checkReexportLeaks(realFiles())).toEqual([]);
+	});
+
+	test("fails an upward import naming file and rule", () => {
+		const violations = checkImportDirection(fixtureFiles("upward-import"));
+		const upward = violations.find((violation) => violation.file === "entities/project/leak.ts");
+		expect(upward?.rule).toBe("upward-import");
+	});
+
+	test("fails a same-layer import between two slices", () => {
+		const violations = checkImportDirection(fixtureFiles("same-layer-import"));
+		const sameLayer = violations.find((violation) => violation.file === "features/x/a.ts");
+		expect(sameLayer?.rule).toBe("same-layer-import");
+		expect(sameLayer?.detail).toContain("features/y");
+	});
+
+	test("fails a deep import past another slice's index.ts", () => {
+		const violations = checkImportDirection(fixtureFiles("cross-slice-internal-import"));
+		const deep = violations.find((violation) => violation.file === "features/x/a.ts");
+		expect(deep?.rule).toBe("slice-facade");
+		expect(deep?.resolved).toBe("entities/project/repository.ts");
+	});
+
+	test("fails when shared imports an upper-layer slice", () => {
+		const violations = checkImportDirection(fixtureFiles("shared-imports-slice"));
+		const shared = violations.find((violation) => violation.file === "shared/leak.ts");
+		expect(shared?.rule).toBe("shared-imports-slice");
+	});
+
+	test("fails a transitive re-export leak from a slice index", () => {
+		const violations = checkReexportLeaks(fixtureFiles("reexport-leak"));
+		const leak = violations.find((violation) => violation.file === "features/x/index.ts");
+		expect(leak?.rule).toBe("reexport-leak");
+		expect(leak?.resolved).toBe("entities/project/repository.ts");
+	});
+});
+
+describe("fact ownership", () => {
+	test("passes on the real source tree and its migrated store", () => {
+		const storeTables = migratedStoreTables();
+		expect(storeTables).toEqual(["auth_grant", "effect_audit", "grant_request", "project"]);
+		expect(
+			checkFactOwnership({ files: realFiles(), claims: factClaims, storeTables }),
+		).toEqual([]);
+	});
+
+	test("each claimed table is reached from its owner slice only", () => {
+		const slices = collectTableSlices(findTableReferences(realFiles()));
+		for (const claim of factClaims) {
+			for (const table of claim.tables) {
+				expect(slices.get(table) ?? []).toEqual([claim.ownerSlice]);
+			}
+		}
+	});
+
+	test("fails a foreign raw SQL write", () => {
+		const violations = checkFactOwnership({
+			files: fixtureFiles("foreign-table-write"),
+			claims: factClaims,
+		});
+		const foreign = violations.find((violation) => violation.file === "features/x/feature.ts");
+		expect(foreign?.rule).toBe("foreign-table-write");
+		expect(foreign?.table).toBe("project");
+	});
+
+	test("fails a foreign Drizzle write through an aliased handle", () => {
+		const violations = checkFactOwnership({
+			files: fixtureFiles("aliased-handle-write"),
+			claims: factClaims,
+		});
+		const foreign = violations.find((violation) => violation.file === "features/x/feature.ts");
+		expect(foreign?.rule).toBe("foreign-table-write");
+		expect(foreign?.table).toBe("project");
+	});
+
+	test("passes when a table name only appears in comments and non-query strings", () => {
+		const violations = checkFactOwnership({
+			files: fixtureFiles("comment-mention"),
+			claims: factClaims,
+		});
+		expect(violations).toEqual([]);
+	});
+
+	test("fails a migrated store table that no claim declares", () => {
+		const violations = checkFactOwnership({
+			files: [],
+			claims: factClaims,
+			storeTables: ["ghost_table"],
+		});
+		expect(violations.length).toBe(1);
+		expect(violations[0]?.rule).toBe("unclaimed-table");
+		expect(violations[0]?.file).toBe("<store>");
+	});
+
+	test("fails when two claims name one table", () => {
+		const doubled: FactClaimLike[] = [
+			...factClaims,
+			{ id: "ghost", ownerSlice: "entities/project", tables: ["project"], writerPaths: [] },
+		];
+		const violations = checkFactOwnership({ files: [], claims: doubled });
+		expect(violations.some((violation) => violation.rule === "duplicate-claim")).toBe(true);
+	});
+});
+
+function checkFixture(name: string) {
+	return checkEffectBoundary({
+		files: fixtureFiles(name),
+		claims: factClaims,
+		adapterPaths,
+		infraPaths,
+	});
+}
+
+describe("effect boundary source checks", () => {
+
+	test("passes on the real source tree", () => {
+		expect(
+			checkEffectBoundary({
+				files: realFiles(),
+				claims: factClaims,
+				adapterPaths,
+				infraPaths,
+			}),
+		).toEqual([]);
+	});
+
+	test("fails a raw sqlite import outside shared/store", () => {
+		const violations = checkFixture("raw-handle-import");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/raw.ts" && violation.rule === "raw-db-import",
+			),
+		).toBe(true);
+	});
+
+	test("fails a raw handle reached outside app and writer paths", () => {
+		const violations = checkEffectBoundary({
+			files: [{ path: "features/x/reader.ts", text: "export const handle = store.sqlite;" }],
+			claims: factClaims,
+			adapterPaths,
+			infraPaths,
+		});
+		expect(violations.some((violation) => violation.rule === "raw-handle-access")).toBe(true);
+	});
+
+	test("fails non-literal SQL outside shared/store", () => {
+		const violations = checkFixture("dynamic-sql");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "entities/project/dynamic.ts" &&
+					violation.rule === "dynamic-sql",
+			),
+		).toBe(true);
+	});
+
+	test("fails EffectContext and EffectPermit minting outside entities/authority", () => {
+		const contextViolations = checkFixture("effect-context-forgery");
+		expect(
+			contextViolations.some(
+				(violation) =>
+					violation.file === "features/x/forge.ts" &&
+					violation.rule === "effect-context-mint",
+			),
+		).toBe(true);
+		const permitViolations = checkFixture("permit-forgery");
+		expect(
+			permitViolations.some(
+				(violation) =>
+					violation.file === "features/x/forge.ts" && violation.rule === "permit-mint",
+			),
+		).toBe(true);
+	});
+
+	test("fails a claimed-table write in a function without an EffectContext", () => {
+		const violations = checkFixture("unrecorded-write");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "entities/project/repository.ts" &&
+					violation.rule === "missing-effect-context",
+			),
+		).toBe(true);
+	});
+
+	test("fails a raw fs mutator outside adapter and infra paths", () => {
+		const violations = checkFixture("raw-fs-write");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/fs-write.ts" && violation.rule === "raw-mutator",
+			),
+		).toBe(true);
+	});
+
+	test("passes a raw fs mutator inside an infra path", () => {
+		expect(checkFixture("raw-fs-allowed")).toEqual([]);
+	});
+
+	test("every effect boundary fixture produces its expected rule", () => {
+		expect(checkFixture("raw-handle-import").length).toBeGreaterThan(0);
+		expect(checkFixture("dynamic-sql").length).toBeGreaterThan(0);
+		expect(checkFixture("effect-context-forgery").length).toBeGreaterThan(0);
+		expect(checkFixture("permit-forgery").length).toBeGreaterThan(0);
+		expect(checkFixture("unrecorded-write").length).toBeGreaterThan(0);
+		expect(checkFixture("raw-fs-write").length).toBeGreaterThan(0);
+	});
+});

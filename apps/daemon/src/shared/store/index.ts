@@ -60,6 +60,7 @@ export type RunMigrationsOptions = {
 export type TxScope = {
 	readonly db: DrizzleDb;
 	afterCommit(fn: () => void): void;
+	afterRollback(fn: () => void): void;
 };
 
 export type ExclusiveLock = {
@@ -306,6 +307,7 @@ export function runMigrations(options: RunMigrationsOptions): MigrationOutcome {
 
 export function unitOfWork<T>(store: Store, fn: (tx: TxScope) => T): T {
 	const afterCommit: Array<() => void> = [];
+	const afterRollback: Array<() => void> = [];
 	let result: T;
 	try {
 		const transaction = store.sqlite.transaction(() => {
@@ -313,6 +315,9 @@ export function unitOfWork<T>(store: Store, fn: (tx: TxScope) => T): T {
 				db: store.db,
 				afterCommit(callback) {
 					afterCommit.push(callback);
+				},
+				afterRollback(callback) {
+					afterRollback.push(callback);
 				},
 			};
 			const value = fn(scope);
@@ -331,6 +336,14 @@ export function unitOfWork<T>(store: Store, fn: (tx: TxScope) => T): T {
 		result = transaction();
 	} catch (error) {
 		afterCommit.length = 0;
+		const rollbacks = afterRollback.splice(0);
+		for (const callback of rollbacks) {
+			try {
+				callback();
+			} catch {
+				// A rollback hook must not hide the error that caused the rollback.
+			}
+		}
 		throw error;
 	}
 	for (const callback of afterCommit) {

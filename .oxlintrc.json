@@ -22,6 +22,7 @@
 		"**/dist/**",
 		"**/.turbo/**",
 		"**/.specs/**",
-		"**/coverage/**"
+		"**/coverage/**",
+		"**/test/boundaries/fixtures/**"
 	]
 }

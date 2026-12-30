@@ -33,4 +33,37 @@ export const StopRequestSchema = z.strictObject({
 
 export type StopRequest = z.infer<typeof StopRequestSchema>;
 
+export const ApprovalPolicySchema = z.enum(["ask", "auto_workspace"]);
+export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+
+export const ProjectStatusSchema = z.enum(["active", "paused", "archived"]);
+export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
+
+export const ProjectSchema = z.strictObject({
+	id: z.string(),
+	name: z.string(),
+	rootPath: z.string(),
+	defaultBranch: z.string(),
+	approvalPolicy: ApprovalPolicySchema,
+	status: ProjectStatusSchema,
+	createdAt: z.string(),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
+export const CreateProjectRequestSchema = z.strictObject({
+	name: z.string(),
+	rootPath: z.string(),
+	defaultBranch: z.string().optional(),
+	approvalPolicy: ApprovalPolicySchema.optional(),
+});
+export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
+
+export const ProjectListResponseSchema = z.strictObject({
+	projects: z.array(ProjectSchema),
+});
+
+export const ProjectResponseSchema = z.strictObject({
+	project: ProjectSchema,
+});
+
 export type ContractsPackage = "@aurora/contracts";

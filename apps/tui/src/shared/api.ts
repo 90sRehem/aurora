@@ -90,6 +90,13 @@ export type AuroraClient = {
 	getFiles(input: { readonly scope: FilesScope; readonly id?: string; readonly path?: string }): Promise<FilesResponse>;
 	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
+	resolveApproval(id: string, input: {
+		readonly action: "approve" | "deny" | "reply";
+		readonly digest: string;
+		readonly grantScope?: "once" | "session" | "always";
+		readonly note?: string;
+		readonly optionId?: string;
+	}): Promise<Approval>;
 	sendMessage(id: string, input: { requestId: string; content: string; mode?: "send" | "steer"; turnId?: string }): Promise<MessageReceipt>;
 	abortSession(id: string): Promise<void>;
 	closeSession(id: string): Promise<Session>;
@@ -233,6 +240,14 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 				input,
 			);
 			return body.session;
+		},
+		async resolveApproval(id, input) {
+			const body = await request<{ approval: Approval }>(
+				"POST",
+				`/api/approvals/${encodeURIComponent(id)}/resolve`,
+				input,
+			);
+			return body.approval;
 		},
 		async sendMessage(id, input) {
 			return await request<MessageReceipt>(

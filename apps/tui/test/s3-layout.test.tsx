@@ -207,6 +207,18 @@ class S3FakeClient implements AuroraClient {
 		const found = this.sessions.find((session) => session.id === id) ?? makeSession({ id });
 		return { ...found, ...input };
 	}
+	async resolveApproval(id: string): Promise<Approval> {
+		const found = this.approvals.find((approval) => approval.id === id) ?? this.makeApprovalStub(id);
+		return { ...found, status: "approved" };
+	}
+	private makeApprovalStub(id: string): Approval {
+		return {
+			id, kind: "tool_permission", sourceType: "session", sourceId: "ses_1", sourceTurnId: null,
+			title: "read", prompt: "Allow?", options: null, preview: "", inspectable: true, isolation: "none",
+			status: "pending", resolutionAction: null, resolutionNote: null, resolvedAt: null,
+			createdAt: "2026-12-30T10:00:00.000Z", rev: 1, allowedScopes: ["once"], root: { kind: "project", path: "/tmp/project" }, digest: "d",
+		};
+	}
 	async sendMessage(id: string, input: { requestId: string; content: string }) {
 		this.sent.push({ id, content: input.content });
 		return {

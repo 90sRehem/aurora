@@ -135,6 +135,9 @@ function makeApproval(overrides: Partial<Approval> = {}): Approval {
 		resolvedAt: null,
 		createdAt: "2026-12-30T10:00:00.000Z",
 		rev: 1,
+		allowedScopes: ["once"],
+		root: { kind: "project", path: "/tmp/project" },
+		digest: "digest-1",
 		...overrides,
 	};
 }
@@ -278,6 +281,9 @@ function makeClientWithHandlers(
 			const updated = { ...found, ...input };
 			world.sessions = world.sessions.map((session) => (session.id === id ? updated : session));
 			return updated;
+		},
+		async resolveApproval(id) {
+			return { ...makeApproval({ id, status: "approved" }) };
 		},
 		async sendMessage(id, input) {
 			world.sent.push({ id, content: input.content });

@@ -7,6 +7,7 @@ import {
 	sanitizeDisplay,
 	chordFromKeyEvent,
 	layoutFor,
+	nextAttention,
 	rankPaletteItems,
 	resolveKeymap,
 	KEYBIND_SCOPES,
@@ -101,6 +102,13 @@ function keyCharOf(key: {
 	return null;
 }
 
+function sortApprovals(approvals: readonly CockpitState["approvals"][number][]): CockpitState["approvals"] {
+	return [...approvals].toSorted((left, right) => {
+		if (left.createdAt === right.createdAt) return left.id.localeCompare(right.id);
+		return left.createdAt < right.createdAt ? -1 : 1;
+	});
+}
+
 function errorCodeOf(error: unknown): string {
 	if (error instanceof ApiRequestError) {
 		return error.code;
@@ -189,7 +197,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		options.createClient ??
 		((target: ReconnectTarget) =>
 			createHttpAuroraClient({ baseUrl: target.baseUrl, token: target.token }));
-	const now = options.now ?? (() => Date.now());
+	const nowRef = useRef(options.now ?? (() => Date.now()));
+	const now = nowRef.current;
 	const dimensions = useTerminalDimensions();
 	const composerRef = useRef<TextareaRenderable | null>(null);
 	const clientRef = useRef<AuroraClient>(options.client);
@@ -231,6 +240,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		recentFiles: [],
 		skills: [],
 		turnSettleVersion: 0,
+		focusedApprovalId: null,
+		approvalNotice: null,
+		noteField: null,
 		instanceId: options.initialInstanceId ?? null,
 		daemonVersion: 2,
 		lastSeq: 0,
@@ -250,6 +262,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const instanceIdRef = useRef<string | null>(options.initialInstanceId ?? null);
 	const bootedRef = useRef(false);
 	const attemptReconnectRef = useRef<() => Promise<void>>(async () => {});
+	const approvalArmAtRef = useRef(0);
+	const lastResolveAtRef = useRef(0);
+	const focusBeforeApprovalRef = useRef<FocusPane>("chat");
 	const patch = useCallback((updater: (current: CockpitState) => CockpitState) => {
 		setState((current) => updater(current));
 	}, []);
@@ -423,7 +438,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			const data = event.data;
 			if (event.event === "snapshot" && isRecord(data)) {
 				const approvals = Array.isArray(data.approvals) ? data.approvals : [];
-				setState((current) => ({ ...current, approvals: approvals as CockpitState["approvals"] }));
+				setState((current) => ({
+					...current,
+					approvals: sortApprovals(approvals as CockpitState["approvals"]),
+				}));
 				return;
 			}
 			if (event.event === "approval_created" && isRecord(data)) {
@@ -432,16 +450,41 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					if (current.approvals.some((approval) => approval.id === id)) {
 						return current;
 					}
-					return { ...current, approvals: [...current.approvals, data as unknown as CockpitState["approvals"][number]] };
+					return {
+						...current,
+						approvals: sortApprovals([
+							...current.approvals,
+							data as unknown as CockpitState["approvals"][number],
+						]),
+					};
 				});
 				return;
 			}
 			if (event.event === "approval_resolved" && isRecord(data)) {
 				const id = typeof data.id === "string" ? data.id : "";
-				setState((current) => ({
-					...current,
-					approvals: current.approvals.filter((approval) => approval.id !== id),
-				}));
+				setState((current) => {
+					const remaining = current.approvals.filter((approval) => approval.id !== id);
+					const focusedRemoved = current.focusedApprovalId === id;
+					let focusedApprovalId = current.focusedApprovalId;
+					let focus = current.focus;
+					if (focusedRemoved) {
+						const remainingSorted = sortApprovals(remaining);
+						const next = remainingSorted[0] ?? null;
+						focusedApprovalId = next?.id ?? null;
+					}
+					if (remaining.length === 0 && focus === "needs") {
+						focus = focusBeforeApprovalRef.current;
+						focusedApprovalId = null;
+					}
+					return {
+						...current,
+						approvals: remaining,
+						focusedApprovalId,
+						focus,
+						noteField: current.noteField?.approvalId === id ? null : current.noteField,
+						approvalNotice: current.approvalNotice?.approvalId === id ? null : current.approvalNotice,
+					};
+				});
 			}
 		},
 		[],
@@ -910,6 +953,17 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		state.centerTab,
 		state.sessionListVersion,
 	]);
+
+	const focusedApproval = state.approvals.find(
+		(approval) => approval.id === state.focusedApprovalId,
+	) ?? null;
+	const focusedApprovalSignature =
+		focusedApproval === null
+			? ""
+			: `${focusedApproval.id}:${focusedApproval.rev}:${focusedApproval.digest}:${focusedApproval.title}:${focusedApproval.preview}:${focusedApproval.prompt}`;
+	useEffect(() => {
+		approvalArmAtRef.current = now() + 400;
+	}, [focusedApprovalSignature, now]);
 
 	const keymap = useMemo<KeybindMap>(() => {
 		const fallback = resolveKeymap();
@@ -1426,6 +1480,159 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[dimensions.width],
 	);
 
+	const focusApprovals = useCallback(() => {
+		const current = stateRef.current;
+		if (current.focus !== "needs") {
+			focusBeforeApprovalRef.current = current.focus;
+		}
+		const sorted = sortApprovals(current.approvals);
+		const oldest = sorted[0]?.id ?? null;
+		approvalArmAtRef.current = now() + 400;
+		setState((prev) => ({
+			...prev,
+			rightTab: "needs",
+			focus: "needs",
+			mode: "NORMAL",
+			overlay: { kind: "none" },
+			focusedApprovalId: oldest,
+			approvalNotice: null,
+			noteField: null,
+			...(dimensions.width < 120 ? { rightDrawerOpen: true } : {}),
+			stored: {
+				...prev.stored,
+				right: { ...prev.stored.right, tab: "needs" },
+			},
+		}));
+	}, [dimensions.width, now]);
+
+	const sendApprovalResolution = useCallback(
+		async (
+			approval: CockpitState["approvals"][number],
+			action: "approve" | "deny" | "reply",
+			grantScope?: "once" | "session",
+			note?: string,
+		): Promise<void> => {
+			const nowMs = now();
+			if (nowMs < approvalArmAtRef.current) return;
+			if (nowMs - lastResolveAtRef.current < 400) return;
+			lastResolveAtRef.current = nowMs;
+			approvalArmAtRef.current = nowMs + 400;
+			try {
+				await client.resolveApproval(approval.id, {
+					action,
+					digest: approval.digest,
+					...(grantScope === undefined ? {} : { grantScope }),
+					...(note === undefined ? {} : { note }),
+				});
+				setState((current) => {
+					const ordered = sortApprovals(current.approvals);
+					const index = ordered.findIndex((item) => item.id === approval.id);
+					const after =
+						ordered.slice(index + 1).find((item) => item.id !== approval.id) ??
+						ordered.find((item) => item.id !== approval.id) ??
+						null;
+					return {
+						...current,
+						focusedApprovalId: after?.id ?? null,
+						approvalNotice: null,
+						noteField:
+							current.noteField?.approvalId === approval.id ? null : current.noteField,
+					};
+				});
+			} catch (error) {
+				if (error instanceof ApiRequestError && error.code === "approval_already_resolved") {
+					const currentStatus =
+						typeof error.body.currentStatus === "string"
+							? error.body.currentStatus
+							: "resolved";
+					setState((prev) => ({
+						...prev,
+						approvalNotice: {
+							approvalId: approval.id,
+							text: `já resolvida (${sanitizeDisplay(currentStatus)})`,
+						},
+					}));
+					return;
+				}
+				const code = sanitizeDisplay(errorCodeOf(error));
+				setState((prev) => ({
+					...prev,
+					approvalNotice: { approvalId: approval.id, text: code },
+				}));
+				setStatusMessage(`erro: ${code}`);
+			}
+		},
+		[client, now, setStatusMessage],
+	);
+
+	const openApprovalNote = useCallback(() => {
+		const current = stateRef.current;
+		const approval = current.approvals.find((item) => item.id === current.focusedApprovalId);
+		if (approval === undefined) return;
+		setState((prev) => ({
+			...prev,
+			noteField: { approvalId: approval.id, text: "", error: null },
+		}));
+	}, []);
+
+	const submitApprovalNote = useCallback(async () => {
+		const current = stateRef.current;
+		const note = current.noteField;
+		if (note === null) return;
+		const trimmed = note.text.trim();
+		if (trimmed.length < 1 || trimmed.length > 2000) {
+			setState((prev) => ({
+				...prev,
+				noteField: { ...note, error: "nota deve ter 1..2000 caracteres" },
+			}));
+			return;
+		}
+		const approval = current.approvals.find((item) => item.id === note.approvalId);
+		if (approval === undefined) return;
+		await sendApprovalResolution(approval, "reply", undefined, trimmed);
+	}, [sendApprovalResolution]);
+
+	const openApprovalSource = useCallback(() => {
+		const current = stateRef.current;
+		const approval = current.approvals.find((item) => item.id === current.focusedApprovalId);
+		if (approval === undefined || approval.sourceType !== "session") return;
+		const session = current.sessions.find((item) => item.id === approval.sourceId);
+		if (session === undefined) return;
+		selectSession(approval.sourceId);
+	}, [selectSession]);
+
+	const jumpNextAttention = useCallback(() => {
+		const current = stateRef.current;
+		const target = nextAttention(current.sessions, current.activeSessionId);
+		if (target === null) {
+			setStatusMessage("nenhuma sessão pendente");
+			patch((prevOverlay) => ({ ...prevOverlay, overlay: { kind: "none" } }));
+			return;
+		}
+		const rightTab: RightTab = target.agentState === "needs_input" ? "needs" : "diff";
+		setState((prev) => {
+			const changed = prev.activeSessionId !== target.id;
+			return {
+				...prev,
+				activeSessionId: target.id,
+				activeProjectId: target.projectId,
+				...(changed ? { entries: [], turns: [], fragment: null, lastSeq: 0 } : {}),
+				centerTab: "chat",
+				focus: "chat",
+				mode: "NORMAL",
+				overlay: { kind: "none" },
+				rightTab,
+				...(dimensions.width < 120 ? { rightDrawerOpen: true } : {}),
+				stored: {
+					...prev.stored,
+					activeSessionId: target.id,
+					center: { ...prev.stored.center, tab: "chat" },
+					right: { ...prev.stored.right, tab: rightTab },
+				},
+			};
+		});
+	}, [dimensions.width, patch, setStatusMessage]);
+
 	const runLeaderAction = useCallback(
 		(action: string) => {
 			switch (action) {
@@ -1467,7 +1674,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					}));
 					return;
 				case "focus_approvals":
-					openRightPane("needs", "needs");
+					focusApprovals();
 					return;
 				case "focus_files":
 					openRightPane("files", "files");
@@ -1513,8 +1720,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					patch((current) => ({ ...current, overlay: { kind: "none" } }));
 					return;
 				case "next_attention":
-					setStatusMessage("nenhuma sessão pendente");
-					patch((current) => ({ ...current, overlay: { kind: "none" } }));
+					jumpNextAttention();
 					return;
 				case "toggle_smart_zone":
 					setStored((stored) => ({ ...stored, smartZoneCollapsed: !stored.smartZoneCollapsed }));
@@ -1529,6 +1735,8 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		},
 		[
 			cycleLeftSidebar,
+			focusApprovals,
+			jumpNextAttention,
 			openBoard,
 			openPalette,
 			openRightPane,
@@ -1575,7 +1783,43 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					setStatusMessage("nada em execução para direcionar");
 					return;
 				case "focus_approvals":
-					openRightPane("needs", "needs");
+					focusApprovals();
+					return;
+				case "approve": {
+					const current = stateRef.current;
+					const approval = current.approvals.find(
+						(item) => item.id === current.focusedApprovalId,
+					);
+					if (approval !== undefined) {
+						void sendApprovalResolution(approval, "approve", "once");
+					}
+					return;
+				}
+				case "approve_session": {
+					const current = stateRef.current;
+					const approval = current.approvals.find(
+						(item) => item.id === current.focusedApprovalId,
+					);
+					if (approval !== undefined && approval.allowedScopes.includes("session")) {
+						void sendApprovalResolution(approval, "approve", "session");
+					}
+					return;
+				}
+				case "deny": {
+					const current = stateRef.current;
+					const approval = current.approvals.find(
+						(item) => item.id === current.focusedApprovalId,
+					);
+					if (approval !== undefined) {
+						void sendApprovalResolution(approval, "deny");
+					}
+					return;
+				}
+				case "reply":
+					openApprovalNote();
+					return;
+				case "open_source":
+					openApprovalSource();
 					return;
 				case "focus_files":
 					openRightPane("files", "files");
@@ -1674,12 +1918,16 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			adjustSidebar,
 			cycleBoardFilter,
 			cycleLeftSidebar,
+			focusApprovals,
+			openApprovalNote,
+			openApprovalSource,
 			openNewSessionForm,
 			openPalette,
 			openRegisterProjectForm,
 			openRightPane,
 			quit,
 			runLeaderAction,
+			sendApprovalResolution,
 			setStatusMessage,
 			setStored,
 			submitDraft,
@@ -1859,6 +2107,43 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		}
 		const current = stateRef.current;
 		const chord = chordFromKeyEvent(key);
+		if (current.noteField !== null) {
+			key.preventDefault();
+			key.stopPropagation();
+			const note = current.noteField;
+			if (key.name === "escape") {
+				patch((prev) => ({ ...prev, noteField: null }));
+				return;
+			}
+			if (key.name === "enter" || key.name === "return") {
+				void submitApprovalNote();
+				return;
+			}
+			if (key.name === "backspace") {
+				patch((prev) => ({
+					...prev,
+					noteField: { ...note, text: note.text.slice(0, -1), error: null },
+				}));
+				return;
+			}
+			const character = keyCharOf(key);
+			if (character !== null) {
+				patch((prev) => ({
+					...prev,
+					noteField: {
+						...note,
+						text: `${note.text}${character}`.slice(0, 2000),
+						error: null,
+					},
+				}));
+			}
+			return;
+		}
+		if (current.focus === "needs" && current.mode === "NORMAL" && key.repeated === true) {
+			key.preventDefault();
+			key.stopPropagation();
+			return;
+		}
 		if (current.form.kind !== "none") {
 			key.preventDefault();
 			key.stopPropagation();
@@ -2039,7 +2324,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			key.stopPropagation();
 			if (chord !== null) {
 				for (const action of actionsForKeymap(keymap, "next", chord)) {
-					runLeaderAction(action);
+					runLeaderAction(action === "attention" ? "next_attention" : action);
 					return;
 				}
 			}
@@ -2213,6 +2498,18 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	usePaste((event) => {
 		const current = stateRef.current;
 		const rawText = new TextDecoder().decode(event.bytes);
+		if (current.noteField !== null) {
+			const note = current.noteField;
+			patch((prev) => ({
+				...prev,
+				noteField: {
+					...note,
+					text: `${note.text}${singleLineText(rawText)}`.slice(0, 2000),
+					error: null,
+				},
+			}));
+			return;
+		}
 		if (current.overlay.kind === "palette") {
 			const overlay = current.overlay;
 			patch((prev) => ({

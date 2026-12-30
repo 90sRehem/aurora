@@ -18,10 +18,43 @@ export type RightPaneProps = {
 	readonly sessions: readonly Session[];
 };
 
-function approvalLine(approval: Approval): string {
-	const title = sanitizeDisplay(approval.title);
-	const kind = sanitizeDisplay(approval.kind);
-	return `${kind} · ${title}`;
+function approvalKindLabel(approval: Approval): string {
+	if (approval.kind === "factory_gate") return "gate";
+	if (approval.kind === "merge_authorization") return "merge";
+	const word = approval.title.trim().split(/\s+/)[0] ?? "tool";
+	if (word === "bash") return "shell";
+	if (word === "read" || word === "write" || word === "edit") return word;
+	return "tool";
+}
+
+function approvalScopeLabel(approval: Approval): string {
+	if (approval.kind === "factory_gate" || approval.kind === "merge_authorization") {
+		return sanitizeDisplay(approval.title);
+	}
+	return approval.allowedScopes[0] ?? "once";
+}
+
+function approvalLocation(
+	approval: Approval,
+	projects: readonly Project[],
+	sessions: readonly Session[],
+): string {
+	const session =
+		approval.sourceType === "session"
+			? (sessions.find((candidate) => candidate.id === approval.sourceId) ?? null)
+			: null;
+	const project =
+		session !== null && session.projectId !== null
+			? (projects.find((candidate) => candidate.id === session.projectId) ?? null)
+			: (projects.find((candidate) => candidate.id === approval.sourceId) ?? null);
+	const projectName = project === null ? "?" : sanitizeDisplay(project.name);
+	const label =
+		session === null
+			? "main"
+			: session.worktree === null
+				? "main"
+				: sanitizeDisplay(session.worktree.label);
+	return `${projectName} / ${label}`;
 }
 
 export function RightPane(props: RightPaneProps) {
@@ -55,19 +88,76 @@ export function RightPane(props: RightPaneProps) {
 				</text>
 			</box>
 			{props.tab === "needs" ? (
-				<box flexDirection="column" backgroundColor={bg} flexGrow={1}>
+				<scrollbox flexDirection="column" backgroundColor={bg} flexGrow={1}>
 					{props.approvals.length === 0 ? (
 						<text fg={palette.fg} bg={bg} wrapMode="word">
 							{"✓ Nenhuma aprovação pendente."}
 						</text>
 					) : (
-						props.approvals.map((approval) => (
-							<text key={approval.id} fg={palette.fg} bg={bg} wrapMode="word">
-								{approvalLine(approval)}
-							</text>
-						))
+						props.approvals.map((approval) => {
+							const focused = props.controller.state.focusedApprovalId === approval.id;
+							const notice =
+								props.controller.state.approvalNotice?.approvalId === approval.id
+									? props.controller.state.approvalNotice.text
+									: null;
+							const note =
+								props.controller.state.noteField?.approvalId === approval.id
+									? props.controller.state.noteField
+									: null;
+							const keys = [
+								"[a] Aprovar",
+								"[d] Recusar",
+								...(approval.allowedScopes.includes("session") ? ["[s] Sessão"] : []),
+								"[r] Nota",
+							].join("  ");
+							const rootPrefix = approval.root.kind === "worktree" ? "wt" : "main";
+							return (
+								<box
+									key={approval.id}
+									flexDirection="column"
+									border
+									borderStyle="single"
+									borderColor={focused ? palette.accent : palette.borderMuted}
+									backgroundColor={bg}
+									flexShrink={0}
+								>
+									<text fg={focused ? palette.accent : palette.fg} bg={bg} wrapMode="word">
+										{`${approvalKindLabel(approval)} · ${approvalScopeLabel(approval)} (${approvalLocation(approval, props.projects, props.sessions)})`}
+									</text>
+									<text fg={palette.fg} bg={bg} wrapMode="word">
+										{sanitizeDisplay(approval.preview === "" ? approval.prompt : approval.preview)}
+									</text>
+									<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+										{`em: ${rootPrefix} ${sanitizeDisplay(approval.root.path)}`}
+									</text>
+									<text fg={palette.fgMuted} bg={bg} wrapMode="word">
+										{keys}
+									</text>
+									{notice !== null ? (
+										<text fg={palette.warning} bg={bg} wrapMode="word">
+											{sanitizeDisplay(notice)}
+										</text>
+									) : null}
+									{note !== null ? (
+										<box flexDirection="column" backgroundColor={bg}>
+											<text fg={palette.accent} bg={bg} wrapMode="word">
+												{`Nota: ${sanitizeDisplay(note.text)}`}
+											</text>
+											<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+												{"[enter] enviar · [esc] cancelar"}
+											</text>
+											{note.error !== null ? (
+												<text fg={palette.error} bg={bg} wrapMode="word">
+													{sanitizeDisplay(note.error)}
+												</text>
+											) : null}
+										</box>
+									) : null}
+								</box>
+							);
+						})
 					)}
-				</box>
+				</scrollbox>
 			) : null}
 			{props.tab === "files" ? (
 				<box flexDirection="column" backgroundColor={bg} flexGrow={1}>

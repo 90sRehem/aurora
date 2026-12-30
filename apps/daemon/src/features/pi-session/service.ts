@@ -533,6 +533,7 @@ function approvalActionDigest(input: {
 	readonly expectedRevision: string | null;
 	readonly argv: readonly string[];
 	readonly contentSha256: string;
+	readonly root: { readonly kind: "worktree" | "project" | "cwd"; readonly path: string };
 }): string {
 	const canonical = JSON.stringify({
 		tool: input.tool,
@@ -542,8 +543,41 @@ function approvalActionDigest(input: {
 		expectedRevision: input.expectedRevision,
 		argv: [...input.argv],
 		contentSha256: input.contentSha256,
+		root: { kind: input.root.kind, path: input.root.path },
 	});
 	return sha256Hex(canonical);
+}
+
+function approvalRootOf(
+	session: SessionRecord,
+	projectRoot: string,
+): { readonly kind: "worktree" | "project" | "cwd"; readonly path: string } {
+	if (session.worktreeProvider !== null) {
+		return { kind: "worktree", path: session.worktreePath ?? session.cwd };
+	}
+	if (session.projectId === null) {
+		return { kind: "cwd", path: session.cwd };
+	}
+	return { kind: "project", path: projectRoot };
+}
+
+function approvalDigestRoot(record: ApprovalRecord): { readonly kind: "worktree" | "project" | "cwd"; readonly path: string } | null {
+	try {
+		const parsed = JSON.parse(record.contextJson) as { root?: unknown } | null;
+		if (parsed === null || typeof parsed !== "object") return null;
+		const root = (parsed as { root?: unknown }).root;
+		if (root === null || typeof root !== "object") return null;
+		const raw = root as { kind?: unknown; path?: unknown };
+		if (
+			(raw.kind === "worktree" || raw.kind === "project" || raw.kind === "cwd") &&
+			typeof raw.path === "string"
+		) {
+			return { kind: raw.kind, path: raw.path };
+		}
+		return null;
+	} catch {
+		return null;
+	}
 }
 
 function unifiedDiff(oldText: string, newText: string, path: string): string {
@@ -4344,6 +4378,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			inspectable = false;
 			preview = "Preview hidden because it exceeds 64 KiB.";
 		}
+		const root = approvalRootOf(session, project.rootPath);
+		const allowedScopes =
+			capability === "shell" ? ["once"] : ["once", "session"];
 		const digest = approvalActionDigest({
 			tool: request.toolName,
 			op: toolOpOf(request.toolName),
@@ -4352,6 +4389,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			expectedRevision: expectedRevision ?? null,
 			argv,
 			contentSha256,
+			root,
 		});
 		const createdAt = isoNow(now);
 		const redactedTitle = redaction.redact(title);
@@ -4365,6 +4403,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				target: boundTarget,
 				preview,
 				isolation,
+				projectId: project.id,
+				root,
+				allowedScopes,
 			}),
 		);
 		const record = authority.run(
@@ -4486,6 +4527,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			) {
 				return { output: "bound_grant_missing", isError: true };
 			}
+			const currentRoot = approvalRootOf(session, project.rootPath);
+			const storedRoot = approvalDigestRoot(approval);
+			if (
+				storedRoot !== null &&
+				(storedRoot.kind !== currentRoot.kind || storedRoot.path !== currentRoot.path)
+			) {
+				return { output: "project_root_changed", isError: true };
+			}
 			const expectedForDigest =
 				request.toolName === "bash" ? null : (request.expectedRevision ?? null);
 			const actualDigest = approvalActionDigest({
@@ -4496,6 +4545,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				expectedRevision: expectedForDigest,
 				argv: request.toolName === "bash" ? ["bash", "-lc", parsed.command ?? ""] : [],
 				contentSha256: toolContentSha(request.toolName, parsed),
+				root: storedRoot ?? currentRoot,
 			});
 			if (actualDigest !== approval.actionDigest) {
 				await revokeApprovalOnConflict(

@@ -1,5 +1,6 @@
 import type { GrantCapability } from "../../entities/authority";
 import {
+	approvalAllowedScopes,
 	approvalToDto,
 	countPendingApprovals,
 	createApprovalOwners,
@@ -282,7 +283,13 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 				{ currentStatus: early.status },
 			);
 		}
-		const earlyContext = parseApprovalContext(early);
+		if ((early.actionDigest ?? "") !== input.digest) {
+			throw new AppError(
+				"approval_digest_mismatch",
+				"The approval action changed since the card was shown.",
+				409,
+			);
+		}
 		if (input.action === "approve" && !early.inspectable) {
 			throw new AppError(
 				"approval_not_inspectable",
@@ -297,10 +304,11 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 			throw new AppError("unknown_option", "The selected option is not available.", 422);
 		}
 		const grantScope = input.grantScope ?? "once";
-		if (input.action === "approve" && earlyContext.capability === "shell" && grantScope !== "once") {
+		const allowedScopes = approvalAllowedScopes(early);
+		if (input.action === "approve" && !allowedScopes.includes(grantScope)) {
 			throw new AppError(
 				"grant_scope_unavailable",
-				"Shell approvals can only mint a once grant.",
+				"The requested grant scope is not allowed for this approval.",
 				422,
 			);
 		}

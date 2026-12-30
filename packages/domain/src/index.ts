@@ -14,6 +14,7 @@ export {
 } from "./keymap";
 export { chordFromKeyEvent, chordDispatchKey, type KeyEventLike } from "./key-chord";
 export { resolveBackground } from "./background";
+export { nextAttention, type AttentionSession } from "./attention";
 export {
 	fuzzyScore,
 	rankPaletteItems,

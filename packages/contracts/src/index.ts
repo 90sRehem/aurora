@@ -680,6 +680,12 @@ export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 export const ApprovalResolutionActionSchema = z.enum(["approve", "deny", "reply"]);
 export type ApprovalResolutionAction = z.infer<typeof ApprovalResolutionActionSchema>;
 
+export const ApprovalRootSchema = z.strictObject({
+	kind: z.enum(["worktree", "project", "cwd"]),
+	path: z.string(),
+});
+export type ApprovalRoot = z.infer<typeof ApprovalRootSchema>;
+
 export const ApprovalSchema = z.strictObject({
 	id: z.string(),
 	kind: ApprovalKindSchema,
@@ -698,6 +704,9 @@ export const ApprovalSchema = z.strictObject({
 	resolvedAt: z.string().nullable(),
 	createdAt: z.string(),
 	rev: z.number().int().nonnegative(),
+	allowedScopes: z.array(GrantScopeSchema),
+	root: ApprovalRootSchema,
+	digest: z.string(),
 });
 export type Approval = z.infer<typeof ApprovalSchema>;
 
@@ -714,6 +723,7 @@ export const ResolveApprovalRequestSchema = z
 		optionId: z.string().min(1).optional(),
 		note: z.string().min(1).max(2000).optional(),
 		grantScope: GrantScopeSchema.optional(),
+		digest: z.string().min(1),
 	})
 	.superRefine((value, context) => {
 		if (value.grantScope !== undefined && value.action !== "approve") {

@@ -199,6 +199,9 @@ class FakeClient implements AuroraClient {
 		const found = this.sessions.find((session) => session.id === id) ?? makeSession({ id });
 		return { ...found, ...input };
 	}
+	async resolveApproval(id: string, input: { digest: string }): Promise<Approval> {
+		return { ...({ id, digest: input.digest, status: "approved" } as Approval) };
+	}
 	async sendMessage(id: string, input: { requestId: string; content: string; mode?: "send" | "steer"; turnId?: string }): Promise<MessageReceipt> {
 		this.sent.push({ id, content: input.content });
 		return {

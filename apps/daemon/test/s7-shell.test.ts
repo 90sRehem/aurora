@@ -687,7 +687,7 @@ describe("S7 bash tool approval flow", () => {
 			expect(send.status).toBe(202);
 			const created = await reader.next();
 			expect(created.event).toBe("approval_created");
-			const approval = created.json as { id: string; preview: string; isolation: string; prompt: string };
+			const approval = created.json as { id: string; preview: string; isolation: string; prompt: string; digest: string };
 			expect(approval.isolation).toBe("none");
 			expect(approval.preview).toContain("bash");
 			expect(approval.preview).toContain("-lc");
@@ -695,7 +695,7 @@ describe("S7 bash tool approval flow", () => {
 			expect(approval.preview).toContain(
 				"Runs on this machine as your Linux user, outside any sandbox.",
 			);
-			const approved = await post(`/api/approvals/${approval.id}/resolve`, { action: "approve" });
+			const approved = await post(`/api/approvals/${approval.id}/resolve`, { action: "approve", digest: approval.digest });
 			expect(approved.status).toBe(200);
 			await waitFor(() => existsSync(join(repo, "out.txt")), 5000, 20);
 			expect(readFileSync(join(repo, "out.txt"), "utf8").trim()).toBe("hi");
@@ -802,7 +802,7 @@ async function startBashDaemon(name: string, commands: readonly string[]) {
 
 async function nextPendingApproval(port: number, headers: Record<string, string>) {
 	const response = await fetch(`http://127.0.0.1:${port}/api/approvals`, { headers });
-	const body = (await response.json()) as { approvals: Array<{ id: string }> };
+	const body = (await response.json()) as { approvals: Array<{ id: string; digest: string }> };
 	return body.approvals[0];
 }
 
@@ -827,6 +827,7 @@ describe("S7 bash child lifecycle", () => {
 				(
 					await world.post(`/api/approvals/${firstApproval?.id ?? ""}/resolve`, {
 						action: "approve",
+						digest: firstApproval?.digest ?? "",
 					})
 				).status,
 			).toBe(200);
@@ -849,6 +850,7 @@ describe("S7 bash child lifecycle", () => {
 				(
 					await world.post(`/api/approvals/${secondApproval?.id ?? ""}/resolve`, {
 						action: "approve",
+						digest: secondApproval?.digest ?? "",
 					})
 				).status,
 			).toBe(200);
@@ -881,6 +883,7 @@ describe("S7 bash child lifecycle", () => {
 				(
 					await world.post(`/api/approvals/${approval?.id ?? ""}/resolve`, {
 						action: "approve",
+						digest: approval?.digest ?? "",
 					})
 				).status,
 			).toBe(200);
@@ -916,6 +919,7 @@ describe("S7 bash child lifecycle", () => {
 				(
 					await world.post(`/api/approvals/${approval?.id ?? ""}/resolve`, {
 						action: "approve",
+						digest: approval?.digest ?? "",
 					})
 				).status,
 			).toBe(200);

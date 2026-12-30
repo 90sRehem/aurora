@@ -473,3 +473,32 @@ describe("palette fuzzy ranking", () => {
 		]);
 	});
 });
+
+import { nextAttention } from "../src/index";
+
+describe("fleet jump", () => {
+	test("orders needs_input before errored then lastActiveAt ascending and wraps", () => {
+		const sessions = [
+			{ id: "A", agentState: "needs_input", lastActiveAt: "2026-12-30T10:00:00.000Z" },
+			{ id: "B", agentState: "errored", lastActiveAt: "2026-12-30T09:00:00.000Z" },
+			{ id: "C", agentState: "needs_input", lastActiveAt: "2026-12-30T08:00:00.000Z" },
+			{ id: "D", agentState: "working", lastActiveAt: "2026-12-30T07:00:00.000Z" },
+		];
+		expect(nextAttention(sessions, "A")?.id).toBe("B");
+		expect(nextAttention(sessions, "B")?.id).toBe("C");
+		expect(nextAttention(sessions, "C")?.id).toBe("A");
+		expect(nextAttention([sessions[1]!, sessions[0]!], "A")?.id).toBe("B");
+		expect(nextAttention([sessions[1]!, sessions[0]!], "B")?.id).toBe("A");
+		expect(nextAttention([], "A")).toBeNull();
+		expect(nextAttention([sessions[3]!], "A")).toBeNull();
+		expect(
+			nextAttention(
+				[
+					{ id: "A", agentState: "needs_input", lastActiveAt: "2026-12-30T10:00:00.000Z", settled: true },
+					{ id: "B", agentState: "errored", lastActiveAt: "2026-12-30T09:00:00.000Z" },
+				],
+				"A",
+			)?.id,
+		).toBe("B");
+	});
+});

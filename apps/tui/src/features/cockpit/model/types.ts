@@ -96,6 +96,9 @@ export type CockpitState = {
 	readonly recentFiles: readonly string[];
 	readonly skills: readonly { readonly name: string; readonly path: string }[];
 	readonly turnSettleVersion: number;
+	readonly focusedApprovalId: string | null;
+	readonly approvalNotice: { readonly approvalId: string; readonly text: string } | null;
+	readonly noteField: { readonly approvalId: string; readonly text: string; readonly error: string | null } | null;
 	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;

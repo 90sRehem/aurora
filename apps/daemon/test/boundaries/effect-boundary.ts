@@ -53,6 +53,38 @@ function isAllowedRawHandle(file: string, input: EffectBoundaryInput): boolean {
 	return input.claims.some((claim) => claim.writerPaths.some((entry) => pathMatches(entry, file)));
 }
 
+function containsFetchCall(masked: string): boolean {
+	const pattern = /(?:\bglobalThis\s*\.\s*fetch|\bBun\s*\.\s*fetch|(?<![.\w$])fetch)\s*\(/g;
+	for (const match of masked.matchAll(pattern)) {
+		const start = match.index ?? 0;
+		const paren = masked.indexOf("(", start);
+		if (paren === -1) {
+			return true;
+		}
+		const prefixed =
+			/\bglobalThis\s*\.\s*fetch\s*$/.test(masked.slice(Math.max(0, start), paren)) ||
+			/\bBun\s*\.\s*fetch\s*$/.test(masked.slice(Math.max(0, start), paren));
+		if (prefixed) {
+			return true;
+		}
+		const close = findMatching(masked, paren, "(", ")");
+		if (close === -1) {
+			return true;
+		}
+		let next = close + 1;
+		while (next < masked.length && /\s/.test(masked[next] ?? "")) {
+			next += 1;
+		}
+		const nextChar = masked[next] ?? "";
+		// `fetch(...) {` or `fetch(...): Type {` is a method/function definition, not a call.
+		if (nextChar === "{" || nextChar === ":") {
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
+
 const FS_MUTATORS: readonly string[] = [
 	"writeFileSync",
 	"writeFile",
@@ -671,7 +703,7 @@ export function checkEffectBoundary(
 				});
 				break;
 			}
-			if (/(?:\bglobalThis\s*\.\s*fetch|\bBun\s*\.\s*fetch|(?<![.\w$])fetch)\s*\(/.test(masked)) {
+			if (containsFetchCall(masked)) {
 				violations.push({
 					file: file.path,
 					rule: "raw-mutator",

@@ -258,6 +258,19 @@ describe("S2 credential store", () => {
 		expect(await store.read("demo")).toEqual({ type: "api_key", key: "CANARY_OTHER_KEY_ABCDEFGHIJ" });
 		expect(redactor.redact("x CANARY_OTHER_KEY_ABCDEFGHIJ")).toBe("x [redacted:aurora]");
 	});
+
+	test("redactSplit drops an orphaned PEM body at the tail cut", () => {
+		const redactor = createRedactor();
+		const split = redactor.redactSplit(
+			"prefix before cut ",
+			"MIIBOgIBAAJBAK\nsecond body line\n-----END RSA PRIVATE KEY-----\ntail-visible",
+		);
+		expect(split.head).toBe("prefix before cut ");
+		expect(split.tail).not.toContain("MIIBOgIBAAJBAK");
+		expect(split.tail).not.toContain("second body line");
+		expect(split.tail).not.toContain("END RSA PRIVATE KEY");
+		expect(split.tail).toContain("tail-visible");
+	});
 });
 
 describe("S2 preflight", () => {

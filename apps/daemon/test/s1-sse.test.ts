@@ -112,6 +112,19 @@ describe("S1 SSE hub limits and demand", () => {
 		void received;
 	});
 
+	test("overflows when a single queued event exceeds the frame cap", async () => {
+		const hub = createSseHub({ redactor: createRedactor(), maxFrameBytes: 128 });
+		const key = "session:ses_frame_cap";
+		const channel = hub.acquire(key);
+		channel.enqueuePublished({ event: "entry", data: { text: "x".repeat(300) }, rev: 1 });
+		const response = channel.createResponse();
+		const reader = (response.body as unknown as { getReader(): ReaderLike }).getReader();
+		const text = await readText(reader);
+		expect(text).toContain('"code":"stream_overflow"');
+		expect(hub.streamCount).toBe(0);
+		await reader.cancel();
+	});
+
 	test("emits keepalive comments on an idle stream", async () => {
 		const hub = createSseHub({ redactor: createRedactor(), heartbeatMs: 20 });
 		const channel = hub.acquire("session:ses_keepalive");

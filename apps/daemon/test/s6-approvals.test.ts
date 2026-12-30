@@ -76,6 +76,7 @@ type World = {
 	readonly projectId: string;
 	readonly profileDir: string;
 	readonly deliverCalls: { count: number };
+	readonly abortCalls: { count: number };
 	readonly logs: string[];
 };
 
@@ -93,6 +94,7 @@ async function openWorld(options: {
 	const redactor = createRedactor([CANARY]);
 	let executorRef: ProviderExecutor | null = null;
 	const deliverCalls = { count: 0 };
+	const abortCalls = { count: 0 };
 	const logs: string[] = [];
 	let serviceRef: PiSessionService | null = null;
 	const runtime = {
@@ -117,6 +119,11 @@ async function openWorld(options: {
 			logs.push(line);
 		},
 	});
+	const rawAbort = driver.abort.bind(driver);
+	driver.abort = async (ref: string) => {
+		abortCalls.count += 1;
+		await rawAbort(ref);
+	};
 	executorRef = driver;
 	const projectRepository = createProjectRepository();
 	const effectEligibility = {
@@ -180,6 +187,7 @@ async function openWorld(options: {
 		projectId: project.id,
 		profileDir,
 		deliverCalls,
+		abortCalls,
 		logs,
 	};
 }
@@ -1447,6 +1455,108 @@ describe("S8 auto edit mode", () => {
 		}
 	}, 20000);
 
+	test("reusing the same tool callId across turns creates a fresh approval", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		faux.setResponses([
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "one.txt", content: "1" }, { id: "call_reused" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("done one"),
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "two.txt", content: "2" }, { id: "call_reused" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("done two"),
+		]);
+		const world = await openWorld({ faux });
+		try {
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-reuse-first",
+				content: "write one.txt",
+			});
+			await waitFor(
+				() => world.approvals.listApprovals("pending").pendingCount === 1,
+				5000,
+				20,
+			);
+			const firstApproval = world.approvals.listApprovals("pending").approvals[0];
+			world.approvals.resolveApproval(firstApproval?.id ?? "", { action: "approve" });
+			expect(await waitTurnTerminal(world.store, first.receipt.turnId, 8000)).toBe("confirmed");
+			expect(readFileSync(join(world.repo, "one.txt"), "utf8")).toBe("1");
+
+			const second = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-reuse-second",
+				content: "write two.txt",
+			});
+			await waitFor(
+				() => world.approvals.listApprovals("pending").pendingCount === 1,
+				5000,
+				20,
+			);
+			const secondApproval = world.approvals.listApprovals("pending").approvals[0];
+			expect(secondApproval?.id).not.toBe(firstApproval?.id);
+			world.approvals.resolveApproval(secondApproval?.id ?? "", { action: "approve" });
+			expect(await waitTurnTerminal(world.store, second.receipt.turnId, 8000)).toBe("confirmed");
+			expect(readFileSync(join(world.repo, "two.txt"), "utf8")).toBe("2");
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	}, 15000);
+
+	test("a genuine delivery failure aborts the executor and lets the next turn run", async () => {
+		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
+		faux.setResponses([
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: "never.txt", content: "x" })],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage("next answer"),
+		]);
+		const world = await openWorld({ faux, ownerDeliver: async () => "failed" });
+		try {
+			const session = world.service.createSession({
+				projectId: world.projectId,
+				modelRef: "faux/faux-1",
+			});
+			const first = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-genuine-first",
+				content: "write never.txt",
+			});
+			await waitFor(
+				() => world.approvals.listApprovals("pending").pendingCount === 1,
+				5000,
+				20,
+			);
+			const approval = world.approvals.listApprovals("pending").approvals[0];
+			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			expect(await waitTurnTerminal(world.store, first.receipt.turnId, 6000)).toBe("interrupted");
+			await waitFor(() => world.abortCalls.count === 1, 2000, 10);
+			expect(world.abortCalls.count).toBe(1);
+
+			const second = await world.service.sendMessage(session.id, {
+				requestId: "req-s6-genuine-second",
+				content: "next turn",
+			});
+			expect(second.receipt.acceptedStatus).toBe("running");
+			expect(await waitTurnTerminal(world.store, second.receipt.turnId, 6000)).toBe("confirmed");
+			expect(existsSync(join(world.repo, "never.txt"))).toBe(false);
+		} finally {
+			await world.approvals.close(Date.now() + 2000);
+			await world.driver.close(1000);
+			world.store.sqlite.close();
+		}
+	}, 12000);
+
 	test("a stale delivery-failure repair never aborts the next turn", async () => {
 		const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
 		faux.setResponses([
@@ -1479,6 +1589,7 @@ describe("S8 auto edit mode", () => {
 			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
 			await sleep(50);
 			await world.service.abortSession(session.id);
+			world.abortCalls.count = 0;
 			await sleep(150);
 			const second = await world.service.sendMessage(session.id, {
 				requestId: "req-s6-stale-second",
@@ -1497,6 +1608,7 @@ describe("S8 auto edit mode", () => {
 				20,
 			);
 			expect(await waitTurnTerminal(world.store, second.receipt.turnId, 5000)).toBe("confirmed");
+			expect(world.abortCalls.count).toBe(0);
 		} finally {
 			await world.approvals.close(Date.now() + 2000);
 			await world.driver.close(1000);

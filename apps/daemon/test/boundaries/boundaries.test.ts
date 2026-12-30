@@ -415,6 +415,41 @@ describe("effect boundary source checks", () => {
 		expect(violations).toEqual([]);
 	});
 
+	test("does not treat a fetch method or function declaration as a fetch call", () => {
+		for (const text of [
+			"export const handlers = { async fetch(request: Request) { return new Response(String(request)); } };",
+			"export function fetch(input: string): string { return input; }",
+		]) {
+			const violations = checkEffectBoundary({
+				files: [{ path: "features/x/handler.ts", text }],
+				claims: factClaims,
+				adapterPaths,
+				infraPaths,
+			});
+			expect(violations.some((violation) => violation.rule === "raw-mutator")).toBe(false);
+		}
+	});
+
+	test("fails a bare fetch call outside adapter and infra paths", () => {
+		const violations = checkEffectBoundary({
+			files: [
+				{
+					path: "features/x/client.ts",
+					text: 'export async function load() { return fetch("http://example.com"); }',
+				},
+			],
+			claims: factClaims,
+			adapterPaths,
+			infraPaths,
+		});
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/client.ts" && violation.rule === "raw-mutator",
+			),
+		).toBe(true);
+	});
+
 	test("fails a raw mutator next to an exempt file", () => {
 		const violations = checkFixture("exempt-dir-sibling");
 		expect(

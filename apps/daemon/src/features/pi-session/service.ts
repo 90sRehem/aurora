@@ -646,6 +646,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	const shellRunner = createShellRunner({
 		resolveProject: resolveProjectRoot,
 		redactor: redaction,
+		logger: (line) => logLine(line),
 	});
 	const runShell = shellRunner.run.bind(shellRunner);
 	const sessionToolControllers = new Map<string, Set<AbortController>>();
@@ -3633,16 +3634,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	function abortExecutorForTurn(sessionId: string, turnId: string, generation: string | null): void {
-		if (generation === null) {
+		if (generation === null || generation !== executor.generation()) {
 			return;
 		}
 		const active = unitOfWork(store, (tx) => findActiveTurn(tx, sessionId));
-		if (
-			active === null ||
-			active.id !== turnId ||
-			active.status !== "running" ||
-			active.executorGeneration !== generation
-		) {
+		if (active !== null && active.id !== turnId) {
 			return;
 		}
 		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
@@ -3999,6 +3995,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				conversationRef: request.conversationRef,
 				taskRef: request.taskRef,
 				callId: request.callId,
+				turnId: turn.id,
+				toolName: request.toolName,
+				arguments: request.arguments,
 			}),
 		).slice(0, 32)}`;
 		let previewRaw: string;

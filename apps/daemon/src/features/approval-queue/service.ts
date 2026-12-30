@@ -507,7 +507,7 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 						redaction,
 						"snapshot",
 						{ ...snapshot, rev: readRev },
-						{ rev: readRev },
+						{ rev: readRev, exemptFrameCap: true },
 					);
 				},
 			};

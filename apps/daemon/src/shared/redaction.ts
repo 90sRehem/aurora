@@ -179,6 +179,13 @@ export function createRedactor(initialSecrets: readonly string[] = []): Redactor
 				tail = blank === -1 ? "" : tail.slice(blank);
 			}
 		}
+		const orphanEnd = tail.match(/-----END [A-Z0-9 ]*PRIVATE KEY-----/);
+		if (orphanEnd !== null && orphanEnd.index !== undefined) {
+			const begin = tail.indexOf(PEM_HEADER);
+			if (begin === -1 || begin > orphanEnd.index) {
+				tail = tail.slice(orphanEnd.index + orphanEnd[0].length);
+			}
+		}
 		const sorted = sortedSecrets();
 		for (let pass = 0; pass < 2; pass += 1) {
 			let changed = false;

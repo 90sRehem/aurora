@@ -23,6 +23,7 @@ export type ShellRunnerOptions = {
 	readonly timeoutMs?: number;
 	readonly killGraceMs?: number;
 	readonly maxOutputBytes?: number;
+	readonly logger?: (line: string) => void;
 };
 
 export type ShellRunner = {
@@ -241,6 +242,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 	const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+	const logger = options.logger ?? (() => {});
 	const liveGroups = new Set<number>();
 
 	async function terminateAll(graceOverrideMs?: number): Promise<void> {
@@ -358,7 +360,12 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 					return;
 				}
 				terminate();
+				const deadline = Date.now() + killGraceMs + 2000;
 				while (groupAlive(pid)) {
+					if (Date.now() >= deadline) {
+						logger(`shell_group_unreaped: process group ${pid} still present after kill deadline`);
+						return;
+					}
 					await sleep(GROUP_POLL_MS);
 				}
 			};

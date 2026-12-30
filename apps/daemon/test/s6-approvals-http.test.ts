@@ -238,6 +238,57 @@ describe("S6 approval HTTP surface and health", () => {
 		}
 	});
 
+	test("a large approvals snapshot with ten 60 KiB previews arrives without stream_overflow", async () => {
+		const paths = resolveAuroraPaths({
+			...process.env,
+			AURORA_DATA_DIR: join(testRoot(), "s6-large-snapshot-data"),
+		});
+		const daemon = startDaemon({
+			paths,
+			port: 0,
+			installSignalHandlers: false,
+			migrations: composedMigrations(),
+			recoveryHooks: composedRecoveryHooks(),
+			prepare: createComposedPrepare(),
+		});
+		const abort = new AbortController();
+		try {
+			const now = new Date().toISOString();
+			const preview = "p".repeat(60000);
+			for (let index = 1; index <= 10; index += 1) {
+				daemon.store.sqlite
+					.query(
+						`INSERT INTO approval_request (id, kind, source_type, source_id, source_turn_id, title, prompt, options_json, context_json, action_digest, inspectable, executor_generation, executor_conversation_ref, executor_task_ref, gate_key, status, resolution_action, resolution_note, resolution_grant_id, delivery_state, delivery_attempts, rev, resolved_at, created_at)
+						 VALUES (?, 'factory_gate', 'factory_run', ?, NULL, 't', 'p', NULL, ?, 'd', 1, NULL, NULL, NULL, NULL, 'pending', NULL, NULL, NULL, 'none', 0, ?, NULL, ?);`,
+					)
+					.run(
+						`apr_large_${index}`,
+						`run_${index}`,
+						JSON.stringify({ preview }),
+						index,
+						now,
+					);
+			}
+			const response = await fetch(`http://127.0.0.1:${daemon.port}/api/approvals/events`, {
+				headers: { authorization: `Bearer ${daemon.token}` },
+				signal: abort.signal,
+			});
+			expect(response.status).toBe(200);
+			const reader = new SseReader(response.body as unknown as SseBody);
+			const snapshot = await reader.next(8000);
+			expect(snapshot.event).toBe("snapshot");
+			expect(snapshot.json.pendingCount).toBe(10);
+			const approvals = snapshot.json.approvals as Array<{ preview: string }>;
+			expect(approvals).toHaveLength(10);
+			expect(approvals.every((approval) => approval.preview.length === 60000)).toBe(true);
+			await reader.cancel();
+		} finally {
+			abort.abort();
+			daemon.requestStop(true);
+			await daemon.whenStopped;
+		}
+	}, 12000);
+
 	test("pending approvals count in health but never block a graceful stop by themselves", async () => {
 		const paths = resolveAuroraPaths({
 			...process.env,

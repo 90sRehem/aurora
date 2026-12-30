@@ -7,6 +7,7 @@ export type SseFrame = {
 	readonly bytes: number;
 	readonly rev?: number;
 	readonly fragmentTurnId?: string;
+	readonly exemptFrameCap?: boolean;
 };
 
 export type SseInitialSource = {
@@ -32,7 +33,11 @@ function frameSize(text: string): number {
 export function rawSseFrame(
 	text: string,
 	event: string,
-	meta: { readonly rev?: number; readonly fragmentTurnId?: string } = {},
+	meta: {
+		readonly rev?: number;
+		readonly fragmentTurnId?: string;
+		readonly exemptFrameCap?: boolean;
+	} = {},
 ): SseFrame {
 	return {
 		text,
@@ -40,6 +45,7 @@ export function rawSseFrame(
 		bytes: frameSize(text),
 		rev: meta.rev,
 		fragmentTurnId: meta.fragmentTurnId,
+		exemptFrameCap: meta.exemptFrameCap,
 	};
 }
 
@@ -47,7 +53,11 @@ export function jsonSseFrame(
 	redactor: Redactor,
 	event: string,
 	data: unknown,
-	meta: { readonly rev?: number; readonly fragmentTurnId?: string } = {},
+	meta: {
+		readonly rev?: number;
+		readonly fragmentTurnId?: string;
+		readonly exemptFrameCap?: boolean;
+	} = {},
 ): SseFrame {
 	const json = JSON.stringify(redactor.redactValue(data));
 	const text = `event: ${event}\ndata: ${json}\n\n`;
@@ -269,7 +279,7 @@ export class SseChannel {
 		if (!this.#initialDone && this.#initialSource !== null) {
 			const frame = this.#initialSource.next();
 			if (frame !== null) {
-				if (frame.bytes > this.#options.maxFrameBytes) {
+				if (!frame.exemptFrameCap && frame.bytes > this.#options.maxFrameBytes) {
 					this.#triggerOverflow();
 					return null;
 				}

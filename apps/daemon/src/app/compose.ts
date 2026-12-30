@@ -1,5 +1,10 @@
 import { authorityMigrations, createAuthority } from "../entities/authority";
 import { createProjectRepository, projectMigrations } from "../entities/project";
+import {
+	createConfigService,
+	getConfigRoute,
+	getThemeRoute,
+} from "../features/config";
 import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
 	createRegisterProject,
@@ -36,12 +41,16 @@ export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
 		authority,
 		now: context.now,
 	});
+	const configService = createConfigService({ paths: context.paths, now: context.now });
+	configService.loadInitial();
 	return {
 		routes: [
 			listProjectsRoute(projectService),
 			registerProjectRoute(projectService),
 			grantCreateRoute(grantService),
 			grantRevokeRoute(grantService),
+			getConfigRoute(configService),
+			getThemeRoute(configService),
 		],
 	};
 }

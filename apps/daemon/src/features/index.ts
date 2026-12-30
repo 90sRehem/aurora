@@ -15,4 +15,27 @@ export {
 	type GrantAuthorityDeps,
 	type GrantAuthorityService,
 } from "./grant-authority/index";
+export {
+	CONFIG_FILE_MAX_BYTES,
+	OMARCHY_MANIFEST_MAX_BYTES,
+	configInitTemplate,
+	createConfigService,
+	defaultParsedConfig,
+	defaultSurfaceConfig,
+	getConfigRoute,
+	getThemeRoute,
+	invalidConfigFile,
+	isPresetTheme,
+	parseConfigText,
+	readBoundedRegularFile,
+	readOmarchyManifest,
+	themePresets,
+	type BoundedReadResult,
+	type ConfigService,
+	type ConfigServiceOptions,
+	type OmarchyReadState,
+	type ParsedConfigData,
+	type ParsedConfigFile,
+	type ThemePreset,
+} from "./config/index";
 export type FeaturesLayer = "features";

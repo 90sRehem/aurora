@@ -1,4 +1,12 @@
 #!/usr/bin/env bun
+import {
+	closeSync,
+	constants as fsConstants,
+	mkdirSync,
+	openSync,
+	writeSync,
+} from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HealthResponseSchema, PROTOCOL_VERSION } from "@aurora/contracts";
 import {
@@ -7,6 +15,7 @@ import {
 	resolveAuroraPaths,
 	stopDaemon,
 } from "@aurora/runner";
+import { configInitTemplate } from "../features/config";
 import { resolveDaemonPort, startDaemon } from "./daemon-lifecycle";
 import { composedMigrations, composedPrepare, composedRecoveryHooks } from "./compose";
 
@@ -150,6 +159,41 @@ async function runDaemon(
 	}
 }
 
+function runConfig(
+	subcommand: string | undefined,
+	env: Record<string, string | undefined>,
+): number {
+	if (subcommand !== "init") {
+		writeErr("usage: aurora config init");
+		return 1;
+	}
+	const paths = resolveAuroraPaths(env);
+	const configPath = join(paths.configDir, "config.toml");
+	try {
+		mkdirSync(paths.configDir, { recursive: true });
+		const fd = openSync(
+			configPath,
+			fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+			0o644,
+		);
+		try {
+			writeSync(fd, configInitTemplate(), null, "utf8");
+		} finally {
+			closeSync(fd);
+		}
+		writeOut("created config.toml");
+		return 0;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EEXIST" || code === "ELOOP") {
+			writeErr("error path_exists: config.toml already exists");
+			return 1;
+		}
+		writeErr(`error config_init_failed: ${code ?? "unknown"}`);
+		return 1;
+	}
+}
+
 export async function main(
 	argv: readonly string[],
 	env: Record<string, string | undefined> = process.env,
@@ -158,6 +202,8 @@ export async function main(
 	switch (command) {
 		case "daemon":
 			return await runDaemon(subcommand, rest, env);
+		case "config":
+			return runConfig(subcommand, env);
 		default:
 			writeErr("usage: aurora <daemon|config|keybinds|theme> ...");
 			return 1;

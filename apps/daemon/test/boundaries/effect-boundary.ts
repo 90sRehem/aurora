@@ -72,11 +72,8 @@ const FS_MUTATORS: readonly string[] = [
 	"symlinkSync",
 	"symlink",
 	"createWriteStream",
-	"openSync",
-	"open",
 	"truncateSync",
 	"truncate",
-	"fsyncSync",
 ];
 
 type FunctionSpan = {

@@ -730,7 +730,7 @@ describe("external settlement and recovery", () => {
 				expect(existsSync(externalFile)).toBe(false);
 			}
 
-			const reopened = openStore(join(profileDir, "aurora.sqlite"), 4);
+			const reopened = openStore(join(profileDir, "aurora.sqlite"), composedMigrations().length);
 			try {
 				const authority = createAuthority({ store: reopened });
 				const uncertain = authority.listUncertain();

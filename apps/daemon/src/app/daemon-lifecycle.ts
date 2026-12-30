@@ -59,12 +59,19 @@ export type DaemonPrepareContext = {
 	readonly logger: DaemonLogger;
 	readonly now: () => Date;
 	readonly instanceId: string;
+	readonly token: string;
 	registerShutdownHook(hook: ShutdownHook): void;
 	superviseChild(child: SupervisedChild): void;
 };
 
+export type DaemonRedaction = {
+	readonly redactText: (text: string) => string;
+	readonly redactValue: (value: unknown) => unknown;
+};
+
 export type DaemonPrepared = {
 	readonly routes?: readonly RouteDefinition[];
+	readonly redaction?: DaemonRedaction;
 };
 
 export type AllowedHostsOption =
@@ -106,7 +113,7 @@ export type DaemonHandle = {
 	readonly whenStopped: Promise<void>;
 	readonly stopping: boolean;
 	requestStop(force: boolean): StopDecision;
-	registerProbe(name: string, probe: () => number): () => void;
+	registerProbe(name: string, probe: () => number, options?: { readonly blocksStop?: boolean }): () => void;
 	registerShutdownHook(hook: ShutdownHook): void;
 	superviseChild(child: SupervisedChild): void;
 };
@@ -337,6 +344,7 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 			logger,
 			now,
 			instanceId,
+			token,
 			registerShutdownHook,
 			superviseChild,
 		};
@@ -399,9 +407,12 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 			gate,
 			token,
 			routes: allRoutes,
+			redactText: prepared.redaction?.redactText,
+			redactValue: prepared.redaction?.redactValue,
 			onError: (error) => {
 				const message = error instanceof Error ? error.message : String(error);
-				logger(`internal_error: ${sanitizeMessage(message)}`);
+				const cleaned = sanitizeMessage(message);
+				logger(`internal_error: ${prepared.redaction === undefined ? cleaned : prepared.redaction.redactText(cleaned)}`);
 			},
 		});
 		const requestHandler = handler;
@@ -474,7 +485,8 @@ export function startDaemon(options: StartDaemonOptions): DaemonHandle {
 				return stopping;
 			},
 			requestStop: decideStop,
-			registerProbe: (name, probe) => gate.registerProbe(name, probe),
+			registerProbe: (name, probe, probeOptions) =>
+				gate.registerProbe(name, probe, probeOptions),
 			registerShutdownHook,
 			superviseChild,
 		};

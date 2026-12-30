@@ -15,7 +15,8 @@ export type EffectBoundaryRule =
 	| "missing-effect-context"
 	| "raw-mutator"
 	| "effect-context-mint"
-	| "permit-mint";
+	| "permit-mint"
+	| "dependency-fence";
 
 export type EffectBoundaryViolation = {
 	readonly file: string;
@@ -116,6 +117,18 @@ const FS_ALLOWED_IMPORT_BINDINGS: ReadonlySet<string> = new Set([
 	"openSync",
 	"open",
 ]);
+
+const EARE_IMPORT_ALLOWLIST: ReadonlySet<string> = new Set([
+	"shared/provider-executor/pi-durable/driver.ts",
+	"shared/provider-executor/pi-durable/tools.ts",
+	"shared/provider-executor/credentials/pi-auth-file.ts",
+]);
+
+const EARE_FORBIDDEN_SUBPATHS: readonly string[] = [
+	"@earendil-works/pi-durable/tools",
+	"@earendil-works/pi-durable/env/node",
+	"@earendil-works/pi-durable/codemode",
+];
 
 const MINT_IMPORT_NAMES: ReadonlySet<string> = new Set([
 	"createEffectContext",
@@ -467,6 +480,24 @@ export function checkEffectBoundary(
 		}
 
 		violations.push(...dynamicSqlViolations(file, input));
+
+		for (const specifier of readImportSpecifiers(file.text)) {
+			if (EARE_FORBIDDEN_SUBPATHS.some((forbidden) => specifier === forbidden || specifier.startsWith(`${forbidden}/`))) {
+				violations.push({
+					file: file.path,
+					rule: "dependency-fence",
+					detail: `"${file.path}" imports forbidden module "${specifier}".`,
+				});
+				continue;
+			}
+			if (specifier.startsWith("@earendil-works/") && !EARE_IMPORT_ALLOWLIST.has(file.path)) {
+				violations.push({
+					file: file.path,
+					rule: "dependency-fence",
+					detail: `"${file.path}" imports "${specifier}" outside the named adapter files.`,
+				});
+			}
+		}
 
 		const moduleImports = readModuleImports(file.text);
 		const masked = stripCommentsAndStrings(file.text);

@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { AppError, errorBody, sanitizeMessage } from "../errors";
 
-export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export type IssueLike = {
 	readonly path?: readonly PropertyKey[];
@@ -34,6 +34,9 @@ export type RouteDefinition = {
 	readonly auth?: boolean;
 	readonly mutating?: boolean;
 	readonly exemptFromAdmission?: boolean;
+	readonly optionalBody?: boolean;
+	readonly stream?: boolean;
+	readonly allowedDetails?: readonly string[];
 	readonly bodySchema?: BodySchema;
 	readonly handler: RouteHandler;
 };
@@ -47,11 +50,20 @@ export type AdmissionTicket = {
 	release(): void;
 };
 
+export type ProbeOptions = {
+	readonly blocksStop?: boolean;
+};
+
+type ProbeEntry = {
+	readonly probe: () => number;
+	readonly blocksStop: boolean;
+};
+
 export type AdmissionGate = {
 	admit(): AdmissionTicket | null;
 	isOpen(): boolean;
 	close(): void;
-	registerProbe(name: string, probe: () => number): () => void;
+	registerProbe(name: string, probe: () => number, options?: ProbeOptions): () => void;
 	probeValue(name: string): number;
 	activeTickets(): number;
 	activeRuns(): number;
@@ -61,7 +73,7 @@ export type AdmissionGate = {
 export function createAdmissionGate(): AdmissionGate {
 	let open = true;
 	let tickets = 0;
-	const probes = new Map<string, () => number>();
+	const probes = new Map<string, ProbeEntry>();
 	const releaseWaiters = new Set<() => void>();
 
 	function notify(): void {
@@ -70,13 +82,16 @@ export function createAdmissionGate(): AdmissionGate {
 		}
 	}
 
-	function probeSum(name?: string): number {
+	function probeSum(name?: string, blockingOnly = false): number {
 		let total = 0;
-		for (const [probeName, probe] of probes) {
+		for (const [probeName, entry] of probes) {
 			if (name !== undefined && probeName !== name) {
 				continue;
 			}
-			const value = probe();
+			if (blockingOnly && !entry.blocksStop) {
+				continue;
+			}
+			const value = entry.probe();
 			if (Number.isFinite(value) && value > 0) {
 				total += Math.floor(value);
 			}
@@ -108,10 +123,11 @@ export function createAdmissionGate(): AdmissionGate {
 		close() {
 			open = false;
 		},
-		registerProbe(name, probe) {
-			probes.set(name, probe);
+		registerProbe(name, probe, options) {
+			const entry: ProbeEntry = { probe, blocksStop: options?.blocksStop !== false };
+			probes.set(name, entry);
 			return () => {
-				if (probes.get(name) === probe) {
+				if (probes.get(name) === entry) {
 					probes.delete(name);
 				}
 			};
@@ -123,7 +139,7 @@ export function createAdmissionGate(): AdmissionGate {
 			return tickets;
 		},
 		activeRuns() {
-			return probeSum() + tickets;
+			return probeSum(undefined, true) + tickets;
 		},
 		async waitForTickets(deadlineMs) {
 			if (tickets === 0) {
@@ -159,6 +175,8 @@ export type RequestHandlerOptions = {
 	readonly gate: AdmissionGate;
 	readonly token: string;
 	readonly routes: readonly RouteDefinition[];
+	readonly redactText?: (text: string) => string;
+	readonly redactValue?: (value: unknown) => unknown;
 	readonly onError?: (error: unknown) => void;
 };
 
@@ -182,11 +200,15 @@ export function errorResponse(
 	return jsonResponse(status, errorBody(code, message, details));
 }
 
-function shapeIssues(issues: readonly IssueLike[]): Array<{ path: string; message: string }> {
+function shapeIssues(
+	issues: readonly IssueLike[],
+	redactText?: (text: string) => string,
+): Array<{ path: string; message: string }> {
 	const shaped: Array<{ path: string; message: string }> = [];
 	for (const issue of issues) {
 		const parts = (issue.path ?? []).map((part) => String(part));
-		const message = sanitizeMessage(issue.message ?? "Invalid value.");
+		const rawMessage = sanitizeMessage(issue.message ?? "Invalid value.");
+		const message = redactText === undefined ? rawMessage : redactText(rawMessage);
 		if (issue.code === "unrecognized_keys" && Array.isArray(issue.keys)) {
 			for (const key of issue.keys) {
 				shaped.push({ path: [...parts, key].join("."), message });
@@ -294,36 +316,65 @@ export function createRequestHandler(options: RequestHandlerOptions): RequestHan
 			}
 		}
 
+		const redactText = options.redactText ?? ((text: string) => text);
+		const redactValue = options.redactValue ?? ((value: unknown) => value);
 		try {
 			let body: unknown = undefined;
-			if (matchedRoute.method === "POST" || matchedRoute.method === "PUT") {
-				if (!contentTypeAllowed(request)) {
-					return errorResponse(
-						415,
-						"unsupported_media_type",
-						"Content-Type must be application/json.",
-					);
+			const hasBodyMethod =
+				matchedRoute.method === "POST" ||
+				matchedRoute.method === "PUT" ||
+				matchedRoute.method === "PATCH";
+			if (matchedRoute.stream === true) {
+				if (!gate.isOpen()) {
+					return errorResponse(503, "daemon_stopping", "The daemon is stopping.");
 				}
-				const buffer = await request.arrayBuffer();
-				if (buffer.byteLength > MAX_BODY_BYTES) {
-					return errorResponse(413, "payload_too_large", "The request body is too large.");
-				}
-				let parsed: unknown;
-				try {
-					parsed = JSON.parse(new TextDecoder().decode(buffer));
-				} catch {
-					return errorResponse(400, "invalid_json", "The request body is not valid JSON.");
-				}
-				if (matchedRoute.bodySchema !== undefined) {
-					const result = matchedRoute.bodySchema.safeParse(parsed);
-					if (!result.success) {
-						return errorResponse(400, "invalid_request", "The request body is invalid.", {
-							issues: shapeIssues(result.error.issues),
-						});
+			}
+			if (hasBodyMethod) {
+				const hasContentType = contentTypeAllowed(request);
+				if (!hasContentType) {
+					if (matchedRoute.optionalBody === true) {
+						const buffer = await request.arrayBuffer();
+						if (buffer.byteLength > MAX_BODY_BYTES) {
+							return errorResponse(413, "payload_too_large", "The request body is too large.");
+						}
+						if (buffer.byteLength === 0) {
+							body = undefined;
+						} else {
+							return errorResponse(
+								415,
+								"unsupported_media_type",
+								"Content-Type must be application/json.",
+							);
+						}
+					} else {
+						return errorResponse(
+							415,
+							"unsupported_media_type",
+							"Content-Type must be application/json.",
+						);
 					}
-					body = result.data;
 				} else {
-					body = parsed;
+					const buffer = await request.arrayBuffer();
+					if (buffer.byteLength > MAX_BODY_BYTES) {
+						return errorResponse(413, "payload_too_large", "The request body is too large.");
+					}
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(new TextDecoder().decode(buffer));
+					} catch {
+						return errorResponse(400, "invalid_json", "The request body is not valid JSON.");
+					}
+					if (matchedRoute.bodySchema !== undefined) {
+						const result = matchedRoute.bodySchema.safeParse(parsed);
+						if (!result.success) {
+							return errorResponse(400, "invalid_request", "The request body is invalid.", {
+								issues: shapeIssues(result.error.issues, redactText),
+							});
+						}
+						body = result.data;
+					} else {
+						body = parsed;
+					}
 				}
 			}
 
@@ -336,7 +387,23 @@ export function createRequestHandler(options: RequestHandlerOptions): RequestHan
 			return response;
 		} catch (error) {
 			if (error instanceof AppError) {
-				return errorResponse(error.httpStatus, error.code, error.message, error.details);
+				let details = error.details;
+				if (matchedRoute.allowedDetails !== undefined) {
+					const filtered: Record<string, unknown> = {};
+					for (const key of matchedRoute.allowedDetails) {
+						if (Object.hasOwn(error.details, key)) {
+							filtered[key] = error.details[key];
+						}
+					}
+					details = filtered;
+				}
+				const redactedDetails = redactValue(details) as Record<string, unknown>;
+				return errorResponse(
+					error.httpStatus,
+					error.code,
+					redactText(error.message),
+					redactedDetails,
+				);
 			}
 			onError(error);
 			return errorResponse(500, "internal", "An internal error occurred.");

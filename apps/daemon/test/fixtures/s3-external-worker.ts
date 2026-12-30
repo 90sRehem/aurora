@@ -2,6 +2,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAuthority } from "../../src/entities/authority";
 import { openStore } from "../../src/shared/store";
+import { composedMigrations } from "../../src/app/compose";
 
 const profileDir = process.argv[2];
 const projectId = process.argv[3];
@@ -18,7 +19,7 @@ if (
 	throw new Error("missing worker arguments");
 }
 
-const store = openStore(join(profileDir, "aurora.sqlite"), 4);
+const store = openStore(join(profileDir, "aurora.sqlite"), composedMigrations().length);
 const authority = createAuthority({ store });
 setInterval(() => {}, 1000);
 

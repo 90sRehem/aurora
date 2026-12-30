@@ -542,7 +542,7 @@ describe("daemon CLI lifecycle", () => {
 		const profileDir = realpathSync(dataDir);
 		const storePath = join(profileDir, "aurora.sqlite");
 		const raw = new Database(storePath, { create: true });
-		raw.exec("PRAGMA user_version = 5;");
+		raw.exec("PRAGMA user_version = 999;");
 		raw.close();
 		const before = readFileSync(storePath);
 		const env = cliEnv({ AURORA_DATA_DIR: profileDir, AURORA_PORT: String(port) });

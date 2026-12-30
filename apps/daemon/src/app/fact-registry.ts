@@ -34,6 +34,15 @@ export const factClaims: readonly FactClaim[] = [
 		],
 	},
 	{
+		id: "session",
+		ownerSlice: "entities/session",
+		tables: ["session", "session_turn", "session_entry"],
+		writerPaths: [
+			"entities/session/migrations.ts",
+			"entities/session/repository.ts",
+		],
+	},
+	{
 		id: "theme-override",
 		ownerSlice: "entities/theme-override",
 		tables: ["theme_override"],

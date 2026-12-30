@@ -19,7 +19,8 @@ export type OwnershipRule =
 	| "unclaimed-table"
 	| "foreign-table-declare"
 	| "foreign-table-write"
-	| "foreign-table-read";
+	| "foreign-table-read"
+	| "pi-table";
 
 export type OwnershipViolation = {
 	readonly file: string;
@@ -126,6 +127,14 @@ export function checkFactOwnership(input: FactOwnershipInput): readonly Ownershi
 	}
 
 	for (const table of input.storeTables ?? []) {
+		if (table.startsWith("pi_")) {
+			violations.push({
+				file: "<store>",
+				table,
+				rule: "pi-table",
+				detail: `The migrated store holds "${table}"; pi-durable tables belong in its own database.`,
+			});
+		}
 		if (findClaim(input.claims, table) === null) {
 			violations.push({
 				file: "<store>",

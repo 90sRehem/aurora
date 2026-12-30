@@ -91,6 +91,9 @@ describe("fact ownership", () => {
 			"effect_audit",
 			"grant_request",
 			"project",
+			"session",
+			"session_entry",
+			"session_turn",
 			"theme_override",
 		]);
 		expect(
@@ -289,6 +292,25 @@ describe("effect boundary source checks", () => {
 		).toBe(true);
 	});
 
+	test("fails earendil imports outside the named adapter files and forbidden subpaths", () => {
+		const outside = checkFixture("earendil-outside-adapter");
+		expect(
+			outside.some(
+				(violation) =>
+					violation.file === "features/x/adapter.ts" &&
+					violation.rule === "dependency-fence",
+			),
+		).toBe(true);
+		const forbidden = checkFixture("coding-tools-import");
+		expect(
+			forbidden.some(
+				(violation) =>
+					violation.file === "features/x/tools.ts" &&
+					violation.rule === "dependency-fence",
+			),
+		).toBe(true);
+	});
+
 	test("passes a raw fs mutator inside an infra path", () => {
 		expect(checkFixture("raw-fs-allowed")).toEqual([]);
 	});
@@ -353,5 +375,7 @@ describe("effect boundary source checks", () => {
 		expect(checkFixture("bun-import-dollar").length).toBeGreaterThan(0);
 		expect(checkFixture("bun-destructure-spawn").length).toBeGreaterThan(0);
 		expect(checkFixture("exempt-dir-sibling").length).toBeGreaterThan(0);
+		expect(checkFixture("earendil-outside-adapter").length).toBeGreaterThan(0);
+		expect(checkFixture("coding-tools-import").length).toBeGreaterThan(0);
 	});
 });

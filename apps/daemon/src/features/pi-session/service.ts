@@ -1,0 +1,1792 @@
+import { realpathSync, statSync } from "node:fs";
+import { sep } from "node:path";
+import {
+	DEFAULT_SESSION_MODEL,
+	DEFAULT_SESSION_THINKING_LEVEL,
+	CreateSessionRequestSchema as createSessionSchema,
+	UpdateSessionRequestSchema as updateSessionSchema,
+	SendMessageRequestSchema as sendMessageSchema,
+	EntryPayloadSchemaByKind,
+	RESERVED_ENTRY_KINDS,
+	SESSION_MODEL_REF_PATTERN,
+	type CreateSessionRequest,
+	type Entry,
+	type EntryKind,
+	type EntryPayload,
+	type EntryRole,
+	type MessageMode,
+	type MessageReceipt,
+	type Session as SessionDto,
+	type ToolStatus,
+	type Turn as TurnDto,
+	type TurnErrorReason,
+	type UpdateSessionRequest,
+} from "@aurora/contracts";
+import type { Authority } from "../../entities/authority";
+import type { ProjectRepository } from "../../entities/project";
+import {
+	appendSessionEntry,
+	bumpSessionRev,
+	countActiveSessionRows,
+	countUserEntriesInTurnBefore,
+	findActiveTurn,
+	findEntryByExecKey,
+	findEntryByExecutorRef,
+	findEntryByRequestId,
+	findEntryBySeq,
+	findLatestEntryForTurn,
+	findSessionById,
+	findTurnById,
+	insertSession,
+	insertTurn,
+	linkPartialEntryExecutorRef,
+	linkUserEntryExecutorRef,
+	listAllEntries,
+	listSessions as listSessionRecords,
+	listTurns,
+	maxEntrySeq,
+	nextEntryAfter,
+	updateSession,
+	updateTurn,
+	type SessionEntryRecord,
+	type SessionRecord,
+	type SessionTurnRecord,
+} from "../../entities/session";
+import { AppError, sanitizeMessage } from "../../shared/errors";
+import { jsonResponse, type RouteDefinition } from "../../shared/http";
+import { newPrefixedId } from "../../shared/ids";
+import type { ProviderExecutor, ExecutorEntryInput, ExecutorEntryPart, ExecutorSettle, TurnSink } from "../../shared/provider-executor";
+import type { Redactor } from "../../shared/redaction";
+import {
+	createSseHub,
+	jsonSseFrame,
+	rawSseFrame,
+	type SseFrame,
+	type SseHub,
+	type SseInitialSource,
+	type SsePublishedEvent,
+} from "../../shared/sse";
+import type { EffectContext } from "../../shared/effect-context";
+import { unitOfWork, type Store, type TxScope } from "../../shared/store";
+
+export type PiSessionLogger = (line: string) => void;
+
+export type PiSessionServiceDeps = {
+	readonly store: Store;
+	readonly authority: Authority;
+	readonly projectRepository: ProjectRepository;
+	readonly executor: ProviderExecutor;
+	readonly redaction: Redactor;
+	readonly heartbeatMs?: number;
+	readonly now?: () => Date;
+	readonly logger?: PiSessionLogger;
+};
+
+export type SendMessageResult = {
+	readonly status: number;
+	readonly receipt: MessageReceipt;
+};
+
+type ToolState = {
+	readonly turnId: string;
+	readonly callId: string;
+	readonly name: string;
+	readonly status: ToolStatus;
+	readonly approvalId: string | null;
+	readonly rev: number;
+};
+
+type RuntimeState = {
+	activeTurnId: string | null;
+	fragmentRaw: string;
+	fragmentPublished: string;
+	fragmentRev: number;
+	sawFragment: boolean;
+	readonly toolStates: Map<string, ToolState>;
+	transientRev: number;
+	readonly acceptedStatus: Map<string, "running" | "queued" | "refused">;
+	readonly errorDetail: Map<string, string>;
+};
+
+type SessionSnapshot = {
+	readonly session: SessionRecord;
+	readonly dto: SessionDto;
+	readonly headSeq: number;
+	readonly turns: readonly SessionTurnRecord[];
+	readonly activeTurnId: string | null;
+	readonly readRev: number;
+	readonly fragment: { readonly turnId: string; readonly text: string; readonly rev: number } | null;
+	readonly toolStates: readonly ToolState[];
+};
+
+type ProjectedPart = {
+	readonly role: EntryRole;
+	readonly kind: EntryKind;
+	readonly partial: boolean;
+	readonly payloadJson: string;
+};
+
+type SessionWriteResult = {
+	readonly turn: SessionTurnRecord | null;
+	readonly turnRev: number;
+	readonly entries: readonly SessionEntryRecord[];
+	readonly sessionRev: number;
+};
+
+export type PiSessionService = {
+	createSession(input: CreateSessionRequest): SessionDto;
+	listSessions(): readonly SessionDto[];
+	updateSession(id: string, input: UpdateSessionRequest): SessionDto;
+	sendMessage(id: string, input: {
+		readonly requestId: string;
+		readonly content: string;
+		readonly mode?: MessageMode;
+		readonly turnId?: string;
+	}): Promise<SendMessageResult>;
+	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
+	countActiveSessions(): number;
+	hub: SseHub;
+	recoveryHook(): void;
+	closeExecutor(deadlineMs: number): Promise<void>;
+};
+
+function isoNow(now: () => Date): string {
+	return now().toISOString();
+}
+
+function toSessionDto(session: SessionRecord, headSeq: number, activeTurnId: string | null): SessionDto {
+	return {
+		id: session.id,
+		projectId: session.projectId,
+		cwd: session.cwd,
+		title: session.title,
+		modelRef: session.modelRef,
+		thinkingLevel: session.thinkingLevel,
+		permissionMode: session.permissionMode,
+		status: session.status,
+		executorState: session.executorState,
+		forkedFromSessionId: session.forkedFromSessionId,
+		forkedAtSeq: session.forkedAtSeq,
+		headSeq,
+		activeTurnId,
+		lastActiveAt: session.lastActiveAt,
+		createdAt: session.createdAt,
+		closedAt: session.closedAt,
+	};
+}
+
+function toTurnDto(turn: SessionTurnRecord): TurnDto {
+	let usage: unknown = null;
+	if (turn.usageJson !== null) {
+		try {
+			usage = JSON.parse(turn.usageJson) as unknown;
+		} catch {
+			usage = null;
+		}
+	}
+	return {
+		id: turn.id,
+		sessionId: turn.sessionId,
+		status: turn.status,
+		modelRef: turn.modelRef,
+		thinkingLevel: turn.thinkingLevel,
+		providerCalls: turn.providerCalls,
+		errorReason: turn.errorReason,
+		usage,
+		rev: turn.rev,
+		createdAt: turn.createdAt,
+		startedAt: turn.startedAt,
+		finishedAt: turn.finishedAt,
+	};
+}
+
+function toEntryDto(entry: SessionEntryRecord): Entry {
+	let payload: unknown = {};
+	try {
+		payload = JSON.parse(entry.payloadJson) as unknown;
+	} catch {
+		payload = {};
+	}
+	return {
+		seq: entry.seq,
+		turnId: entry.turnId,
+		role: entry.role,
+		kind: entry.kind,
+		partial: entry.partial,
+		payload: payload as EntryPayload,
+		createdAt: entry.createdAt,
+	};
+}
+
+function sessionNotFound(): AppError {
+	return new AppError("session_not_found", "The session was not found.", 404);
+}
+
+function normalizeCwd(raw: string): string {
+	try {
+		if (!raw.startsWith("/")) {
+			throw new Error("not absolute");
+		}
+		const resolved = realpathSync(raw);
+		const stats = statSync(resolved);
+		if (!stats.isDirectory()) {
+			throw new Error("not directory");
+		}
+		return resolved;
+	} catch {
+		throw new AppError(
+			"invalid_session_cwd",
+			"The session working directory is invalid.",
+			400,
+		);
+	}
+}
+
+function titleFromContent(redactedContent: string): string {
+	const firstLine = redactedContent.split(/\r?\n/)[0] ?? "";
+	const trimmed = firstLine.trim();
+	const characters = Array.from(trimmed);
+	return characters.slice(0, 80).join("");
+}
+
+function providerOf(modelRef: string): string {
+	return modelRef.split("/")[0] ?? modelRef;
+}
+
+
+function sessionKey(sessionId: string): string {
+	return `session:${sessionId}`;
+}
+
+function settleFailureText(errorReason: TurnErrorReason, modelRef: string): { code: string; text: string } {
+	if (errorReason === "provider_auth_expired") {
+		return {
+			code: "provider_auth_expired",
+			text: `Your Pi login for ${providerOf(modelRef)} has expired. Run \`pi\` and sign in again, then resend.`,
+		};
+	}
+	if (errorReason === "executor_lost") {
+		return {
+			code: "executor_lost",
+			text: "The executor was lost; nothing was resent.",
+		};
+	}
+	if (errorReason === "aborted") {
+		return { code: "aborted", text: "The turn was aborted; nothing was resent." };
+	}
+	return { code: "provider_failed", text: "The turn failed; nothing was resent." };
+}
+
+function parseCursor(values: readonly string[] | null, headSeq: number): { kind: "resync" } | { kind: "after"; after: number } {
+	if (values === null || values.length !== 1) {
+		return { kind: "resync" };
+	}
+	const raw = values[0] ?? "";
+	if (!/^(?:0|[1-9][0-9]{0,14})$/.test(raw)) {
+		return { kind: "resync" };
+	}
+	const after = Number(raw);
+	if (!Number.isSafeInteger(after) || after > headSeq) {
+		return { kind: "resync" };
+	}
+	return { kind: "after", after };
+}
+
+function recoveryHook(): void {
+	// Recovery is introduced with the executor lifecycle slice.
+}
+
+function appendProjectedPartsInTx(
+	ctx: EffectContext,
+	tx: TxScope,
+	sessionId: string,
+	turnId: string,
+	executorEntryId: string,
+	projects: readonly ProjectedPart[],
+	startIndex: number,
+	createdAt: string,
+	minRev: number,
+): SessionEntryRecord[] {
+	const appended: SessionEntryRecord[] = [];
+	for (let index = startIndex; index < projects.length; index += 1) {
+		const projected = projects[index];
+		if (projected === undefined) {
+			continue;
+		}
+		const executorRef = `${executorEntryId}:${index}`;
+		if (findEntryByExecutorRef(tx, sessionId, executorRef) !== null) {
+			continue;
+		}
+		const result = appendSessionEntry(ctx, tx, {
+			sessionId,
+			turnId,
+			role: projected.role,
+			kind: projected.kind,
+			partial: projected.partial,
+			payloadJson: projected.payloadJson,
+			executorRef,
+			createdAt,
+			minRev,
+		});
+		appended.push(result.entry);
+	}
+	return appended;
+}
+
+export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionService {
+	const { store, authority, projectRepository, executor, redaction } = deps;
+	const now = deps.now ?? (() => new Date());
+	const logger = deps.logger ?? (() => {});
+	const hub = createSseHub({
+		redactor: redaction,
+		heartbeatMs: deps.heartbeatMs,
+	});
+	const runtimes = new Map<string, RuntimeState>();
+	const turnSessions = new Map<string, string>();
+	const locks = new Map<string, Promise<void>>();
+
+	function logLine(line: string): void {
+		logger(sanitizeMessage(redaction.redact(line)));
+	}
+
+	function runtimeFor(sessionId: string): RuntimeState {
+		const existing = runtimes.get(sessionId);
+		if (existing !== undefined) {
+			return existing;
+		}
+		const created: RuntimeState = {
+			activeTurnId: null,
+			fragmentRaw: "",
+			fragmentPublished: "",
+			fragmentRev: 0,
+			sawFragment: false,
+			toolStates: new Map(),
+			transientRev: 0,
+			acceptedStatus: new Map(),
+			errorDetail: new Map(),
+		};
+		runtimes.set(sessionId, created);
+		return created;
+	}
+
+	function touchRuntimeRev(sessionId: string, rev: number): void {
+		const runtime = runtimeFor(sessionId);
+		runtime.transientRev = Math.max(runtime.transientRev, rev);
+	}
+
+	function nextTransientRev(sessionId: string): number {
+		const runtime = runtimeFor(sessionId);
+		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		const stored = session?.rev ?? 0;
+		runtime.transientRev = Math.max(runtime.transientRev, stored) + 1;
+		return runtime.transientRev;
+	}
+
+	async function withSessionLock<T>(sessionId: string, fn: () => Promise<T> | T): Promise<T> {
+		const previous = locks.get(sessionId) ?? Promise.resolve();
+		let release!: () => void;
+		const current = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const tail = previous.then(() => current);
+		locks.set(sessionId, tail);
+		await previous;
+		try {
+			return await fn();
+		} finally {
+			release();
+			if (locks.get(sessionId) === tail) {
+				locks.delete(sessionId);
+			}
+		}
+	}
+
+	function publish(sessionId: string, event: SsePublishedEvent): void {
+		if (event.rev !== undefined) {
+			touchRuntimeRev(sessionId, event.rev);
+		}
+		hub.publish(sessionKey(sessionId), event);
+	}
+
+	function publishTurn(sessionId: string, turn: SessionTurnRecord): void {
+		publish(sessionId, {
+			event: "turn",
+			data: toTurnDto(turn),
+			rev: turn.rev,
+		});
+	}
+
+	function publishEntry(sessionId: string, entry: SessionEntryRecord): void {
+		publish(sessionId, {
+			event: "entry",
+			data: toEntryDto(entry),
+			rev: entry.rev,
+		});
+	}
+
+	function publishError(sessionId: string, turnId: string, code: string): void {
+		const rev = nextTransientRev(sessionId);
+		publish(sessionId, {
+			event: "error",
+			data: { turnId, code },
+			rev,
+		});
+	}
+
+	function projectPart(part: ExecutorEntryPart): ProjectedPart {
+		if (RESERVED_ENTRY_KINDS.includes(part.kind)) {
+			throw new AppError(
+				"entry_kind_reserved",
+				"This entry kind is reserved and has no writer in this feature.",
+				400,
+			);
+		}
+		const redactedPayload = redaction.redactValue(part.payload);
+		const schema = EntryPayloadSchemaByKind[part.kind];
+		const parsed = schema.safeParse(redactedPayload);
+		if (!parsed.success) {
+			throw new AppError(
+				"invalid_request",
+				"The entry payload is invalid.",
+				400,
+				{
+					issues: parsed.error.issues.map((issue) => ({
+						path: issue.path.map((item) => String(item)).join("."),
+						message: sanitizeMessage(issue.message),
+					})),
+				},
+			);
+		}
+		const payloadJson = JSON.stringify(parsed.data);
+		if (Buffer.byteLength(payloadJson, "utf8") > 262144) {
+			throw new AppError(
+				"entry_payload_too_large",
+				"The entry payload exceeds the 256 KiB limit.",
+				400,
+			);
+		}
+		return {
+			role: part.role,
+			kind: part.kind,
+			partial: part.partial === true,
+			payloadJson,
+		};
+	}
+
+	function projectEntry(entry: ExecutorEntryInput): readonly ProjectedPart[] {
+		return entry.parts.map((part) => projectPart(part));
+	}
+
+	function recordEntry(turnId: string, input: ExecutorEntryInput): void {
+		const sessionId = turnSessions.get(turnId);
+		if (sessionId === undefined) {
+			logLine(`late_callback_fenced: unknown turn ${turnId}`);
+			return;
+		}
+		const current = unitOfWork(store, (tx) => findTurnById(tx, turnId));
+		if (current === null) {
+			logLine(`late_callback_fenced: missing turn ${turnId}`);
+			return;
+		}
+		if (
+			current.status === "confirmed" ||
+			current.status === "interrupted" ||
+			current.status === "refused"
+		) {
+			if (current.status === "interrupted" && input.parts.length > 0) {
+				authority.run(
+					"session.record",
+					{ origin: "system", sessionId },
+					(ctx, tx) => {
+						linkPartialEntryExecutorRef(
+							ctx,
+							tx,
+							sessionId,
+							turnId,
+							`${input.executorEntryId}:0`,
+						);
+					},
+				);
+			}
+			logLine(`late_callback_fenced: turn ${turnId} is terminal`);
+			return;
+		}
+		const projects = projectEntry(input);
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		const appended = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				if (input.execKey !== undefined) {
+					const existing = findEntryByExecKey(tx, input.execKey);
+					if (existing !== null) {
+						linkUserEntryExecutorRef(
+							ctx,
+							tx,
+							sessionId,
+							input.execKey,
+							`${input.executorEntryId}:0`,
+						);
+						return appendProjectedPartsInTx(
+							ctx,
+							tx,
+							sessionId,
+							turnId,
+							input.executorEntryId,
+							projects,
+							1,
+							createdAt,
+							runtime.transientRev,
+						);
+					}
+				}
+				return appendProjectedPartsInTx(
+					ctx,
+					tx,
+					sessionId,
+					turnId,
+					input.executorEntryId,
+					projects,
+					0,
+					createdAt,
+					runtime.transientRev,
+				);
+			},
+			undefined,
+		);
+		for (const entry of appended) {
+			touchRuntimeRev(sessionId, entry.rev);
+			publishEntry(sessionId, entry);
+		}
+	}
+
+	function recordFragment(turnId: string, text: string): void {
+		const sessionId = turnSessions.get(turnId);
+		if (sessionId === undefined) {
+			logLine(`late_callback_fenced: unknown turn ${turnId}`);
+			return;
+		}
+		const current = unitOfWork(store, (tx) => findTurnById(tx, turnId));
+		if (current === null || current.status !== "running") {
+			logLine(`late_callback_fenced: fragment for terminal turn ${turnId}`);
+			return;
+		}
+		const runtime = runtimeFor(sessionId);
+		const stream = redaction.redactStream(text);
+		runtime.activeTurnId = turnId;
+		runtime.fragmentRaw = text;
+		runtime.fragmentPublished = stream.text;
+		runtime.sawFragment = true;
+		const rev = nextTransientRev(sessionId);
+		runtime.fragmentRev = rev;
+		publish(sessionId, {
+			event: "fragment",
+			data: { turnId, text: stream.text },
+			rev,
+		});
+	}
+
+	function recordTool(turnId: string, update: {
+		readonly callId: string;
+		readonly name: string;
+		readonly status: ToolStatus;
+		readonly gateRef?: string | null;
+	}): void {
+		const sessionId = turnSessions.get(turnId);
+		if (sessionId === undefined) {
+			logLine(`late_callback_fenced: unknown turn ${turnId}`);
+			return;
+		}
+		const current = unitOfWork(store, (tx) => findTurnById(tx, turnId));
+		if (current === null || current.status !== "running") {
+			logLine(`late_callback_fenced: tool for terminal turn ${turnId}`);
+			return;
+		}
+		const runtime = runtimeFor(sessionId);
+		const rev = nextTransientRev(sessionId);
+		const state: ToolState = {
+			turnId,
+			callId: update.callId,
+			name: update.name,
+			status: update.status,
+			approvalId: update.gateRef ?? null,
+			rev,
+		};
+		runtime.toolStates.set(update.callId, state);
+		publish(sessionId, {
+			event: "tool",
+			data: {
+				turnId,
+				callId: update.callId,
+				name: update.name,
+				status: update.status,
+				approvalId: update.gateRef ?? null,
+			},
+			rev,
+		});
+	}
+
+	function clearTurnRuntime(sessionId: string, turnId: string): void {
+		const runtime = runtimeFor(sessionId);
+		if (runtime.activeTurnId === turnId) {
+			runtime.activeTurnId = null;
+			runtime.fragmentRaw = "";
+			runtime.fragmentPublished = "";
+			runtime.fragmentRev = 0;
+			runtime.sawFragment = false;
+		}
+		for (const [callId, state] of runtime.toolStates) {
+			if (state.turnId === turnId) {
+				runtime.toolStates.delete(callId);
+			}
+		}
+	}
+
+	function partialEntryProject(sessionId: string, _turnId: string): ProjectedPart | null {
+		const runtime = runtimeFor(sessionId);
+		if (!runtime.sawFragment) {
+			return null;
+		}
+		const text = redaction.redact(runtime.fragmentRaw);
+		const payloadJson = JSON.stringify({ text, partial: true });
+		return {
+			role: "assistant",
+			kind: "interrupt",
+			partial: true,
+			payloadJson,
+		};
+	}
+
+	function noticePart(code: string, text: string): ProjectedPart {
+		const payloadJson = JSON.stringify({
+			code: redaction.redact(code),
+			text: redaction.redact(text),
+		});
+		return {
+			role: "system",
+			kind: "notice",
+			partial: false,
+			payloadJson,
+		};
+	}
+
+	function applySettled(turnId: string, settle: ExecutorSettle): void {
+		const turn = unitOfWork(store, (tx) => findTurnById(tx, turnId));
+		if (turn === null) {
+			logLine(`late_callback_fenced: missing turn ${turnId}`);
+			return;
+		}
+		if (
+			turn.status === "confirmed" ||
+			turn.status === "interrupted" ||
+			turn.status === "refused"
+		) {
+			logLine(`late_callback_fenced: turn ${turnId} is terminal`);
+			return;
+		}
+		const sessionId = turn.sessionId;
+		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (session === null) {
+			return;
+		}
+		const runtime = runtimeFor(sessionId);
+		const createdAt = isoNow(now);
+		const minRev = runtime.transientRev;
+		const modelRef = turn.modelRef;
+
+		function applyConfirmed(): void {
+			const projects = settle.kind === "confirmed" && settle.finalEntry !== undefined
+				? projectEntry(settle.finalEntry)
+				: [];
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId },
+				(ctx, tx): SessionWriteResult => {
+					let entries: SessionEntryRecord[] = [];
+					if (settle.kind === "confirmed" && settle.finalEntry !== undefined) {
+						entries = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							sessionId,
+							turnId,
+							settle.finalEntry.executorEntryId,
+							projects,
+							0,
+							createdAt,
+							minRev,
+						);
+					}
+					let finalExists = false;
+					if (settle.kind === "confirmed" && settle.finalEntry !== undefined) {
+						finalExists =
+							findEntryByExecutorRef(
+								tx,
+								sessionId,
+								`${settle.finalEntry.executorEntryId}:0`,
+							) !== null;
+					} else {
+						finalExists =
+							findLatestEntryForTurn(tx, sessionId, turnId, "assistant", "message") !== null;
+					}
+					if (!finalExists) {
+						const partial = partialEntryProject(sessionId, turnId);
+						const failureProjects: ProjectedPart[] = [];
+						if (partial !== null) {
+							failureProjects.push(partial);
+						}
+						failureProjects.push(
+							noticePart("provider_failed", "The turn failed; nothing was resent."),
+						);
+						entries = [
+							...entries,
+							...appendProjectedPartsInTx(
+								ctx,
+								tx,
+								sessionId,
+								turnId,
+								`interrupt:${turnId}`,
+								failureProjects,
+								0,
+								createdAt,
+								Math.max(minRev, entries[entries.length - 1]?.rev ?? 0),
+							),
+						];
+						const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+						updateTurn(ctx, tx, turnId, {
+							status: "interrupted",
+							errorReason: "provider_failed",
+							finishedAt: createdAt,
+							rev: turnRev,
+						});
+						const updated = findTurnById(tx, turnId);
+						return { turn: updated, turnRev, entries, sessionRev: turnRev };
+					}
+					const usageJson = settle.kind === "confirmed" && settle.usage !== undefined
+						? JSON.stringify(redaction.redactValue(settle.usage))
+						: null;
+					const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+					updateTurn(ctx, tx, turnId, {
+						status: "confirmed",
+						errorReason: null,
+						finishedAt: createdAt,
+						usageJson,
+						rev: turnRev,
+					});
+					const updated = findTurnById(tx, turnId);
+					return { turn: updated, turnRev, entries, sessionRev: turnRev };
+				},
+				undefined,
+			);
+			for (const entry of outcome.entries) {
+				publishEntry(sessionId, entry);
+			}
+			if (outcome.turn !== null) {
+				publishTurn(sessionId, outcome.turn);
+			}
+			clearTurnRuntime(sessionId, turnId);
+			runtime.acceptedStatus.delete(turnId);
+			if (outcome.turn?.status === "interrupted") {
+				publishError(sessionId, turnId, "provider_failed");
+				runtime.errorDetail.set(turnId, "provider_failed");
+			}
+		}
+
+		function applyFailure(errorReason: TurnErrorReason): void {
+			const failure = settleFailureText(errorReason, modelRef);
+			const partial = partialEntryProject(sessionId, turnId);
+			const projects: ProjectedPart[] = [];
+			if (partial !== null) {
+				projects.push(partial);
+			}
+			projects.push(noticePart(failure.code, failure.text));
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId },
+				(ctx, tx): SessionWriteResult => {
+					const entries = appendProjectedPartsInTx(
+						ctx,
+						tx,
+						sessionId,
+						turnId,
+						`settle:${turnId}:${failure.code}`,
+						projects,
+						0,
+						createdAt,
+						minRev,
+					);
+					const turnRev = bumpSessionRev(
+						ctx,
+						tx,
+						sessionId,
+						createdAt,
+						Math.max(minRev, entries[entries.length - 1]?.rev ?? 0),
+					);
+					updateTurn(ctx, tx, turnId, {
+						status: "interrupted",
+						errorReason,
+						finishedAt: createdAt,
+						rev: turnRev,
+					});
+					const updated = findTurnById(tx, turnId);
+					return { turn: updated, turnRev, entries, sessionRev: turnRev };
+				},
+				undefined,
+			);
+			for (const entry of outcome.entries) {
+				publishEntry(sessionId, entry);
+			}
+			if (outcome.turn !== null) {
+				publishTurn(sessionId, outcome.turn);
+			}
+			clearTurnRuntime(sessionId, turnId);
+			runtime.acceptedStatus.delete(turnId);
+			runtime.errorDetail.set(turnId, failure.code);
+			if (failure.code !== "aborted") {
+				publishError(sessionId, turnId, failure.code);
+			}
+		}
+
+		if (settle.kind === "confirmed") {
+			applyConfirmed();
+			return;
+		}
+		if (settle.kind === "failed") {
+			applyFailure(settle.code === "provider_auth_expired" ? "provider_auth_expired" : "provider_failed");
+			return;
+		}
+		if (settle.kind === "aborted") {
+			applyFailure("aborted");
+			return;
+		}
+		applyFailure("executor_lost");
+	}
+
+	function applyInputNotPlaced(execKey: string): void {
+		const entry = unitOfWork(store, (tx) => findEntryByExecKey(tx, execKey));
+		if (entry === null) {
+			return;
+		}
+		const sessionId = entry.sessionId;
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		const created = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) =>
+				appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId: entry.turnId,
+					role: "system",
+					kind: "notice",
+					partial: false,
+					payloadJson: JSON.stringify({
+						code: "not_placed",
+						text: "This steer was not sent.",
+					}),
+					createdAt,
+					minRev: runtime.transientRev,
+				}).entry,
+			undefined,
+		);
+		touchRuntimeRev(sessionId, created.rev);
+		publishEntry(sessionId, created);
+	}
+
+	function createSink(): TurnSink {
+		return {
+			fragment(turnId, text) {
+				recordFragment(turnId, text);
+			},
+			entry(turnId, entry) {
+				recordEntry(turnId, entry);
+			},
+			tool(turnId, update) {
+				recordTool(turnId, update);
+			},
+			settled(turnId, settle) {
+				applySettled(turnId, settle);
+			},
+			inputNotPlaced(execKey) {
+				applyInputNotPlaced(execKey);
+			},
+		};
+	}
+
+	function readHistory(sessionId: string, beforeSeq: number) {
+		const entries = unitOfWork(store, (tx) => listAllEntries(tx, sessionId));
+		const history = [];
+		for (const entry of entries) {
+			if (entry.seq >= beforeSeq) {
+				continue;
+			}
+			let payload: unknown = {};
+			try {
+				payload = JSON.parse(entry.payloadJson) as unknown;
+			} catch {
+				payload = {};
+			}
+			history.push({
+				seq: entry.seq,
+				turnId: entry.turnId,
+				role: entry.role,
+				kind: entry.kind,
+				partial: entry.partial,
+				payload,
+				createdAt: entry.createdAt,
+			});
+		}
+		return history;
+	}
+
+	async function runTurn(args: {
+		readonly sessionId: string;
+		readonly turnId: string;
+		readonly execKey: string;
+		readonly content: string;
+		readonly mode: MessageMode;
+		readonly userSeq: number;
+	}): Promise<void> {
+		try {
+			let session = unitOfWork(store, (tx) => findSessionById(tx, args.sessionId));
+			let turn = unitOfWork(store, (tx) => findTurnById(tx, args.turnId));
+			if (session === null || session.status !== "open" || turn === null || turn.status !== "running") {
+				return;
+			}
+			let executorRef = session.executorRef;
+			if (executorRef === null) {
+				const opened = await executor.openConversation({
+					sessionId: args.sessionId,
+					cwd: session.cwd,
+					modelRef: turn.modelRef,
+					thinkingLevel: turn.thinkingLevel,
+					tools: [],
+				});
+				executorRef = opened.executorRef;
+				authority.run(
+					"session.record",
+					{ origin: "system", sessionId: args.sessionId },
+					(ctx, tx) => {
+						updateSession(ctx, tx, args.sessionId, { executorRef });
+					},
+					undefined,
+				);
+				session = unitOfWork(store, (tx) => findSessionById(tx, args.sessionId));
+				if (session === null) {
+					return;
+				}
+			}
+			turn = unitOfWork(store, (tx) => findTurnById(tx, args.turnId));
+			if (turn === null || turn.status !== "running") {
+				return;
+			}
+			if (session.status !== "open") {
+				return;
+			}
+			const history = readHistory(args.sessionId, args.userSeq);
+			const result = await executor.startTurn(
+				{
+					executorRef,
+					turnId: args.turnId,
+					execKey: args.execKey,
+					history,
+					content: args.content,
+					mode: args.mode,
+					modelRef: turn.modelRef,
+					thinkingLevel: turn.thinkingLevel,
+				},
+				createSink(),
+			);
+			if (result === "idle" && args.mode === "steer") {
+				const runtime = runtimeFor(args.sessionId);
+				const existing = unitOfWork(store, (tx) => findTurnById(tx, args.turnId));
+				if (existing !== null && existing.status !== "running") {
+					runtime.errorDetail.set(args.turnId, "turn_not_running");
+				}
+			}
+		} catch (error) {
+			logLine(`turn_start_failed: ${error instanceof Error ? error.message : String(error)}`);
+			const current = unitOfWork(store, (tx) => findTurnById(tx, args.turnId));
+			if (current !== null && current.status === "running") {
+				applySettled(args.turnId, { kind: "failed", code: "provider_failed" });
+			}
+		}
+	}
+
+	function readRuntimeSnapshot(sessionId: string, activeTurnId: string | null): {
+		readonly fragment: SessionSnapshot["fragment"];
+		readonly toolStates: readonly ToolState[];
+		readonly transientRev: number;
+	} {
+		const runtime = runtimeFor(sessionId);
+		let fragment: SessionSnapshot["fragment"] = null;
+		if (runtime.activeTurnId !== null && (runtime.sawFragment || runtime.fragmentRaw !== "")) {
+			fragment = {
+				turnId: runtime.activeTurnId,
+				text: runtime.fragmentPublished || redaction.redactStream(runtime.fragmentRaw).text,
+				rev: runtime.fragmentRev,
+			};
+		}
+		const toolStates: ToolState[] = [];
+		for (const state of runtime.toolStates.values()) {
+			if (activeTurnId === null || state.turnId === activeTurnId) {
+				toolStates.push(state);
+			}
+		}
+		let transientRev = runtime.transientRev;
+		for (const state of toolStates) {
+			transientRev = Math.max(transientRev, state.rev);
+		}
+		if (fragment !== null) {
+			transientRev = Math.max(transientRev, fragment.rev);
+		}
+		return { fragment, toolStates, transientRev };
+	}
+
+	function readSnapshot(sessionId: string): SessionSnapshot | null {
+		return unitOfWork(store, (tx) => {
+			const session = findSessionById(tx, sessionId);
+			if (session === null) {
+				return null;
+			}
+			const headSeq = maxEntrySeq(tx, sessionId);
+			const turns = listTurns(tx, sessionId);
+			const active = findActiveTurn(tx, sessionId);
+			const activeTurnId = active?.id ?? null;
+			const runtimeSnapshot = readRuntimeSnapshot(sessionId, activeTurnId);
+			const readRev = Math.max(
+				session.rev,
+				runtimeSnapshot.transientRev,
+				runtimeSnapshot.fragment?.rev ?? 0,
+			);
+			return {
+				session,
+				dto: toSessionDto(session, headSeq, activeTurnId),
+				headSeq,
+				turns,
+				activeTurnId,
+				readRev,
+				fragment: runtimeSnapshot.fragment,
+				toolStates: runtimeSnapshot.toolStates,
+			};
+		});
+	}
+
+	function createResyncSource(
+		snapshot: SessionSnapshot,
+		sessionId: string,
+	): SseInitialSource {
+		let phase = 0;
+		let lastSeq = 0;
+		let emittedEntries = 0;
+		const header = {
+			headSeq: snapshot.headSeq,
+			rev: snapshot.readRev,
+			session: snapshot.dto,
+			turns: snapshot.turns.map(toTurnDto),
+			toolStates: snapshot.toolStates.map((state) => ({
+				turnId: state.turnId,
+				callId: state.callId,
+				name: state.name,
+				status: state.status,
+				approvalId: state.approvalId,
+				rev: state.rev,
+			})),
+			fragment: snapshot.fragment,
+		};
+		return {
+			next(): SseFrame | null {
+				if (phase === 0) {
+					phase = 1;
+					const json = redaction.redact(JSON.stringify(header));
+					return rawSseFrame(`event: resync\ndata: ${json.slice(0, -1)},"entries":[\n`, "resync", {
+						rev: snapshot.readRev,
+					});
+				}
+				if (phase === 1) {
+					const entry = unitOfWork(store, (tx) =>
+						nextEntryAfter(tx, sessionId, lastSeq, snapshot.headSeq),
+					);
+					if (entry !== null) {
+						lastSeq = entry.seq;
+						const entryJson = redaction.redact(JSON.stringify(toEntryDto(entry)));
+						const prefix = emittedEntries === 0 ? "" : ",";
+						emittedEntries += 1;
+						return rawSseFrame(`data: ${prefix}${entryJson}\n`, "resync", {
+							rev: snapshot.readRev,
+						});
+					}
+					phase = 2;
+				}
+				if (phase === 2) {
+					phase = 3;
+					return rawSseFrame("data: ]}\n\n", "resync", { rev: snapshot.readRev });
+				}
+				return null;
+			},
+		};
+	}
+
+	function createAfterSource(
+		snapshot: SessionSnapshot,
+		sessionId: string,
+		after: number,
+	): SseInitialSource {
+		const frames: SseFrame[] = [];
+		const entryAfterRev = (() => {
+			if (after === 0) {
+				return 0;
+			}
+			return unitOfWork(store, (tx) => findEntryBySeq(tx, sessionId, after)?.rev ?? 0);
+		})();
+		const qualifyingTurns = snapshot.turns.filter(
+			(turn) =>
+				(turn.status !== "confirmed" &&
+					turn.status !== "interrupted" &&
+					turn.status !== "refused") ||
+				turn.rev > entryAfterRev,
+		);
+		for (const turn of qualifyingTurns) {
+			frames.push(
+				jsonSseFrame(redaction, "turn", toTurnDto(turn), { rev: turn.rev }),
+			);
+		}
+		for (const state of snapshot.toolStates) {
+			frames.push(
+				jsonSseFrame(
+					redaction,
+					"tool",
+					{
+						turnId: state.turnId,
+						callId: state.callId,
+						name: state.name,
+						status: state.status,
+						approvalId: state.approvalId,
+					},
+					{ rev: state.rev },
+				),
+			);
+		}
+		if (snapshot.fragment !== null) {
+			frames.push(
+				jsonSseFrame(
+					redaction,
+					"fragment",
+					{ turnId: snapshot.fragment.turnId, text: snapshot.fragment.text },
+					{ rev: snapshot.fragment.rev, fragmentTurnId: snapshot.fragment.turnId },
+				),
+			);
+		}
+		let lastSeq = after;
+		let phase = 0;
+		return {
+			next(): SseFrame | null {
+				if (phase === 0) {
+					const entry = unitOfWork(store, (tx) =>
+						nextEntryAfter(tx, sessionId, lastSeq, snapshot.headSeq),
+					);
+					if (entry !== null) {
+						lastSeq = entry.seq;
+						return jsonSseFrame(redaction, "entry", toEntryDto(entry), {
+							rev: entry.rev,
+						});
+					}
+					phase = 1;
+				}
+				const frame = frames.shift();
+				return frame ?? null;
+			},
+		};
+	}
+
+	function createSession(input: CreateSessionRequest): SessionDto {
+		if (input.modelRef !== undefined && !SESSION_MODEL_REF_PATTERN.test(input.modelRef)) {
+			throw new AppError("invalid_request", "The request body is invalid.", 400, {
+				issues: [{ path: "modelRef", message: "modelRef is malformed." }],
+			});
+		}
+		let projectId: string | null = null;
+		let cwd: string;
+		if (input.projectId !== undefined) {
+			const project = unitOfWork(store, (tx) => projectRepository.findById(tx, input.projectId ?? ""));
+			if (project === null) {
+				throw new AppError("project_not_found", "The project was not found.", 404);
+			}
+			if (project.status !== "active") {
+				throw new AppError("project_not_active", "The project is not active.", 409);
+			}
+			projectId = project.id;
+			if (input.cwd === undefined) {
+				cwd = project.rootPath;
+			} else {
+				const resolved = normalizeCwd(input.cwd);
+				const inside = resolved === project.rootPath || resolved.startsWith(`${project.rootPath}${sep}`);
+				if (!inside) {
+					throw new AppError(
+						"invalid_session_cwd",
+						"The session working directory is outside the project.",
+						400,
+					);
+				}
+				cwd = resolved;
+			}
+		} else {
+			if (input.cwd === undefined) {
+				throw new AppError(
+					"invalid_session_cwd",
+					"A cwd is required without a project.",
+					400,
+				);
+			}
+			cwd = normalizeCwd(input.cwd);
+		}
+		const createdAt = isoNow(now);
+		const record: SessionRecord = {
+			id: newPrefixedId("ses"),
+			projectId,
+			cwd,
+			title: input.title === undefined ? "" : redaction.redact(input.title),
+			modelRef: input.modelRef ?? DEFAULT_SESSION_MODEL,
+			thinkingLevel: input.thinkingLevel ?? DEFAULT_SESSION_THINKING_LEVEL,
+			permissionMode: "ask",
+			status: "open",
+			executorRef: null,
+			executorState: "ready",
+			forkedFromSessionId: null,
+			forkedAtSeq: null,
+			rev: 0,
+			lastActiveAt: createdAt,
+			createdAt,
+			closedAt: null,
+		};
+		const created = authority.run(
+			"session.create",
+			{ origin: "operator", projectId, sessionId: record.id },
+			(ctx, tx) => {
+				insertSession(ctx, tx, record);
+				return record;
+			},
+			undefined,
+		);
+		return toSessionDto(created, 0, null);
+	}
+
+	function listSessions(): readonly SessionDto[] {
+		return unitOfWork(store, (tx) => {
+			const rows = listSessionRecords(tx);
+			return rows.map((session) => {
+				const headSeq = maxEntrySeq(tx, session.id);
+				const active = findActiveTurn(tx, session.id);
+				return toSessionDto(session, headSeq, active?.id ?? null);
+			});
+		});
+	}
+
+	function updateSessionService(id: string, input: UpdateSessionRequest): SessionDto {
+		const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+		if (existing === null) {
+			throw sessionNotFound();
+		}
+		if (existing.status === "closed") {
+			throw new AppError("session_closed", "The session is closed.", 409);
+		}
+		if (input.permissionMode === "auto") {
+			throw new AppError(
+				"auto_mode_unavailable",
+				"Auto edit mode is not available here.",
+				422,
+			);
+		}
+		const fields = Object.entries(input).filter(([, value]) => value !== undefined);
+		if (fields.length === 0) {
+			throw new AppError("invalid_request", "At least one field is required.", 400);
+		}
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(id);
+		const updated = authority.run(
+			"session.update",
+			{ origin: "operator", projectId: existing.projectId, sessionId: id },
+			(ctx, tx) => {
+				if (input.title !== undefined) {
+					updateSession(ctx, tx, id, { title: redaction.redact(input.title) });
+				}
+				if (input.modelRef !== undefined) {
+					updateSession(ctx, tx, id, { modelRef: input.modelRef });
+				}
+				if (input.thinkingLevel !== undefined) {
+					updateSession(ctx, tx, id, { thinkingLevel: input.thinkingLevel });
+				}
+				if (input.permissionMode === "ask") {
+					updateSession(ctx, tx, id, { permissionMode: "ask" });
+				}
+				bumpSessionRev(ctx, tx, id, createdAt, runtime.transientRev);
+				return findSessionById(tx, id) as SessionRecord;
+			},
+			undefined,
+		);
+		touchRuntimeRev(id, updated.rev);
+		const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
+		const active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+		return toSessionDto(updated, headSeq, active?.id ?? null);
+	}
+
+	function buildReceipt(
+		entry: SessionEntryRecord,
+		turn: SessionTurnRecord,
+		acceptedStatus: "running" | "queued" | "refused",
+	): MessageReceipt {
+		let detail = "no_credential";
+		let error: { code: string; detail: string } | null = null;
+		if (acceptedStatus === "refused") {
+			const notice = unitOfWork(store, (tx) =>
+				findLatestEntryForTurn(tx, entry.sessionId, turn.id, "system", "notice"),
+			);
+			if (notice !== null) {
+				try {
+					const payload = JSON.parse(notice.payloadJson) as { code?: unknown };
+					if (typeof payload.code === "string") {
+						detail = payload.code;
+					}
+				} catch {
+					// Keep the fallback detail.
+				}
+			}
+			error = {
+				code: turn.errorReason ?? "provider_not_configured",
+				detail,
+			};
+		}
+		return {
+			requestId: entry.requestId ?? "",
+			execKey: entry.execKey ?? "",
+			turnId: turn.id,
+			seq: entry.seq,
+			acceptedStatus,
+			currentStatus: turn.status,
+			error,
+		};
+	}
+
+	async function sendMessage(
+		id: string,
+		input: {
+			readonly requestId: string;
+			readonly content: string;
+			readonly mode?: MessageMode;
+			readonly turnId?: string;
+		},
+	): Promise<SendMessageResult> {
+		return withSessionLock(id, async () => {
+			const mode = input.mode ?? "send";
+			const redactedContent = redaction.redact(input.content);
+			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (existing === null) {
+				throw sessionNotFound();
+			}
+			const replayEntry = unitOfWork(store, (tx) => findEntryByRequestId(tx, id, input.requestId));
+			if (replayEntry !== null) {
+				const storedText = (() => {
+					try {
+						const payload = JSON.parse(replayEntry.payloadJson) as { text?: unknown };
+						return typeof payload.text === "string" ? payload.text : "";
+					} catch {
+						return "";
+					}
+				})();
+				const replayMode: MessageMode =
+					replayEntry.turnId !== null &&
+					unitOfWork(store, (tx) =>
+						countUserEntriesInTurnBefore(
+							tx,
+							id,
+							replayEntry.turnId ?? "",
+							replayEntry.seq,
+						),
+					) > 0
+						? "steer"
+						: "send";
+				if (storedText !== redactedContent || replayMode !== mode) {
+					throw new AppError(
+						"request_id_conflict",
+						"The requestId was already used with a different message.",
+						409,
+					);
+				}
+				const replayTurn =
+					replayEntry.turnId === null
+						? null
+						: unitOfWork(store, (tx) => findTurnById(tx, replayEntry.turnId ?? ""));
+				if (replayTurn === null) {
+					throw new AppError("invalid_request", "The recorded message has no turn.", 400);
+				}
+				const runtime = runtimeFor(id);
+				const acceptedStatus =
+					runtime.acceptedStatus.get(replayTurn.id) ??
+					(replayTurn.status === "refused"
+						? "refused"
+						: replayTurn.status === "queued" || replayTurn.providerCalls === 0
+							? "queued"
+							: "running");
+				const receipt = buildReceipt(replayEntry, replayTurn, acceptedStatus);
+				return {
+					status: acceptedStatus === "refused" ? 409 : 202,
+					receipt,
+				};
+			}
+			if (existing.status === "closed") {
+				throw new AppError("session_closed", "The session is closed.", 409);
+			}
+			if (existing.executorState === "diverged") {
+				throw new AppError(
+					"executor_diverged",
+					"The executor state diverged from the daemon transcript.",
+					409,
+				);
+			}
+			const activeNow = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			if (activeNow !== null) {
+				throw new AppError("session_busy", "A turn is already running in this session.", 409);
+			}
+			let preflight: Awaited<ReturnType<ProviderExecutor["preflight"]>>;
+			try {
+				preflight = await executor.preflight(existing.modelRef, existing.thinkingLevel);
+			} catch {
+				preflight = {
+					ok: false,
+					code: "provider_not_configured",
+					detail: "executor_unavailable",
+				};
+			}
+			if (!preflight.ok) {
+				return commitRefused(id, input.requestId, redactedContent, preflight);
+			}
+			const runtime = runtimeFor(id);
+			const createdAt = isoNow(now);
+			const turnId = newPrefixedId("trn");
+			const execKey = newPrefixedId("exe");
+			const generator = executor.generation();
+			const title = existing.title === "" ? titleFromContent(redactedContent) : existing.title;
+			const outcome = authority.run(
+				"session.message",
+				{ origin: "operator", projectId: existing.projectId, sessionId: id },
+				(ctx, tx): { entry: SessionEntryRecord; turn: SessionTurnRecord; turnRev: number } => {
+					insertTurn(ctx, tx, {
+						id: turnId,
+						sessionId: id,
+						status: "running",
+						modelRef: existing.modelRef,
+						thinkingLevel: existing.thinkingLevel,
+						providerCalls: 1,
+						errorReason: null,
+						executorGeneration: generator,
+						executorRef: existing.executorRef,
+						usageJson: null,
+						rev: 0,
+						createdAt,
+						startedAt: createdAt,
+						finishedAt: null,
+					});
+					const appended = appendSessionEntry(ctx, tx, {
+						sessionId: id,
+						turnId,
+						role: "user",
+						kind: "message",
+						partial: false,
+						payloadJson: JSON.stringify({ text: redactedContent }),
+						execKey,
+						requestId: input.requestId,
+						createdAt,
+						minRev: runtime.transientRev,
+					});
+					if (title !== existing.title) {
+						updateSession(ctx, tx, id, { title });
+					}
+					const turnRev = bumpSessionRev(
+						ctx,
+						tx,
+						id,
+						createdAt,
+						Math.max(runtime.transientRev, appended.sessionRev),
+					);
+					updateTurn(ctx, tx, turnId, { rev: turnRev });
+					const turn = findTurnById(tx, turnId);
+					if (turn === null) {
+						throw new AppError("invalid_request", "The turn could not be recorded.", 400);
+					}
+					return { entry: appended.entry, turn, turnRev };
+				},
+				undefined,
+			);
+			turnSessions.set(turnId, id);
+			runtime.acceptedStatus.set(turnId, "running");
+			touchRuntimeRev(id, outcome.turnRev);
+			publishEntry(id, outcome.entry);
+			publishTurn(id, outcome.turn);
+			const receipt = buildReceipt(outcome.entry, outcome.turn, "running");
+			void runTurn({
+				sessionId: id,
+				turnId,
+				execKey,
+				content: redactedContent,
+				mode,
+				userSeq: outcome.entry.seq,
+			});
+			return { status: 202, receipt };
+		});
+	}
+
+	function commitRefused(
+		sessionId: string,
+		requestId: string,
+		redactedContent: string,
+		failure: {
+			readonly code: "provider_not_configured" | "provider_auth_expired";
+			readonly detail: string;
+		},
+	): SendMessageResult {
+		const existing = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (existing === null) {
+			throw sessionNotFound();
+		}
+		if (existing.status === "closed") {
+			throw new AppError("session_closed", "The session is closed.", 409);
+		}
+		const runtime = runtimeFor(sessionId);
+		const createdAt = isoNow(now);
+		const turnId = newPrefixedId("trn");
+		const execKey = newPrefixedId("exe");
+		const title = existing.title === "" ? titleFromContent(redactedContent) : existing.title;
+		const noticeText =
+			failure.code === "provider_auth_expired"
+				? `Your Pi login for ${providerOf(existing.modelRef)} has expired. Run \`pi\` and sign in again, then resend.`
+				: `Nothing was sent: ${failure.detail}.`;
+		const outcome = authority.run(
+			"session.message",
+			{ origin: "operator", projectId: existing.projectId, sessionId },
+			(ctx, tx): { entry: SessionEntryRecord; notice: SessionEntryRecord; turn: SessionTurnRecord; turnRev: number } => {
+				insertTurn(ctx, tx, {
+					id: turnId,
+					sessionId,
+					status: "refused",
+					modelRef: existing.modelRef,
+					thinkingLevel: existing.thinkingLevel,
+					providerCalls: 0,
+					errorReason: failure.code,
+					executorGeneration: null,
+					executorRef: existing.executorRef,
+					usageJson: null,
+					rev: 0,
+					createdAt,
+					startedAt: null,
+					finishedAt: createdAt,
+				});
+				const entry = appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId,
+					role: "user",
+					kind: "message",
+					partial: false,
+					payloadJson: JSON.stringify({ text: redactedContent }),
+					execKey,
+					requestId,
+					createdAt,
+					minRev: runtime.transientRev,
+				});
+				const notice = appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId,
+					role: "system",
+					kind: "notice",
+					partial: false,
+					payloadJson: JSON.stringify({
+						code: redaction.redact(failure.detail),
+						text: redaction.redact(noticeText),
+					}),
+					createdAt,
+					minRev: Math.max(runtime.transientRev, entry.sessionRev),
+				});
+				if (title !== existing.title) {
+					updateSession(ctx, tx, sessionId, { title });
+				}
+				const turnRev = bumpSessionRev(
+					ctx,
+					tx,
+					sessionId,
+					createdAt,
+					Math.max(runtime.transientRev, notice.sessionRev),
+				);
+				updateTurn(ctx, tx, turnId, { rev: turnRev });
+				const turn = findTurnById(tx, turnId);
+				if (turn === null) {
+					throw new AppError("invalid_request", "The turn could not be recorded.", 400);
+				}
+				return { entry: entry.entry, notice: notice.entry, turn, turnRev };
+			},
+			undefined,
+		);
+		turnSessions.set(turnId, sessionId);
+		runtime.acceptedStatus.set(turnId, "refused");
+		runtime.errorDetail.set(turnId, failure.detail);
+		touchRuntimeRev(sessionId, outcome.turnRev);
+		publishEntry(sessionId, outcome.entry);
+		publishEntry(sessionId, outcome.notice);
+		publishTurn(sessionId, outcome.turn);
+		publishError(sessionId, turnId, failure.code);
+		return {
+			status: 409,
+			receipt: buildReceipt(outcome.entry, outcome.turn, "refused"),
+		};
+	}
+
+	function openSessionEvents(
+		sessionId: string,
+		url: URL,
+		requestSignal?: AbortSignal,
+	): Response {
+		for (const key of url.searchParams.keys()) {
+			if (key !== "after") {
+				throw new AppError("invalid_query", "Only the after query parameter is allowed.", 400);
+			}
+		}
+		const exists = unitOfWork(store, (tx) => findSessionById(tx, sessionId) !== null);
+		if (!exists) {
+			throw sessionNotFound();
+		}
+		const channel = hub.acquire(sessionKey(sessionId));
+		let attached = false;
+		let readRev = 0;
+		const early: SsePublishedEvent[] = [];
+		const unsubscribe = hub.subscribe(sessionKey(sessionId), (event) => {
+			if (!attached) {
+				early.push(event);
+				return;
+			}
+			if (event.rev === undefined || event.rev > readRev) {
+				channel.enqueuePublished(event);
+			}
+		});
+		channel.setUnsubscribe(unsubscribe);
+		try {
+			const snapshot = readSnapshot(sessionId);
+			if (snapshot === null) {
+				throw sessionNotFound();
+			}
+			readRev = snapshot.readRev;
+			channel.setLastRev(readRev);
+			const values = url.searchParams.has("after") ? url.searchParams.getAll("after") : null;
+			const cursor = parseCursor(values, snapshot.headSeq);
+			channel.setInitialSource(
+				cursor.kind === "resync"
+					? createResyncSource(snapshot, sessionId)
+					: createAfterSource(snapshot, sessionId, cursor.after),
+			);
+			attached = true;
+			for (const event of early) {
+				if (event.rev === undefined || event.rev > readRev) {
+					channel.enqueuePublished(event);
+				}
+			}
+			return channel.createResponse(requestSignal);
+		} catch (error) {
+			attached = true;
+			channel.cancel();
+			throw error;
+		}
+	}
+
+	async function closeExecutor(deadlineMs: number): Promise<void> {
+		await executor.close(deadlineMs);
+	}
+
+	return {
+		createSession,
+		listSessions,
+		updateSession: updateSessionService,
+		sendMessage,
+		openSessionEvents,
+		countActiveSessions() {
+			return unitOfWork(store, (tx) => countActiveSessionRows(tx));
+		},
+		hub,
+		recoveryHook,
+		closeExecutor,
+	};
+}
+
+export function listSessionsRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "GET",
+		path: "/api/sessions",
+		handler: () => jsonResponse(200, { sessions: service.listSessions() }),
+	};
+}
+
+export function createSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return createSessionSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: ({ body }) => {
+			const input = body as CreateSessionRequest;
+			return jsonResponse(201, { session: service.createSession(input) });
+		},
+	};
+}
+
+export function updateSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "PATCH",
+		path: "/api/sessions/:id",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return updateSessionSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: ({ params, body }) => {
+			const input = body as UpdateSessionRequest;
+			return jsonResponse(200, { session: service.updateSession(params.id ?? "", input) });
+		},
+	};
+}
+
+export function sendMessageRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/messages",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return sendMessageSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: async ({ params, body }) => {
+			const input = body as {
+				readonly requestId: string;
+				readonly content: string;
+				readonly mode?: MessageMode;
+				readonly turnId?: string;
+			};
+			const result = await service.sendMessage(params.id ?? "", input);
+			return jsonResponse(result.status, result.receipt);
+		},
+	};
+}
+
+export function sessionEventsRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "GET",
+		path: "/api/sessions/:id/events",
+		mutating: false,
+		stream: true,
+		allowedDetails: [],
+		handler: ({ params, url, request }) =>
+			service.openSessionEvents(params.id ?? "", url, request.signal),
+	};
+}
+

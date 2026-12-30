@@ -259,3 +259,291 @@ export const ConfigFileSchema = z.strictObject({
 export type ConfigFile = z.infer<typeof ConfigFileSchema>;
 
 export type ContractsPackage = "@aurora/contracts";
+
+export const DEFAULT_SESSION_MODEL = "opencode-go/deepseek-v4.1-flash";
+export const DEFAULT_SESSION_THINKING_LEVEL = "high";
+export const SESSION_MODEL_REF_PATTERN =
+	/^[a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export const ThinkingLevelSchema = z.enum(["off", "low", "medium", "high"]);
+export type ThinkingLevel = z.infer<typeof ThinkingLevelSchema>;
+
+export const PermissionModeSchema = z.enum(["ask", "auto"]);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
+export const SessionStatusSchema = z.enum(["open", "closed"]);
+export type SessionStatus = z.infer<typeof SessionStatusSchema>;
+
+export const ExecutorStateSchema = z.enum(["ready", "forking", "diverged"]);
+export type ExecutorState = z.infer<typeof ExecutorStateSchema>;
+
+export const SessionSchema = z.strictObject({
+	id: z.string(),
+	projectId: z.string().nullable(),
+	cwd: z.string(),
+	title: z.string(),
+	modelRef: z.string(),
+	thinkingLevel: ThinkingLevelSchema,
+	permissionMode: PermissionModeSchema,
+	status: SessionStatusSchema,
+	executorState: ExecutorStateSchema,
+	forkedFromSessionId: z.string().nullable(),
+	forkedAtSeq: z.number().int().nullable(),
+	headSeq: z.number().int().nonnegative(),
+	activeTurnId: z.string().nullable(),
+	lastActiveAt: z.string(),
+	createdAt: z.string(),
+	closedAt: z.string().nullable(),
+});
+export type Session = z.infer<typeof SessionSchema>;
+
+export const CreateSessionRequestSchema = z.strictObject({
+	projectId: z.string().min(1).optional(),
+	cwd: z.string().min(1).optional(),
+	title: z.string().min(1).max(160).optional(),
+	modelRef: z.string().regex(SESSION_MODEL_REF_PATTERN).optional(),
+	thinkingLevel: ThinkingLevelSchema.optional(),
+});
+export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
+
+export const UpdateSessionRequestSchema = z
+	.strictObject({
+		title: z.string().min(1).max(160).optional(),
+		modelRef: z.string().regex(SESSION_MODEL_REF_PATTERN).optional(),
+		thinkingLevel: ThinkingLevelSchema.optional(),
+		permissionMode: PermissionModeSchema.optional(),
+	})
+	.refine((value) => Object.keys(value).length > 0, {
+		message: "At least one field is required.",
+	});
+export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
+
+export const SessionResponseSchema = z.strictObject({ session: SessionSchema });
+export const SessionListResponseSchema = z.strictObject({ sessions: z.array(SessionSchema) });
+
+export const TurnStatusSchema = z.enum([
+	"queued",
+	"running",
+	"recovering",
+	"confirmed",
+	"interrupted",
+	"refused",
+]);
+export type TurnStatus = z.infer<typeof TurnStatusSchema>;
+
+export const TurnErrorReasonSchema = z.enum([
+	"executor_lost",
+	"provider_failed",
+	"provider_not_configured",
+	"provider_auth_expired",
+	"aborted",
+	"daemon_restart",
+	"session_closed",
+	"approval_delivery_failed",
+]);
+export type TurnErrorReason = z.infer<typeof TurnErrorReasonSchema>;
+
+export const TurnSchema = z.strictObject({
+	id: z.string(),
+	sessionId: z.string(),
+	status: TurnStatusSchema,
+	modelRef: z.string(),
+	thinkingLevel: ThinkingLevelSchema,
+	providerCalls: z.number().int().min(0).max(1),
+	errorReason: TurnErrorReasonSchema.nullable(),
+	usage: z.unknown().nullable(),
+	rev: z.number().int().nonnegative(),
+	createdAt: z.string(),
+	startedAt: z.string().nullable(),
+	finishedAt: z.string().nullable(),
+});
+export type Turn = z.infer<typeof TurnSchema>;
+
+export const EntryRoleSchema = z.enum(["user", "assistant", "tool", "system"]);
+export type EntryRole = z.infer<typeof EntryRoleSchema>;
+
+export const EntryKindSchema = z.enum([
+	"message",
+	"tool_call",
+	"tool_result",
+	"diff_card",
+	"run_yourself",
+	"follow_up",
+	"interrupt",
+	"notice",
+]);
+export type EntryKind = z.infer<typeof EntryKindSchema>;
+
+export const RESERVED_ENTRY_KINDS: readonly EntryKind[] = [
+	"diff_card",
+	"run_yourself",
+	"follow_up",
+];
+
+export const MessagePayloadSchema = z.strictObject({ text: z.string() });
+export const ToolCallPayloadSchema = z.strictObject({
+	callId: z.string(),
+	tool: z.string(),
+	argsPreview: z.string(),
+});
+export const ToolResultPayloadSchema = z.strictObject({
+	callId: z.string(),
+	isError: z.boolean(),
+	outputPreview: z.string(),
+	truncated: z.boolean(),
+});
+export const InterruptPayloadSchema = z.strictObject({
+	text: z.string(),
+	partial: z.literal(true),
+});
+export const NoticePayloadSchema = z.strictObject({ code: z.string(), text: z.string() });
+export const DiffCardPayloadSchema = z.strictObject({
+	title: z.string(),
+	diff: z.string(),
+	truncated: z.boolean().optional(),
+});
+export const RunYourselfPayloadSchema = z.strictObject({
+	command: z.string(),
+	explanation: z.string().optional(),
+});
+export const FollowUpPayloadSchema = z.strictObject({ text: z.string() });
+export type EntryPayload = z.infer<
+	| typeof MessagePayloadSchema
+	| typeof ToolCallPayloadSchema
+	| typeof ToolResultPayloadSchema
+	| typeof InterruptPayloadSchema
+	| typeof NoticePayloadSchema
+	| typeof DiffCardPayloadSchema
+	| typeof RunYourselfPayloadSchema
+	| typeof FollowUpPayloadSchema
+>;
+
+export const EntryPayloadSchemaByKind: Readonly<Record<EntryKind, z.ZodType>> = {
+	message: MessagePayloadSchema,
+	tool_call: ToolCallPayloadSchema,
+	tool_result: ToolResultPayloadSchema,
+	diff_card: DiffCardPayloadSchema,
+	run_yourself: RunYourselfPayloadSchema,
+	follow_up: FollowUpPayloadSchema,
+	interrupt: InterruptPayloadSchema,
+	notice: NoticePayloadSchema,
+};
+
+export const EntrySchema = z.strictObject({
+	seq: z.number().int().min(1).max(999999999999999),
+	turnId: z.string().nullable(),
+	role: EntryRoleSchema,
+	kind: EntryKindSchema,
+	partial: z.boolean(),
+	payload: z.union([
+		MessagePayloadSchema,
+		ToolCallPayloadSchema,
+		ToolResultPayloadSchema,
+		InterruptPayloadSchema,
+		NoticePayloadSchema,
+		DiffCardPayloadSchema,
+		RunYourselfPayloadSchema,
+		FollowUpPayloadSchema,
+	]),
+	createdAt: z.string(),
+});
+export type Entry = z.infer<typeof EntrySchema>;
+
+export const MessageModeSchema = z.enum(["send", "steer"]);
+export type MessageMode = z.infer<typeof MessageModeSchema>;
+
+export const SendMessageRequestSchema = z
+	.strictObject({
+		requestId: z.string().min(8).max(128),
+		content: z.string().min(1).max(60000),
+		mode: MessageModeSchema.optional(),
+		turnId: z.string().min(1).optional(),
+	})
+	.superRefine((value, context) => {
+		const mode = value.mode ?? "send";
+		if (mode === "steer" && value.turnId === undefined) {
+			context.addIssue({
+				code: "custom",
+				path: ["turnId"],
+				message: "turnId is required with steer.",
+			});
+		}
+		if (mode !== "steer" && value.turnId !== undefined) {
+			context.addIssue({
+				code: "custom",
+				path: ["turnId"],
+				message: "turnId is only accepted with steer.",
+			});
+		}
+	});
+export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>;
+
+export const MessageReceiptSchema = z.strictObject({
+	requestId: z.string(),
+	execKey: z.string(),
+	turnId: z.string(),
+	seq: z.number().int().positive(),
+	acceptedStatus: z.enum(["running", "queued", "refused"]),
+	currentStatus: TurnStatusSchema,
+	error: z
+		.strictObject({
+			code: z.string(),
+			detail: z.string(),
+		})
+		.nullable(),
+});
+export type MessageReceipt = z.infer<typeof MessageReceiptSchema>;
+
+export const AbortRequestSchema = z.strictObject({}).optional();
+export const AbortResponseSchema = z.strictObject({ aborted: z.literal(true) });
+export const CloseResponseSchema = z.strictObject({ session: SessionSchema });
+export const ForkRequestSchema = z
+	.strictObject({ atSeq: z.number().int().min(0).optional() })
+	.optional();
+export type ForkRequest = z.infer<typeof ForkRequestSchema>;
+
+export const ToolStatusSchema = z.enum([
+	"awaiting_approval",
+	"running",
+	"completed",
+	"failed",
+	"denied",
+	"expired",
+	"conflict",
+]);
+export type ToolStatus = z.infer<typeof ToolStatusSchema>;
+
+export const SessionStreamErrorCodeSchema = z.enum([
+	"executor_lost",
+	"provider_failed",
+	"provider_not_configured",
+	"provider_auth_expired",
+	"stream_overflow",
+]);
+export type SessionStreamErrorCode = z.infer<typeof SessionStreamErrorCodeSchema>;
+
+export const SessionResyncSchema = z.strictObject({
+	headSeq: z.number().int().nonnegative(),
+	rev: z.number().int().nonnegative(),
+	session: SessionSchema,
+	turns: z.array(TurnSchema),
+	toolStates: z.array(
+		z.strictObject({
+			turnId: z.string(),
+			callId: z.string(),
+			name: z.string(),
+			status: ToolStatusSchema,
+			approvalId: z.string().nullable(),
+			rev: z.number().int().nonnegative(),
+		}),
+	),
+	fragment: z
+		.strictObject({
+			turnId: z.string(),
+			text: z.string(),
+			rev: z.number().int().nonnegative(),
+		})
+		.nullable(),
+	entries: z.array(EntrySchema),
+});
+export type SessionResync = z.infer<typeof SessionResyncSchema>;

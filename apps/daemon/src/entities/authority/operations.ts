@@ -19,6 +19,7 @@ export type EffectInput = {
 	readonly path?: string;
 	readonly content?: string;
 	readonly argv?: readonly string[];
+	readonly approvalId?: string;
 	readonly [key: string]: unknown;
 };
 
@@ -33,6 +34,19 @@ export type OperationDefinition = {
 function repoTarget(input: EffectInput): string {
 	const relPath = input.path ?? input.target ?? "";
 	return workspaceTarget(input.projectId ?? null, relPath);
+}
+
+function sessionTargetOf(input: EffectInput): string {
+	return `session:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "unknown"}`;
+}
+
+function approvalTargetOf(input: EffectInput): string {
+	const approvalId = typeof input.approvalId === "string" && input.approvalId !== "" ? input.approvalId : "unknown";
+	return `approval:${approvalId}`;
+}
+
+function grantTargetOf(input: EffectInput): string {
+	return `grant:${typeof input.grantId === "string" && input.grantId !== "" ? input.grantId : "unknown"}`;
 }
 
 function shellArgv(input: EffectInput): readonly string[] {
@@ -84,6 +98,104 @@ export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 		allowedOrigins: ["system"],
 		mode: "db",
 		deriveTarget: () => "effect_audit:reserved",
+	},
+	"session.create": {
+		action: "session.create",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.update": {
+		action: "session.update",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.message": {
+		action: "session.message",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.fork": {
+		action: "session.fork",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.abort": {
+		action: "session.abort",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.close": {
+		action: "session.close",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.record": {
+		action: "session.record",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"session.recover": {
+		action: "session.recover",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: sessionTargetOf,
+	},
+	"grant.mint": {
+		action: "grant.mint",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: grantTargetOf,
+	},
+	"grant.revoke.system": {
+		action: "grant.revoke.system",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: grantTargetOf,
+	},
+	"approval.create": {
+		action: "approval.create",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: approvalTargetOf,
+	},
+	"approval.expire": {
+		action: "approval.expire",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: approvalTargetOf,
+	},
+	"approval.deliver": {
+		action: "approval.deliver",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "db",
+		deriveTarget: approvalTargetOf,
+	},
+	"approval.resolve": {
+		action: "approval.resolve",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "db",
+		deriveTarget: approvalTargetOf,
 	},
 	"repo.read": {
 		action: "repo.read",

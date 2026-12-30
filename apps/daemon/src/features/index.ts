@@ -44,4 +44,16 @@ export {
 	type ParsedConfigFile,
 	type ThemePreset,
 } from "./config/index";
+export {
+	createPiSessionService,
+	createSessionRoute,
+	listSessionsRoute,
+	sendMessageRoute,
+	sessionEventsRoute,
+	updateSessionRoute,
+	type PiSessionLogger,
+	type PiSessionService,
+	type PiSessionServiceDeps,
+	type SendMessageResult,
+} from "./pi-session/index";
 export type FeaturesLayer = "features";

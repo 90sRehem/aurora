@@ -6,4 +6,7 @@ export * from "./http/index";
 export * from "./git/index";
 export * from "./effect-context";
 export * from "./adapters/index";
+export * from "./redaction";
+export * from "./sse/index";
+export * from "./provider-executor/index";
 export type SharedLayer = "shared";

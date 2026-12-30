@@ -111,7 +111,7 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 			};
 		}
 		const keys = (issue as { keys?: readonly string[] }).keys;
-		const key = dottedKey(issue.path, keys);
+		const key = sanitizeMessage(dottedKey(issue.path, keys));
 		return {
 			config: defaultParsedConfig(),
 			error: {
@@ -129,7 +129,7 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 			config: defaultParsedConfig(),
 			error: {
 				code: "config_invalid",
-				key: keybindings.key,
+				key: sanitizeMessage(keybindings.key),
 				message: sanitizeMessage(keybindings.message),
 			},
 		};

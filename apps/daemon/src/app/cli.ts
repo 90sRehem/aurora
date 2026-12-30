@@ -7,15 +7,24 @@ import {
 	writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HealthResponseSchema, PROTOCOL_VERSION } from "@aurora/contracts";
+import { KEYBIND_CATALOG, KEYBIND_SCOPES, keybindsDoctor, resolveKeymap } from "@aurora/domain";
 import {
 	ensureDaemon,
 	readDaemonDiscovery,
 	resolveAuroraPaths,
 	stopDaemon,
 } from "@aurora/runner";
-import { configInitTemplate } from "../features/config";
+import {
+	CONFIG_FILE_MAX_BYTES,
+	configInitTemplate,
+	invalidConfigFile,
+	parseConfigText,
+	readBoundedRegularFile,
+} from "../features/config";
+import { sanitizeMessage } from "../shared/errors";
 import { resolveDaemonPort, startDaemon } from "./daemon-lifecycle";
 import { composedMigrations, composedPrepare, composedRecoveryHooks } from "./compose";
 
@@ -194,6 +203,92 @@ function runConfig(
 	}
 }
 
+function runKeybinds(
+	subcommand: string | undefined,
+	rest: readonly string[],
+	env: Record<string, string | undefined>,
+): number {
+	if (subcommand !== "doctor") {
+		writeErr("usage: aurora keybinds doctor [--config <path>]");
+		return 1;
+	}
+	let explicitConfig: string | null = null;
+	for (let index = 0; index < rest.length; index += 1) {
+		const argument = rest[index];
+		if (argument === "--config") {
+			const value = rest[index + 1];
+			if (value === undefined) {
+				writeErr("error invalid_request: --config requires a path");
+				return 1;
+			}
+			explicitConfig = value;
+			index += 1;
+			continue;
+		}
+		if (argument !== undefined && argument.startsWith("--config=")) {
+			explicitConfig = argument.slice("--config=".length);
+			continue;
+		}
+		writeErr("usage: aurora keybinds doctor [--config <path>]");
+		return 1;
+	}
+	const configPath =
+		explicitConfig !== null
+			? resolve(explicitConfig)
+			: join(resolveAuroraPaths(env).configDir, "config.toml");
+
+	const read = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
+	let overrides: Record<string, Record<string, string[]>> = {};
+	let parseError = null;
+	if (read.kind === "ok") {
+		const parsed = parseConfigText(read.text);
+		if (parsed.error !== null) {
+			parseError = parsed.error;
+		} else {
+			overrides = parsed.config.keybindingOverrides;
+		}
+	} else if (read.kind === "missing") {
+		overrides = {};
+	} else {
+		const reason =
+			read.kind === "not_regular_file"
+				? "not_regular_file"
+				: read.kind === "too_large"
+					? "too_large"
+					: "unreadable";
+		parseError = invalidConfigFile(reason).error;
+	}
+
+	if (parseError !== null) {
+		const details = [
+			`config_invalid`,
+			parseError.key === undefined ? null : `key=${sanitizeMessage(parseError.key)}`,
+			parseError.line === undefined ? null : `line=${parseError.line}`,
+			parseError.column === undefined ? null : `column=${parseError.column}`,
+			sanitizeMessage(parseError.message),
+		].filter((part): part is string => part !== null);
+		writeErr(details.join(" "));
+		return 2;
+	}
+
+	const keymap = resolveKeymap(overrides);
+	for (const scope of KEYBIND_SCOPES) {
+		writeOut(`[${scope}]`);
+		for (const action of Object.keys(KEYBIND_CATALOG[scope])) {
+			const chords = keymap[scope][action] ?? [];
+			writeOut(`${action} = ${chords.length === 0 ? "(unbound)" : chords.join(", ")}`);
+		}
+	}
+	const findings = keybindsDoctor(keymap);
+	for (const finding of findings) {
+		const actions = finding.actions.map((action) => sanitizeMessage(action)).join(", ");
+		writeOut(
+			`${finding.kind} scope=${sanitizeMessage(finding.scope)} chord=${sanitizeMessage(finding.chord)} actions=${actions}`,
+		);
+	}
+	return findings.length === 0 ? 0 : 1;
+}
+
 export async function main(
 	argv: readonly string[],
 	env: Record<string, string | undefined> = process.env,
@@ -204,6 +299,8 @@ export async function main(
 			return await runDaemon(subcommand, rest, env);
 		case "config":
 			return runConfig(subcommand, env);
+		case "keybinds":
+			return runKeybinds(subcommand, rest, env);
 		default:
 			writeErr("usage: aurora <daemon|config|keybinds|theme> ...");
 			return 1;

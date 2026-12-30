@@ -217,6 +217,18 @@ export const ConfigViewSchema = z.strictObject({
 });
 export type ConfigView = z.infer<typeof ConfigViewSchema>;
 
+export const UpdateThemeRequestSchema = z.strictObject({
+	theme: ThemeNameSchema,
+	backgroundMode: BackgroundSettingSchema,
+});
+export type UpdateThemeRequest = z.infer<typeof UpdateThemeRequestSchema>;
+
+export const UpdateThemeResponseSchema = z.strictObject({
+	activeTheme: z.string(),
+	palette: ThemePaletteSchema,
+});
+export type UpdateThemeResponse = z.infer<typeof UpdateThemeResponseSchema>;
+
 const SidebarConfigSchema = z.strictObject({
 	background: SurfaceBackgroundSchema.optional(),
 	visible: z.boolean().optional(),

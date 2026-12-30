@@ -1,9 +1,11 @@
 import { authorityMigrations, createAuthority } from "../entities/authority";
 import { createProjectRepository, projectMigrations } from "../entities/project";
+import { themeOverrideMigrations } from "../entities/theme-override";
 import {
 	createConfigService,
 	getConfigRoute,
 	getThemeRoute,
+	updateThemeRoute,
 } from "../features/config";
 import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
@@ -15,7 +17,7 @@ import type { Migration, Store } from "../shared/store";
 import type { DaemonPrepareContext, DaemonPrepared } from "./daemon-lifecycle";
 
 export function composedMigrations(): readonly Migration[] {
-	return [...projectMigrations, ...authorityMigrations];
+	return [...projectMigrations, ...authorityMigrations, ...themeOverrideMigrations];
 }
 
 export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
@@ -41,7 +43,12 @@ export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
 		authority,
 		now: context.now,
 	});
-	const configService = createConfigService({ paths: context.paths, now: context.now });
+	const configService = createConfigService({
+		paths: context.paths,
+		now: context.now,
+		store: context.store,
+		authority,
+	});
 	configService.loadInitial();
 	configService.startWatching();
 	context.registerShutdownHook(() => {
@@ -55,6 +62,7 @@ export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
 			grantRevokeRoute(grantService),
 			getConfigRoute(configService),
 			getThemeRoute(configService),
+			updateThemeRoute(configService),
 		],
 	};
 }

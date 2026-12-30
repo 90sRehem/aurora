@@ -33,6 +33,15 @@ export const factClaims: readonly FactClaim[] = [
 			"entities/authority/audit.ts",
 		],
 	},
+	{
+		id: "theme-override",
+		ownerSlice: "entities/theme-override",
+		tables: ["theme_override"],
+		writerPaths: [
+			"entities/theme-override/migrations.ts",
+			"entities/theme-override/repository.ts",
+		],
+	},
 ];
 
 export const adapterPaths: readonly string[] = ["shared/adapters"];

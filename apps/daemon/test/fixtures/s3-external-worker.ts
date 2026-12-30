@@ -18,7 +18,7 @@ if (
 	throw new Error("missing worker arguments");
 }
 
-const store = openStore(join(profileDir, "aurora.sqlite"), 3);
+const store = openStore(join(profileDir, "aurora.sqlite"), 4);
 const authority = createAuthority({ store });
 setInterval(() => {}, 1000);
 

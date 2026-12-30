@@ -20,4 +20,14 @@ export {
 	type GrantRequestRow,
 	type OperationDefinition,
 } from "./authority/index";
+export {
+	createThemeOverrideRepository,
+	deleteThemeOverride,
+	getThemeOverride,
+	themeOverrideMigrations,
+	upsertThemeOverride,
+	type ThemeOverrideRecord,
+	type ThemeOverrideRepository,
+	type ThemeOverrideRow,
+} from "./theme-override/index";
 export type EntitiesLayer = "entities";

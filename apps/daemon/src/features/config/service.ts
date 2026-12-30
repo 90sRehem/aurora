@@ -1,23 +1,33 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync, watch as fsWatch } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-	ConfigError,
-	ConfigErrorCode,
-	ConfigView,
-	ThemeManifest,
-	ThemePalette,
-	ThemeSource,
-	ThemeView,
+import {
+	UpdateThemeRequestSchema,
+	type ConfigError,
+	type ConfigErrorCode,
+	type ConfigView,
+	type ThemeManifest,
+	type ThemeName,
+	type ThemePalette,
+	type ThemeSource,
+	type ThemeView,
+	type UpdateThemeRequest,
 } from "@aurora/contracts";
 import { nearestExistingAncestor, type AuroraPaths } from "@aurora/runner";
 import { resolveBackground, resolveKeymap } from "@aurora/domain";
-import { sanitizeMessage } from "../../shared/errors";
+import type { Authority } from "../../entities/authority";
+import {
+	createThemeOverrideRepository,
+	type ThemeOverrideRecord,
+} from "../../entities/theme-override";
+import { AppError, sanitizeMessage } from "../../shared/errors";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
+import { unitOfWork, type Store } from "../../shared/store";
 import {
 	CONFIG_FILE_MAX_BYTES,
 	defaultParsedConfig,
 	invalidConfigFile,
+	normalizeBackgroundSetting,
 	parseConfigText,
 	type ParsedConfigData,
 	type ParsedConfigFile,
@@ -104,6 +114,8 @@ export type ConfigServiceOptions = {
 	readonly paths: AuroraPaths;
 	readonly now?: () => Date;
 	readonly createWatcher?: CreateWatcher;
+	readonly store?: Store;
+	readonly authority?: Authority;
 };
 
 export type ConfigService = {
@@ -114,10 +126,15 @@ export type ConfigService = {
 	getConfig(): ConfigView;
 	getTheme(): ThemeView;
 	getRevision(): number;
+	updateTheme(input: UpdateThemeRequest): Promise<ThemeView>;
 };
 
 export function createConfigService(options: ConfigServiceOptions): ConfigService {
 	const { paths } = options;
+	const store = options.store;
+	const authority = options.authority;
+	const now = options.now ?? (() => new Date());
+	const overrideRepository = createThemeOverrideRepository();
 	const createWatcher = options.createWatcher ?? defaultCreateWatcher;
 	const configPath = join(paths.configDir, "config.toml");
 
@@ -127,6 +144,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 	let lastValidOmarchy: ThemeManifest | null = null;
 
 	let appliedConfig: ParsedConfigData = defaultParsedConfig();
+	let override: ThemeOverrideRecord | null = null;
 	let configError: ConfigError | null = null;
 	let lastAppliedHash: string | null = null;
 	let lastObservedHash: string | null = null;
@@ -212,17 +230,49 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			return JSON.stringify({ current: false });
 		}
 	}
+	function readStoredOverride(): ThemeOverrideRecord | null {
+		if (store === undefined) {
+			return null;
+		}
+		return unitOfWork(store, (tx) => overrideRepository.get(tx));
+	}
+
+	function clearOverrideViaSystem(): void {
+		if (authority !== undefined) {
+			authority.run("config.override.clear", { origin: "system" }, (ctx, tx) => {
+				overrideRepository.delete(ctx, tx);
+			});
+		}
+		override = null;
+	}
+
+	function reconcileOverrideWithFile(
+		rawTheme: ThemeName | null,
+		rawBackground: string | null,
+	): void {
+		if (override === null) {
+			return;
+		}
+		if (rawTheme === override.baseTheme && rawBackground === override.baseBackground) {
+			return;
+		}
+		clearOverrideViaSystem();
+	}
+
 	function buildSnapshot(): ConfigView {
 		const errors: ConfigError[] = [];
 		if (configError !== null) {
 			errors.push(configError);
 		}
 
+		const overrideActive = override !== null;
 		let activeTheme: string;
 		let source: ThemeSource;
 		let manifest: ThemeManifest;
 		let omarchyError: ConfigError | null = null;
-		const themeSetting = appliedConfig.theme;
+		const themeSetting = override !== null ? override.theme : appliedConfig.theme;
+		const effectiveBackground =
+			override !== null ? override.backgroundMode : appliedConfig.background;
 
 		if (isPresetTheme(themeSetting)) {
 			const preset = themePresets[themeSetting];
@@ -285,7 +335,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			source,
 			mode: manifest.mode,
 			palette,
-			backgroundMode: appliedConfig.background,
+			backgroundMode: effectiveBackground,
 			error: orderedErrors[0] ?? null,
 		};
 		const keymap = resolveKeymap(appliedConfig.keybindingOverrides) as Record<
@@ -300,12 +350,12 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			revision,
 			theme,
 			background: {
-				mode: appliedConfig.background,
-				resolved: resolveBackground(appliedConfig.background, palette),
+				mode: effectiveBackground,
+				resolved: resolveBackground(effectiveBackground, palette),
 				surfaces: appliedConfig.surfaces,
 			},
 			keymap,
-			overrideActive: false,
+			overrideActive,
 			errors: orderedErrors,
 		};
 		snapshot = view;
@@ -348,6 +398,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				repaintIfOmarchyDirty();
 				return;
 			}
+			reconcileOverrideWithFile(parsed.config.theme ?? null, parsed.config.rawBackground);
 			appliedConfig = parsed.config;
 			configError = null;
 			lastAppliedHash = hash;
@@ -361,6 +412,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				repaintIfOmarchyDirty();
 				return;
 			}
+			reconcileOverrideWithFile(null, null);
 			appliedConfig = defaultParsedConfig();
 			configError = null;
 			lastAppliedHash = null;
@@ -599,6 +651,10 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 	function loadInitial(): void {
 		const preConfigSignature = configSignature();
 		const preOmarchySignature = omarchySignature();
+		override = readStoredOverride();
+		let fileValidated = false;
+		let rawTheme: ThemeName | null = null;
+		let rawBackground: string | null = null;
 		const read = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
 		if (read.kind === "missing") {
 			appliedConfig = defaultParsedConfig();
@@ -606,6 +662,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			lastAppliedHash = null;
 			lastObservedHash = null;
 			lastPresent = false;
+			fileValidated = true;
 		} else if (read.kind === "ok") {
 			if (read.text.length === 0) {
 				appliedConfig = defaultParsedConfig();
@@ -627,6 +684,9 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 					lastAppliedHash = hashText(read.text);
 					lastObservedHash = lastAppliedHash;
 					lastPresent = true;
+					fileValidated = true;
+					rawTheme = parsed.config.theme ?? null;
+					rawBackground = parsed.config.rawBackground;
 				}
 			}
 		} else {
@@ -641,6 +701,9 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			lastAppliedHash = null;
 			lastObservedHash = `invalid-kind:${reason}`;
 			lastPresent = true;
+		}
+		if (fileValidated) {
+			reconcileOverrideWithFile(rawTheme, rawBackground);
 		}
 		lastConfigSignature = preConfigSignature;
 		lastOmarchySignature = preOmarchySignature;
@@ -689,6 +752,28 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		return snapshot;
 	}
 
+	async function updateTheme(input: UpdateThemeRequest): Promise<ThemeView> {
+		if (store === undefined || authority === undefined) {
+			throw new AppError("internal", "Theme overrides are unavailable.", 500);
+		}
+		const theme = input.theme;
+		const backgroundMode = normalizeBackgroundSetting(input.backgroundMode);
+		return await serialize(() => {
+			const record: ThemeOverrideRecord = {
+				theme,
+				backgroundMode,
+				baseTheme: appliedConfig.theme ?? null,
+				baseBackground: appliedConfig.rawBackground,
+				updatedAt: now().toISOString(),
+			};
+			authority.run("config.override.write", { origin: "operator" }, (ctx, tx) => {
+				overrideRepository.upsert(ctx, tx, record);
+			});
+			override = record;
+			return buildSnapshot().theme;
+		});
+	}
+
 	return {
 		loadInitial,
 		startWatching,
@@ -701,6 +786,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		getRevision() {
 			return revision;
 		},
+		updateTheme,
 	};
 }
 
@@ -717,5 +803,20 @@ export function getThemeRoute(service: ConfigService): RouteDefinition {
 		method: "GET",
 		path: "/api/config/theme",
 		handler: () => jsonResponse(200, service.getTheme()),
+	};
+}
+
+export function updateThemeRoute(service: ConfigService): RouteDefinition {
+	return {
+		method: "PUT",
+		path: "/api/config/theme",
+		bodySchema: UpdateThemeRequestSchema,
+		handler: async ({ body }) => {
+			const updated = await service.updateTheme(body as UpdateThemeRequest);
+			return jsonResponse(200, {
+				activeTheme: updated.activeTheme,
+				palette: updated.palette,
+			});
+		},
 	};
 }

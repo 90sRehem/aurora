@@ -86,7 +86,13 @@ describe("import direction", () => {
 describe("fact ownership", () => {
 	test("passes on the real source tree and its migrated store", () => {
 		const storeTables = migratedStoreTables();
-		expect(storeTables).toEqual(["auth_grant", "effect_audit", "grant_request", "project"]);
+		expect(storeTables).toEqual([
+			"auth_grant",
+			"effect_audit",
+			"grant_request",
+			"project",
+			"theme_override",
+		]);
 		expect(
 			checkFactOwnership({ files: realFiles(), claims: factClaims, storeTables }),
 		).toEqual([]);

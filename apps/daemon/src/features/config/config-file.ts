@@ -13,6 +13,7 @@ export const CONFIG_FILE_MAX_BYTES = 262144;
 export type ParsedConfigData = {
 	readonly theme: ThemeName | undefined;
 	readonly background: string;
+	readonly rawBackground: string | null;
 	readonly surfaces: BackgroundSurfaces;
 	readonly keybindingOverrides: Record<string, Record<string, string[]>>;
 };
@@ -37,12 +38,13 @@ export function defaultParsedConfig(): ParsedConfigData {
 	return {
 		theme: undefined,
 		background: "theme",
+		rawBackground: null,
 		surfaces: defaultSurfaceConfig(),
 		keybindingOverrides: {},
 	};
 }
 
-function normalizeBackgroundSetting(value: string): string {
+export function normalizeBackgroundSetting(value: string): string {
 	return value === "off" || value === "theme" ? value : value.toLowerCase();
 }
 
@@ -156,10 +158,14 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 		background: normalizeSurfaceBackground(data.appearance?.status_bar?.background ?? ""),
 	};
 
+	const rawBackgroundValue = data.appearance?.background;
+	const rawBackground =
+		rawBackgroundValue === undefined ? null : normalizeBackgroundSetting(rawBackgroundValue);
 	return {
 		config: {
 			theme: data.theme,
-			background: normalizeBackgroundSetting(data.appearance?.background ?? "theme"),
+			background: normalizeBackgroundSetting(rawBackgroundValue ?? "theme"),
+			rawBackground,
 			surfaces,
 			keybindingOverrides: keybindings.value,
 		},

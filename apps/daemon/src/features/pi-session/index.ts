@@ -1,6 +1,7 @@
 export {
 	abortSessionRoute,
 	createPiSessionService,
+	forkSessionRoute,
 	recoverSessionsBeforeBind,
 	createSessionRoute,
 	listSessionsRoute,

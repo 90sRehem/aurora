@@ -418,9 +418,17 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 		const modelMessages = Array.isArray(record.model) ? record.model : [];
 		const parts: ExecutorEntryPart[] = [];
 		let execKey: string | undefined;
+		let requestId: string | undefined;
+		let turnId: string | undefined;
 		if (kind === "aurora.user") {
 			if (data !== null && typeof data.execKey === "string") {
 				execKey = data.execKey;
+			}
+			if (data !== null && typeof data.requestId === "string") {
+				requestId = data.requestId;
+			}
+			if (data !== null && typeof data.turnId === "string") {
+				turnId = data.turnId;
 			}
 			const first = asRecord(modelMessages[0]);
 			const text = first === null ? "" : contentText(first.content);
@@ -496,6 +504,8 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			executorEntryId: String(entry.id),
 			parts,
 			...(execKey === undefined ? {} : { execKey }),
+			...(requestId === undefined ? {} : { requestId }),
+			...(turnId === undefined ? {} : { turnId }),
 		};
 	}
 
@@ -786,6 +796,53 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			if (conversation === undefined) {
 				throw errorWithCode("conversation_missing", "The executor conversation was not found.");
 			}
+			if (input.mode === "steer") {
+				const activeForSteer = activeTurns.get(Number(conversationId));
+				if (activeForSteer === undefined || activeForSteer.turnId !== input.turnId) {
+					return "idle";
+				}
+				const redactedSteer = redactor.redact(input.content);
+				try {
+					const submission = await conversation.submit(
+						{
+							type: "input",
+							content: redactedSteer,
+							requestId: input.execKey,
+							entry: {
+								kind: "aurora.user",
+								data: {
+									execKey: input.execKey,
+									requestId: input.execKey,
+									turnId: input.turnId,
+								},
+							},
+							whenBusy: "steer",
+							whenIdle: "reject",
+						},
+						context,
+					);
+					void submission
+						.wait(context)
+						.then((record) => {
+							if (
+								record.type === "input" &&
+								record.status === "unanswered" &&
+								record.entry === undefined &&
+								(record.reason === "aborted" || record.reason === "run_failed")
+							) {
+								activeForSteer.sink.inputNotPlaced(input.execKey);
+							}
+							return undefined;
+						})
+						.catch(() => undefined);
+					return "accepted";
+				} catch (error) {
+					if (error instanceof ConversationIdle) {
+						return "idle";
+					}
+					throw error;
+				}
+			}
 			await conversation.configure(
 				{
 					model: { provider: parsed.provider, modelId: parsed.modelId },
@@ -829,40 +886,16 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			const redactedContent = redactor.redact(input.content);
 			let submission: Submission;
 			try {
-				if (input.mode === "steer") {
-					submission = await conversation.submit(
-						{
-							type: "input",
-							content: redactedContent,
-							requestId: input.execKey,
-							entry: { kind: "aurora.user", data: entryData },
-							whenBusy: "steer",
-							whenIdle: "reject",
-						},
-						context,
-					);
-				} else {
-					submission = await conversation.submit(
-						{
-							type: "input",
-							content: redactedContent,
-							requestId: input.execKey,
-							entry: { kind: "aurora.user", data: entryData },
-						},
-						context,
-					);
-				}
+				submission = await conversation.submit(
+					{
+						type: "input",
+						content: redactedContent,
+						requestId: input.execKey,
+						entry: { kind: "aurora.user", data: entryData },
+					},
+					context,
+				);
 			} catch (error) {
-				if (error instanceof ConversationIdle) {
-					active.settled = true;
-					if (active.watch !== null) {
-						void active.watch.stop().catch(() => {});
-						active.watch = null;
-					}
-					activeTurns.delete(active.conversationId);
-					activeByTurn.delete(active.turnId);
-					return "idle";
-				}
 				if (error instanceof ConversationBusy) {
 					await finalizeActive(active, { kind: "failed", code: "provider_failed" });
 					throw error;
@@ -877,12 +910,29 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			if (harness === null) {
 				return;
 			}
+			const active = activeTurns.get(Number(executorRef));
+			const inspection = await harness.inspect(context);
+			const requestIds = new Map<number, string>();
+			for (const submission of inspection.submissions) {
+				if (
+					submission.conversationId === Number(executorRef) &&
+					submission.requestId !== undefined
+				) {
+					requestIds.set(submission.id, submission.requestId);
+				}
+			}
 			const conversation = await harness.conversation(
 				Number(executorRef) as ConversationId,
 				context,
 			);
 			if (conversation !== undefined) {
-				await conversation.abort(context);
+				const result = await conversation.abort(context);
+				for (const withdrawn of result.withdrawn) {
+					const requestId = requestIds.get(withdrawn.id);
+					if (requestId !== undefined) {
+						active?.sink.inputNotPlaced(requestId);
+					}
+				}
 			}
 		},
 		async resolveToolGate(

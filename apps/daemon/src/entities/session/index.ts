@@ -14,6 +14,7 @@ export {
 	findLatestEntryForTurn,
 	findSessionById,
 	findTurnById,
+	insertEntryAtSeq,
 	insertSession,
 	insertTurn,
 	linkPartialEntryExecutorRef,

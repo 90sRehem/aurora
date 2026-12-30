@@ -339,6 +339,31 @@ export function appendSessionEntry(
 	return { entry: record, sessionRev: rev };
 }
 
+export function insertEntryAtSeq(
+	ctx: EffectContext,
+	tx: TxScope,
+	record: SessionEntryRecord,
+): void {
+	assertEffectContextOpen(ctx);
+	tx.db
+		.insert(sessionEntry)
+		.values({
+			sessionId: record.sessionId,
+			seq: record.seq,
+			turnId: record.turnId,
+			role: record.role,
+			kind: record.kind,
+			partial: record.partial ? 1 : 0,
+			payloadJson: record.payloadJson,
+			rev: record.rev,
+			execKey: record.execKey,
+			requestId: record.requestId,
+			executorRef: record.executorRef,
+			createdAt: record.createdAt,
+		})
+		.run();
+}
+
 export function linkUserEntryExecutorRef(
 	ctx: EffectContext,
 	tx: TxScope,

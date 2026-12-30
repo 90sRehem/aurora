@@ -5,6 +5,7 @@ import {
 	DEFAULT_SESSION_THINKING_LEVEL,
 	AbortRequestSchema as abortRequestSchema,
 	CreateSessionRequestSchema as createSessionSchema,
+	ForkRequestSchema as forkRequestSchema,
 	UpdateSessionRequestSchema as updateSessionSchema,
 	SendMessageRequestSchema as sendMessageSchema,
 	EntryPayloadSchemaByKind,
@@ -15,6 +16,7 @@ import {
 	type EntryKind,
 	type EntryPayload,
 	type EntryRole,
+	type ForkRequest,
 	type MessageMode,
 	type MessageReceipt,
 	type Session as SessionDto,
@@ -39,6 +41,7 @@ import {
 	findLatestEntryForTurn,
 	findSessionById,
 	findTurnById,
+	insertEntryAtSeq,
 	insertSession,
 	insertTurn,
 	linkPartialEntryExecutorRef,
@@ -151,6 +154,7 @@ export type PiSessionService = {
 	}): Promise<SendMessageResult>;
 	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
 	abortSession(id: string): Promise<{ readonly aborted: true }>;
+	forkSession(id: string, input?: ForkRequest): Promise<SessionDto>;
 	reconcileRecovering(executorToUse: ProviderExecutor): Promise<void>;
 	handleExecutorUnavailable(): void;
 	fence(): void;
@@ -263,6 +267,60 @@ function providerOf(modelRef: string): string {
 	return modelRef.split("/")[0] ?? modelRef;
 }
 
+function payloadTextOf(entry: SessionEntryRecord): string {
+	try {
+		const payload = JSON.parse(entry.payloadJson) as { text?: unknown };
+		return typeof payload.text === "string" ? payload.text : "";
+	} catch {
+		return "";
+	}
+}
+
+
+function queuedTurnNoticeText(failure: { readonly code: string; readonly detail: string }, provider: string): string {
+	if (failure.code === "provider_auth_expired") {
+		return `Your Pi login for ${provider} has expired. Run \`pi\` and sign in again, then resend.`;
+	}
+	return `Nothing was sent: ${failure.detail}.`;
+}
+
+function isSafeForkCut(
+	cut: number,
+	entries: readonly SessionEntryRecord[],
+	turns: readonly SessionTurnRecord[],
+): boolean {
+	const bounds = new Map<string, { min: number; max: number }>();
+	for (const entry of entries) {
+		if (entry.turnId === null) {
+			continue;
+		}
+		const existing = bounds.get(entry.turnId);
+		if (existing === undefined) {
+			bounds.set(entry.turnId, { min: entry.seq, max: entry.seq });
+		} else {
+			existing.min = Math.min(existing.min, entry.seq);
+			existing.max = Math.max(existing.max, entry.seq);
+		}
+	}
+	for (const [turnId, bound] of bounds) {
+		if (bound.min > cut) {
+			continue;
+		}
+		const turn = turns.find((candidate) => candidate.id === turnId);
+		const terminal =
+			turn !== undefined &&
+			(turn.status === "confirmed" ||
+				turn.status === "interrupted" ||
+				turn.status === "refused");
+		if (!terminal) {
+			return false;
+		}
+		if (bound.max > cut) {
+			return false;
+		}
+	}
+	return true;
+}
 
 function sessionKey(sessionId: string): string {
 	return `session:${sessionId}`;
@@ -350,6 +408,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	const runtimes = new Map<string, RuntimeState>();
 	const turnSessions = new Map<string, string>();
 	const locks = new Map<string, Promise<void>>();
+	const pendingSteers = new Map<
+		string,
+		{ readonly sessionId: string; readonly turnId: string; readonly content: string; readonly requestId: string }
+	>();
 	let fenced = false;
 
 	function shutdownRequested(): boolean {
@@ -602,6 +664,36 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							createdAt,
 							runtime.transientRev,
 						);
+					}
+					const pending = pendingSteers.get(input.execKey);
+					if (pending !== undefined) {
+						const userPart = projects[0];
+						const inserted = appendSessionEntry(ctx, tx, {
+							sessionId: pending.sessionId,
+							turnId: pending.turnId,
+							role: userPart?.role ?? "user",
+							kind: userPart?.kind ?? "message",
+							partial: userPart?.partial ?? false,
+							payloadJson: userPart?.payloadJson ?? JSON.stringify({ text: pending.content }),
+							execKey: input.execKey,
+							requestId: pending.requestId,
+							executorRef: `${input.executorEntryId}:0`,
+							createdAt,
+							minRev: runtime.transientRev,
+						});
+						pendingSteers.delete(input.execKey);
+						const rest = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							pending.sessionId,
+							pending.turnId,
+							input.executorEntryId,
+							projects,
+							1,
+							createdAt,
+							Math.max(runtime.transientRev, inserted.sessionRev),
+						);
+						return [inserted.entry, ...rest];
 					}
 				}
 				return appendProjectedPartsInTx(
@@ -864,6 +956,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (outcome.turn?.status === "interrupted") {
 				publishError(sessionId, turnId, "provider_failed");
 				runtime.errorDetail.set(turnId, "provider_failed");
+			} else {
+				void promoteQueued(sessionId).catch((error: unknown) => {
+					logLine(
+						`promote_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
 			}
 		}
 
@@ -1490,6 +1588,154 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		};
 	}
 
+	async function promoteQueued(sessionId: string): Promise<void> {
+		await withSessionLock(sessionId, async () => {
+			for (;;) {
+				if (shutdownRequested()) {
+					return;
+				}
+				const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+				if (session === null || session.status !== "open") {
+					return;
+				}
+				if (session.executorState === "diverged") {
+					return;
+				}
+				const active = unitOfWork(store, (tx) => findActiveTurn(tx, sessionId));
+				if (active !== null) {
+					return;
+				}
+				const queued = unitOfWork(store, (tx) => listQueuedTurns(tx, sessionId));
+				if (queued.length === 0) {
+					return;
+				}
+				const withSeq = queued.map((turn) => ({
+					turn,
+					seq:
+						unitOfWork(store, (tx) => findFirstUserEntryForTurn(tx, sessionId, turn.id))
+							?.seq ?? Number.MAX_SAFE_INTEGER,
+				}));
+				withSeq.sort((left, right) => {
+					if (left.seq !== right.seq) {
+						return left.seq - right.seq;
+					}
+					return left.turn.createdAt < right.turn.createdAt ? -1 : 1;
+				});
+				const next = withSeq[0]?.turn;
+				if (next === undefined) {
+					return;
+				}
+				let preflight: Awaited<ReturnType<ProviderExecutor["preflight"]>>;
+				try {
+					preflight = await executor.preflight(next.modelRef, next.thinkingLevel);
+				} catch {
+					preflight = {
+						ok: false,
+						code: "provider_not_configured",
+						detail: "executor_unavailable",
+					};
+				}
+				const recheckedSession = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+				const recheckedTurn = unitOfWork(store, (tx) => findTurnById(tx, next.id));
+				if (
+					recheckedSession === null ||
+					recheckedSession.status !== "open" ||
+					recheckedTurn === null ||
+					recheckedTurn.status !== "queued"
+				) {
+					return;
+				}
+				const runtime = runtimeFor(sessionId);
+				const createdAt = isoNow(now);
+				if (!preflight.ok) {
+					const noticeText = queuedTurnNoticeText(preflight, providerOf(next.modelRef));
+					const failed = authority.run(
+						"session.record",
+						{ origin: "system", sessionId },
+						(ctx, tx): { readonly entries: SessionEntryRecord[]; readonly turn: SessionTurnRecord | null } => {
+							const entries = appendProjectedPartsInTx(
+								ctx,
+								tx,
+								sessionId,
+								next.id,
+								`promote-refused:${next.id}`,
+								[noticePart(preflight.detail, noticeText)],
+								0,
+								createdAt,
+								runtime.transientRev,
+							);
+							const rev = bumpSessionRev(
+								ctx,
+								tx,
+								sessionId,
+								createdAt,
+								Math.max(runtime.transientRev, entries[entries.length - 1]?.rev ?? 0),
+							);
+							updateTurn(ctx, tx, next.id, {
+								status: "refused",
+								providerCalls: 0,
+								errorReason: preflight.code,
+								finishedAt: createdAt,
+								rev,
+							});
+							return { entries, turn: findTurnById(tx, next.id) };
+						},
+						undefined,
+					);
+					for (const entry of failed.entries) {
+						publishEntry(sessionId, entry);
+					}
+					runtime.errorDetail.set(next.id, preflight.detail);
+					if (failed.turn !== null) {
+						publishTurn(sessionId, failed.turn);
+					}
+					publishError(sessionId, next.id, preflight.code);
+					continue;
+				}
+				const generator = executor.generation();
+				const promoted = authority.run(
+					"session.record",
+					{ origin: "system", sessionId },
+					(ctx, tx) => {
+						const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, runtime.transientRev);
+						updateTurn(ctx, tx, next.id, {
+							status: "running",
+							providerCalls: 1,
+							errorReason: null,
+							executorGeneration: generator,
+							executorRef: recheckedSession.executorRef,
+							startedAt: createdAt,
+							finishedAt: null,
+							rev: turnRev,
+						});
+						return findTurnById(tx, next.id);
+					},
+					undefined,
+				);
+				if (promoted === null) {
+					return;
+				}
+				touchRuntimeRev(sessionId, promoted.rev);
+				publishTurn(sessionId, promoted);
+				const userEntry = unitOfWork(store, (tx) =>
+					findFirstUserEntryForTurn(tx, sessionId, next.id),
+				);
+				if (userEntry === null) {
+					return;
+				}
+				void runTurn({
+					sessionId,
+					turnId: next.id,
+					execKey: userEntry.execKey ?? "",
+					content: payloadTextOf(userEntry),
+					mode: "send",
+					userSeq: userEntry.seq,
+				});
+				return;
+			}
+		});
+	}
+
 	async function sendMessage(
 		id: string,
 		input: {
@@ -1501,22 +1747,19 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	): Promise<SendMessageResult> {
 		return withSessionLock(id, async () => {
 			const mode = input.mode ?? "send";
-			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			let existing = unitOfWork(store, (tx) => findSessionById(tx, id));
 			if (existing === null) {
 				throw sessionNotFound();
 			}
 			await awaitExecutorReady();
+			existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (existing === null) {
+				throw sessionNotFound();
+			}
 			let redactedContent = redaction.redact(input.content);
 			const replayEntry = unitOfWork(store, (tx) => findEntryByRequestId(tx, id, input.requestId));
 			if (replayEntry !== null) {
-				const storedText = (() => {
-					try {
-						const payload = JSON.parse(replayEntry.payloadJson) as { text?: unknown };
-						return typeof payload.text === "string" ? payload.text : "";
-					} catch {
-						return "";
-					}
-				})();
+				const storedText = payloadTextOf(replayEntry);
 				const replayMode: MessageMode =
 					replayEntry.turnId !== null &&
 					unitOfWork(store, (tx) =>
@@ -1567,9 +1810,158 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					409,
 				);
 			}
+			if (mode === "steer") {
+				const activeTurn = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+				if (
+					activeTurn === null ||
+					activeTurn.status !== "running" ||
+					activeTurn.id !== input.turnId
+				) {
+					throw new AppError(
+						"turn_not_running",
+						"The steer target turn is not running.",
+						409,
+					);
+				}
+				const runtime = runtimeFor(id);
+				const execKey = newPrefixedId("exe");
+				const createdAt = isoNow(now);
+				const maxSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
+				pendingSteers.set(execKey, {
+					sessionId: id,
+					turnId: activeTurn.id,
+					content: redactedContent,
+					requestId: input.requestId,
+				});
+				turnSessions.set(activeTurn.id, id);
+				let startResult: "accepted" | "idle";
+				try {
+					startResult = await executor.startTurn(
+						{
+							executorRef: existing.executorRef ?? "",
+							turnId: activeTurn.id,
+							execKey,
+							history: readHistory(id, maxSeq + 1),
+							content: redactedContent,
+							mode: "steer",
+							modelRef: activeTurn.modelRef,
+							thinkingLevel: activeTurn.thinkingLevel,
+						},
+						createSink(),
+					);
+				} catch (error) {
+					pendingSteers.delete(execKey);
+					throw error;
+				}
+				if (startResult === "idle") {
+					pendingSteers.delete(execKey);
+					throw new AppError(
+						"turn_not_running",
+						"The steer target turn is not running.",
+						409,
+					);
+				}
+				let entry = unitOfWork(store, (tx) => findEntryByExecKey(tx, execKey));
+				let appended = false;
+				if (entry === null) {
+					entry = authority.run(
+						"session.message",
+						{ origin: "operator", projectId: existing.projectId, sessionId: id },
+						(ctx, tx) =>
+							appendSessionEntry(ctx, tx, {
+								sessionId: id,
+								turnId: activeTurn.id,
+								role: "user",
+								kind: "message",
+								partial: false,
+								payloadJson: JSON.stringify({ text: redactedContent }),
+								execKey,
+								requestId: input.requestId,
+								createdAt,
+								minRev: runtime.transientRev,
+							}).entry,
+						undefined,
+					);
+					appended = true;
+					pendingSteers.delete(execKey);
+				}
+				if (appended) {
+					touchRuntimeRev(id, entry.rev);
+					publishEntry(id, entry);
+				}
+				const latestTurn =
+					unitOfWork(store, (tx) => findTurnById(tx, activeTurn.id)) ?? activeTurn;
+				const receipt = buildReceipt(entry, latestTurn, "running");
+				return { status: 202, receipt };
+			}
 			const activeNow = unitOfWork(store, (tx) => findActiveTurn(tx, id));
-			if (activeNow !== null) {
-				throw new AppError("session_busy", "A turn is already running in this session.", 409);
+			const queuedNow = unitOfWork(store, (tx) => listQueuedTurns(tx, id));
+			if (activeNow !== null || queuedNow.length > 0) {
+				const runtime = runtimeFor(id);
+				const createdAt = isoNow(now);
+				const turnId = newPrefixedId("trn");
+				const execKey = newPrefixedId("exe");
+				const title = existing.title === "" ? titleFromContent(redactedContent) : existing.title;
+				const outcome = authority.run(
+					"session.message",
+					{ origin: "operator", projectId: existing.projectId, sessionId: id },
+					(ctx, tx): { entry: SessionEntryRecord; turn: SessionTurnRecord } => {
+						insertTurn(ctx, tx, {
+							id: turnId,
+							sessionId: id,
+							status: "queued",
+							modelRef: existing.modelRef,
+							thinkingLevel: existing.thinkingLevel,
+							providerCalls: 0,
+							errorReason: null,
+							executorGeneration: null,
+							executorRef: existing.executorRef,
+							usageJson: null,
+							rev: 0,
+							createdAt,
+							startedAt: null,
+							finishedAt: null,
+						});
+						const appended = appendSessionEntry(ctx, tx, {
+							sessionId: id,
+							turnId,
+							role: "user",
+							kind: "message",
+							partial: false,
+							payloadJson: JSON.stringify({ text: redactedContent }),
+							execKey,
+							requestId: input.requestId,
+							createdAt,
+							minRev: runtime.transientRev,
+						});
+						if (title !== existing.title) {
+							updateSession(ctx, tx, id, { title });
+						}
+						const turnRev = bumpSessionRev(
+							ctx,
+							tx,
+							id,
+							createdAt,
+							Math.max(runtime.transientRev, appended.sessionRev),
+						);
+						updateTurn(ctx, tx, turnId, { rev: turnRev });
+						const turn = findTurnById(tx, turnId);
+						if (turn === null) {
+							throw new AppError("invalid_request", "The turn could not be recorded.", 400);
+						}
+						return { entry: appended.entry, turn };
+					},
+					undefined,
+				);
+				turnSessions.set(turnId, id);
+				runtime.acceptedStatus.set(turnId, "queued");
+				touchRuntimeRev(id, outcome.turn.rev);
+				publishEntry(id, outcome.entry);
+				publishTurn(id, outcome.turn);
+				return {
+					status: 202,
+					receipt: buildReceipt(outcome.entry, outcome.turn, "queued"),
+				};
 			}
 			let preflight: Awaited<ReturnType<ProviderExecutor["preflight"]>>;
 			try {
@@ -1585,26 +1977,33 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (!preflight.ok) {
 				return commitRefused(id, input.requestId, redactedContent, preflight);
 			}
+			const rechecked = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (rechecked === null) {
+				throw sessionNotFound();
+			}
+			if (rechecked.status === "closed") {
+				throw new AppError("session_closed", "The session is closed.", 409);
+			}
 			const runtime = runtimeFor(id);
 			const createdAt = isoNow(now);
 			const turnId = newPrefixedId("trn");
 			const execKey = newPrefixedId("exe");
 			const generator = executor.generation();
-			const title = existing.title === "" ? titleFromContent(redactedContent) : existing.title;
+			const title = rechecked.title === "" ? titleFromContent(redactedContent) : rechecked.title;
 			const outcome = authority.run(
 				"session.message",
-				{ origin: "operator", projectId: existing.projectId, sessionId: id },
+				{ origin: "operator", projectId: rechecked.projectId, sessionId: id },
 				(ctx, tx): { entry: SessionEntryRecord; turn: SessionTurnRecord; turnRev: number } => {
 					insertTurn(ctx, tx, {
 						id: turnId,
 						sessionId: id,
 						status: "running",
-						modelRef: existing.modelRef,
-						thinkingLevel: existing.thinkingLevel,
+						modelRef: rechecked.modelRef,
+						thinkingLevel: rechecked.thinkingLevel,
 						providerCalls: 1,
 						errorReason: null,
 						executorGeneration: generator,
-						executorRef: existing.executorRef,
+						executorRef: rechecked.executorRef,
 						usageJson: null,
 						rev: 0,
 						createdAt,
@@ -1623,7 +2022,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						createdAt,
 						minRev: runtime.transientRev,
 					});
-					if (title !== existing.title) {
+					if (title !== rechecked.title) {
 						updateSession(ctx, tx, id, { title });
 					}
 					const turnRev = bumpSessionRev(
@@ -1653,12 +2052,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				turnId,
 				execKey,
 				content: redactedContent,
-				mode,
+				mode: "send",
 				userSeq: outcome.entry.seq,
 			});
 			return { status: 202, receipt };
 		});
 	}
+
 
 	function commitRefused(
 		sessionId: string,
@@ -2013,6 +2413,32 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							runtime.transientRev,
 						);
 					}
+					const userPart = projects[0];
+					const inserted = appendSessionEntry(ctx, tx, {
+						sessionId,
+						turnId: entry.turnId ?? turnId,
+						role: userPart?.role ?? "user",
+						kind: userPart?.kind ?? "message",
+						partial: userPart?.partial ?? false,
+						payloadJson: userPart?.payloadJson ?? JSON.stringify({ text: "" }),
+						execKey: entry.execKey,
+						requestId: entry.requestId ?? null,
+						executorRef: `${entry.executorEntryId}:0`,
+						createdAt,
+						minRev: runtime.transientRev,
+					});
+					const rest = appendProjectedPartsInTx(
+						ctx,
+						tx,
+						sessionId,
+						turnId,
+						entry.executorEntryId,
+						projects,
+						1,
+						createdAt,
+						Math.max(runtime.transientRev, inserted.sessionRev),
+					);
+					return [inserted.entry, ...rest];
 				}
 				return appendProjectedPartsInTx(
 					ctx,
@@ -2246,6 +2672,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				markRecoveringInterrupted(sessionId, [turn], standardNotice);
 			}
 		}
+		await recoverForkingSessions(executorToUse);
 	}
 
 	function handleExecutorUnavailable(): void {
@@ -2273,6 +2700,233 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		hub.closeAll();
 	}
 
+
+	async function forkSession(id: string, input?: ForkRequest): Promise<SessionDto> {
+		await awaitExecutorReady();
+		return withSessionLock(id, async () => {
+			const parent = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (parent === null) {
+				throw sessionNotFound();
+			}
+			const snapshot = unitOfWork(store, (tx) => {
+				const entries = listAllEntries(tx, id);
+				const turns = listTurns(tx, id);
+				const headSeq = maxEntrySeq(tx, id);
+				return { entries, turns, headSeq };
+			});
+			const headSeq = snapshot.headSeq;
+			const requested = input?.atSeq;
+			if (requested !== undefined && requested > headSeq) {
+				throw new AppError(
+					"fork_seq_out_of_range",
+					"The fork cut is beyond the session head.",
+					422,
+				);
+			}
+			let atSeq: number;
+			if (requested === undefined) {
+				atSeq = headSeq;
+				while (atSeq > 0 && !isSafeForkCut(atSeq, snapshot.entries, snapshot.turns)) {
+					atSeq -= 1;
+				}
+			} else {
+				if (!isSafeForkCut(requested, snapshot.entries, snapshot.turns)) {
+					let nearest = requested;
+					while (nearest > 0 && !isSafeForkCut(nearest, snapshot.entries, snapshot.turns)) {
+						nearest -= 1;
+					}
+					throw new AppError(
+						"fork_cut_unsafe",
+						"The fork cut is not at a safe turn boundary.",
+						422,
+						{ nearestSafeSeq: nearest },
+					);
+				}
+				atSeq = requested;
+			}
+			if (atSeq === 0 && snapshot.entries.length > 0 && !isSafeForkCut(0, snapshot.entries, snapshot.turns)) {
+				// Cut 0 is always safe by definition.
+			}
+			const createdAt = isoNow(now);
+			const childId = newPrefixedId("ses");
+			const parentEntries = snapshot.entries.filter((entry) => entry.seq <= atSeq);
+			const copiedTurnIds = [
+				...new Set(
+					parentEntries
+						.map((entry) => entry.turnId)
+						.filter((turnId): turnId is string => turnId !== null),
+				),
+			];
+			const child = authority.run(
+				"session.fork",
+				{ origin: "operator", projectId: parent.projectId, sessionId: childId },
+				(ctx, tx): SessionRecord => {
+					const record: SessionRecord = {
+						id: childId,
+						projectId: parent.projectId,
+						cwd: parent.cwd,
+						title: `${parent.title} (fork)`,
+						modelRef: parent.modelRef,
+						thinkingLevel: parent.thinkingLevel,
+						permissionMode: "ask",
+						status: "open",
+						executorRef: null,
+						executorState: "forking",
+						forkedFromSessionId: parent.id,
+						forkedAtSeq: atSeq,
+						rev: 0,
+						lastActiveAt: createdAt,
+						createdAt,
+						closedAt: null,
+					};
+					insertSession(ctx, tx, record);
+					const turnMap = new Map<string, SessionTurnRecord>();
+					for (const parentTurnId of copiedTurnIds) {
+						const parentTurn = snapshot.turns.find((candidate) => candidate.id === parentTurnId);
+						if (parentTurn === undefined) {
+							continue;
+						}
+						const childTurnId = newPrefixedId("trn");
+						const copiedTurn: SessionTurnRecord = {
+							...parentTurn,
+							id: childTurnId,
+							sessionId: childId,
+							rev: 0,
+						};
+						insertTurn(ctx, tx, copiedTurn);
+						turnMap.set(parentTurnId, copiedTurn);
+					}
+					let minRev = 0;
+					for (const parentEntry of parentEntries) {
+						const turnId =
+							parentEntry.turnId === null
+								? null
+								: (turnMap.get(parentEntry.turnId)?.id ?? null);
+						const rev = bumpSessionRev(ctx, tx, childId, createdAt, minRev);
+						minRev = Math.max(minRev, rev);
+						insertEntryAtSeq(ctx, tx, {
+							...parentEntry,
+							sessionId: childId,
+							turnId,
+							rev,
+							execKey: null,
+							requestId: null,
+						});
+					}
+					for (const copiedTurn of turnMap.values()) {
+						const rev = bumpSessionRev(ctx, tx, childId, createdAt, minRev);
+						minRev = Math.max(minRev, rev);
+						updateTurn(ctx, tx, copiedTurn.id, { rev });
+					}
+					updateSession(ctx, tx, childId, {});
+					const updated = findSessionById(tx, childId);
+					return updated ?? record;
+				},
+				undefined,
+			);
+			const lastEntryWithRef = parentEntries
+				.toReversed()
+				.find((entry) => entry.executorRef !== null && /^\d+:\d+$/.test(entry.executorRef));
+			let executorRef: string | null = null;
+			try {
+				if (lastEntryWithRef?.executorRef !== undefined && lastEntryWithRef.executorRef !== null && parent.executorRef !== null) {
+					const forked = await executor.fork({
+						executorRef: parent.executorRef,
+						atExecutorEntryRef: lastEntryWithRef.executorRef,
+					});
+					executorRef = forked.executorRef;
+				} else {
+					const opened = await executor.openConversation({
+						sessionId: childId,
+						cwd: child.cwd,
+						modelRef: child.modelRef,
+						thinkingLevel: child.thinkingLevel,
+						tools: [],
+					});
+					executorRef = opened.executorRef;
+				}
+			} catch (error) {
+				logLine(
+					`fork_executor_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			const finalChild = authority.run(
+				"session.record",
+				{ origin: "system", sessionId: childId },
+				(ctx, tx) => {
+					updateSession(ctx, tx, childId, {
+						executorRef,
+						executorState: executorRef === null ? "diverged" : "ready",
+					});
+					const updated = findSessionById(tx, childId);
+					if (updated === null) {
+						return child;
+					}
+					return updated;
+				},
+				undefined,
+			);
+			const head = unitOfWork(store, (tx) => maxEntrySeq(tx, childId));
+			return toSessionDto(finalChild, head, null);
+		});
+	}
+
+	async function recoverForkingSessions(executorToUse: ProviderExecutor): Promise<void> {
+		const sessions = unitOfWork(store, (tx) => listSessionRecords(tx));
+		for (const child of sessions) {
+			if (child.executorState !== "forking") {
+				continue;
+			}
+			const parent =
+				child.forkedFromSessionId === null
+					? null
+					: unitOfWork(store, (tx) => findSessionById(tx, child.forkedFromSessionId ?? ""));
+			const childEntries = unitOfWork(store, (tx) => listAllEntries(tx, child.id));
+			const lastEntryWithRef = childEntries
+				.toReversed()
+				.find((entry) => entry.executorRef !== null && /^\d+:\d+$/.test(entry.executorRef));
+			let executorRef: string | null = null;
+			try {
+				if (
+					lastEntryWithRef?.executorRef !== undefined &&
+					lastEntryWithRef.executorRef !== null &&
+					parent !== null &&
+					parent.executorRef !== null
+				) {
+					const forked = await executorToUse.fork({
+						executorRef: parent.executorRef,
+						atExecutorEntryRef: lastEntryWithRef.executorRef,
+					});
+					executorRef = forked.executorRef;
+				} else {
+					const opened = await executorToUse.openConversation({
+						sessionId: child.id,
+						cwd: child.cwd,
+						modelRef: child.modelRef,
+						thinkingLevel: child.thinkingLevel,
+						tools: [],
+					});
+					executorRef = opened.executorRef;
+				}
+			} catch (error) {
+				logLine(
+					`fork_recovery_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			authority.run(
+				"session.recover",
+				{ origin: "system", sessionId: child.id },
+				(ctx, tx) => {
+					updateSession(ctx, tx, child.id, {
+						executorRef,
+						executorState: executorRef === null ? "diverged" : "ready",
+					});
+				},
+				undefined,
+			);
+		}
+	}
+
 	async function closeExecutor(deadlineMs: number): Promise<void> {
 		await executor.close(deadlineMs);
 	}
@@ -2284,6 +2938,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		sendMessage,
 		openSessionEvents,
 		abortSession,
+		forkSession,
 		reconcileRecovering,
 		handleExecutorUnavailable,
 		fence,
@@ -2387,6 +3042,25 @@ export function abortSessionRoute(service: PiSessionService): RouteDefinition {
 		handler: async ({ params }) => {
 			const result = await service.abortSession(params.id ?? "");
 			return jsonResponse(200, result);
+		},
+	};
+}
+
+export function forkSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/fork",
+		optionalBody: true,
+		bodySchema: {
+			safeParse(input: unknown) {
+				return forkRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["nearestSafeSeq", "issues"],
+		handler: async ({ params, body }) => {
+			const input = body as ForkRequest | undefined;
+			const session = await service.forkSession(params.id ?? "", input);
+			return jsonResponse(201, { session });
 		},
 	};
 }

@@ -27,6 +27,8 @@ export type ExecutorEntryInput = {
 	readonly executorEntryId: string;
 	readonly parts: readonly ExecutorEntryPart[];
 	readonly execKey?: string;
+	readonly requestId?: string;
+	readonly turnId?: string;
 };
 
 export type ExecutorEntry = ExecutorEntryInput & {

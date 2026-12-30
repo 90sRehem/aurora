@@ -21,3 +21,12 @@ export type {
 	RightTab,
 	ShellMode,
 } from "./model/types-enums";
+export type { TerminalChildProcess, TerminalProcessGroup } from "./model/terminal";
+export {
+	TERMINAL_CHIPS,
+	escapeNonAsciiCommand,
+	terminalLineFits,
+	terminalPasteText,
+	trimTerminalInputRows,
+	wrapTerminalText,
+} from "./model/terminal";

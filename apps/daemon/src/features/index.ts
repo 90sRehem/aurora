@@ -66,6 +66,8 @@ export {
 	listSessionsRoute,
 	listModelsRoute,
 	handoffSessionRoute,
+	runYourselfRoute,
+	runYourselfResultRoute,
 	HANDOFF_PROMPT,
 	sendMessageRoute,
 	sessionEventsRoute,

@@ -10,6 +10,8 @@ export {
 	listSessionsRoute,
 	listModelsRoute,
 	handoffSessionRoute,
+	runYourselfRoute,
+	runYourselfResultRoute,
 	diffSessionRoute,
 	HANDOFF_PROMPT,
 	worktreeDiscardRoute,

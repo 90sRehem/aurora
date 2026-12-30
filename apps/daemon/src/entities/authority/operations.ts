@@ -252,6 +252,16 @@ export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 		deriveTarget: (input) =>
 			`worktree:${input.projectId ?? "unknown"}:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "system"}`,
 	},
+	"owner.run_yourself": {
+		action: "owner.run_yourself",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "external",
+		deriveTarget: (input) =>
+			typeof input.target === "string" && input.target !== ""
+				? input.target
+				: `run_yourself:${input.sessionId ?? "unknown"}:${typeof input.seq === "number" ? input.seq : "unknown"}:${typeof input.commandSha256 === "string" ? input.commandSha256 : "unknown"}`,
+	},
 	"pr.merge": {
 		action: "pr.merge",
 		capability: "merge",

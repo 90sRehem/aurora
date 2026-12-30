@@ -3,6 +3,8 @@ import {
 	useCockpit,
 	type CockpitSpawnedProcess,
 	type ReconnectTarget,
+	type TerminalChildProcess,
+	type TerminalProcessGroup,
 } from "../features/cockpit";
 import { ShellFrame } from "../widgets";
 
@@ -36,6 +38,25 @@ export type TuiAppProps = {
 	readonly env?: Record<string, string | undefined>;
 	readonly stdin?: { readonly resume: () => void; readonly pause: () => void };
 	readonly now?: () => number;
+	readonly spawnTerminalProcess?: (
+		command: string,
+		args: readonly string[],
+		options: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: readonly ["ignore", "pipe", "pipe"];
+			readonly detached: true;
+		},
+	) => TerminalChildProcess;
+	readonly terminalProcessGroup?: TerminalProcessGroup;
+	readonly readProcStarttime?: (pid: number) => Promise<string | null> | string | null;
+	readonly clipboard?: {
+		readonly isOsc52Supported: () => boolean;
+		readonly copyOsc52: (text: string) => boolean;
+		readonly writeWlCopy: (text: string) => Promise<boolean>;
+	};
+	readonly stdout?: { write(text: string): unknown };
+	readonly readLine?: (promptText: string) => Promise<string>;
 };
 
 export function TuiApp(props: TuiAppProps) {
@@ -55,6 +76,18 @@ export function TuiApp(props: TuiAppProps) {
 		...(props.env === undefined ? {} : { env: props.env }),
 		...(props.stdin === undefined ? {} : { stdin: props.stdin }),
 		...(props.now === undefined ? {} : { now: props.now }),
+		...(props.spawnTerminalProcess === undefined
+			? {}
+			: { spawnTerminalProcess: props.spawnTerminalProcess }),
+		...(props.terminalProcessGroup === undefined
+			? {}
+			: { terminalProcessGroup: props.terminalProcessGroup }),
+		...(props.readProcStarttime === undefined
+			? {}
+			: { readProcStarttime: props.readProcStarttime }),
+		...(props.clipboard === undefined ? {} : { clipboard: props.clipboard }),
+		...(props.stdout === undefined ? {} : { stdout: props.stdout }),
+		...(props.readLine === undefined ? {} : { readLine: props.readLine }),
 	});
 	return <ShellFrame controller={controller} />;
 }

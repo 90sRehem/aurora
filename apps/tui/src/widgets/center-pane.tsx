@@ -3,6 +3,7 @@ import { sanitizeDisplay } from "@aurora/domain";
 import type { CockpitController } from "../features/cockpit";
 import type { ComputedLayout } from "@aurora/domain";
 import type { CenterTab, FocusPane, ShellMode } from "./widget-types";
+import { trimTerminalInputRows, wrapTerminalText } from "../features/cockpit";
 
 export type CenterPaneProps = {
 	readonly controller: CockpitController;
@@ -215,6 +216,95 @@ function EditorPreview(props: {
 	);
 }
 
+function TerminalDrawer(props: {
+	readonly controller: CockpitController;
+	readonly palette: ThemePalette;
+	readonly background: string | undefined;
+	readonly width: number;
+	readonly focused: boolean;
+	readonly borderColor: string;
+	readonly headerColor: string;
+}) {
+	const terminal = props.controller.state.terminal;
+	const bg = props.background;
+	const palette = props.palette;
+	const rootPath = terminal.rootPath ?? "";
+	const rootLabel =
+		terminal.rootLabel !== null && terminal.rootLabel !== ""
+			? ` (${sanitizeDisplay(terminal.rootLabel)})`
+			: " (global)";
+	const inputWidth = Math.max(8, props.width - 4);
+	const inputRows = trimTerminalInputRows(wrapTerminalText(terminal.input, inputWidth));
+	const outputRows: string[] = [];
+	if (terminal.omittedBytes > 0) {
+		outputRows.push(`… ${Math.ceil(terminal.omittedBytes / 1024)} KiB omitidos`);
+	}
+	outputRows.push(...terminal.lines.slice(-Math.max(1, 4 - outputRows.length)));
+	const visibleOutput = outputRows.slice(-4);
+	return (
+		<box
+			height={12}
+			flexShrink={0}
+			border
+			borderStyle="single"
+			borderColor={props.focused ? props.headerColor : palette.borderMuted}
+			backgroundColor={bg}
+			flexDirection="column"
+			overflow="hidden"
+		>
+			<text
+				fg={props.focused ? props.headerColor : palette.fgMuted}
+				bg={bg}
+				wrapMode="none"
+				truncate
+			>
+				{`>_ Terminal · ${sanitizeDisplay(rootPath)}${rootLabel}`}
+			</text>
+			<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
+				{"[git status]  [bun test]  [gh pr view]"}
+			</text>
+			<box flexGrow={1} flexDirection="column" backgroundColor={bg} overflow="hidden">
+				{terminal.unavailable !== null ? (
+					<text fg={palette.warning} bg={bg} wrapMode="word">
+						{sanitizeDisplay(terminal.unavailable)}
+					</text>
+				) : (
+					visibleOutput.map((line, index) => (
+						<text
+							key={`term-line-${index}-${line}`}
+							fg={palette.fg}
+							bg={bg}
+							wrapMode="none"
+							truncate
+						>
+							{sanitizeDisplay(line)}
+						</text>
+					))
+				)}
+			</box>
+			{terminal.status !== null ? (
+				<text fg={palette.warning} bg={bg} wrapMode="none" truncate>
+					{sanitizeDisplay(terminal.status)}
+				</text>
+			) : null}
+			{inputRows.map((row, index) => (
+				<text
+					key={`term-input-${index}-${row}`}
+					fg={palette.fg}
+					bg={bg}
+					wrapMode="none"
+					truncate
+				>
+					{`${index === 0 ? "$ " : "  "}${sanitizeDisplay(row)}${index === inputRows.length - 1 ? "▌" : ""}`}
+				</text>
+			))}
+			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+				{"Tab chip · Enter executa · Esc NORMAL · Ctrl+C interrompe"}
+			</text>
+		</box>
+	);
+}
+
 export function CenterPane(props: CenterPaneProps) {
 	const { controller, palette } = props;
 	const state = controller.state;
@@ -229,9 +319,11 @@ export function CenterPane(props: CenterPaneProps) {
 	const tabItems = ["1 Chat", "2 Board", "3 Editor"];
 	const activeLabel =
 		props.centerTab === "chat" ? "1 Chat" : props.centerTab === "board" ? "2 Board" : "3 Editor";
+	const terminalTab = `>_ Term${state.terminal.running ? " ●" : ""}`;
+	const terminalTabLabel = props.focus === "terminal" ? `[${terminalTab}]` : terminalTab;
 	const tabsRow = (
 		<text fg={palette.fgMuted} bg={bg} wrapMode="none" truncate>
-			{`${tabItems.map((label) => (label === activeLabel ? `[${label}]` : label)).join("  ")}  >_ Term`}
+			{`${tabItems.map((label) => (label === activeLabel ? `[${label}]` : label)).join("  ")}  ${terminalTabLabel}`}
 		</text>
 	);
 	const chatBody = (
@@ -445,6 +537,17 @@ export function CenterPane(props: CenterPaneProps) {
 						</box>
 					) : null}
 				</box>
+				{state.terminal.open ? (
+					<TerminalDrawer
+						controller={controller}
+						palette={palette}
+						background={bg}
+						width={props.width}
+						focused={props.focus === "terminal"}
+						borderColor={props.borderColor}
+						headerColor={props.headerColor}
+					/>
+				) : null}
 			</box>
 		);
 	}
@@ -479,6 +582,17 @@ export function CenterPane(props: CenterPaneProps) {
 				<text fg={palette.fg} bg={bg} wrapMode="none">
 					{"Board do FactoryRun - disponível no slice FactoryRun"}
 				</text>
+				{state.terminal.open ? (
+					<TerminalDrawer
+						controller={controller}
+						palette={palette}
+						background={bg}
+						width={props.width}
+						focused={props.focus === "terminal"}
+						borderColor={props.borderColor}
+						headerColor={props.headerColor}
+					/>
+				) : null}
 			</box>
 		);
 	}
@@ -502,6 +616,17 @@ export function CenterPane(props: CenterPaneProps) {
 				visibleRows={Math.max(3, props.height - 10)}
 				fullWidth
 			/>
+			{state.terminal.open ? (
+				<TerminalDrawer
+					controller={controller}
+					palette={palette}
+					background={bg}
+					width={props.width}
+					focused={props.focus === "terminal"}
+					borderColor={props.borderColor}
+					headerColor={props.headerColor}
+				/>
+			) : null}
 		</box>
 	);
 }

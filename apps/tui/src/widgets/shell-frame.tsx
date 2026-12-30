@@ -92,7 +92,10 @@ export function ShellFrame(props: ShellFrameProps) {
 	).length;
 	const leftFocused = state.focus === "sessions" || state.focus === "projects";
 	const centerFocused =
-		state.focus === "chat" || state.focus === "board" || state.focus === "editor";
+		state.focus === "chat" ||
+		state.focus === "board" ||
+		state.focus === "editor" ||
+		state.focus === "terminal";
 	const rightFocused =
 		state.focus === "needs" ||
 		state.focus === "files" ||

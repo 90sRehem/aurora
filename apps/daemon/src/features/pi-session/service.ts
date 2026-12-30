@@ -16,6 +16,8 @@ import {
 	CreateSessionRequestSchema as createSessionSchema,
 	ForkRequestSchema as forkRequestSchema,
 	HandoffRequestSchema as handoffRequestSchema,
+	RunYourselfRequestSchema as runYourselfRequestSchema,
+	RunYourselfResultRequestSchema as runYourselfResultRequestSchema,
 	UpdateSessionRequestSchema as updateSessionSchema,
 	WorktreeReleaseRequestSchema as worktreeReleaseRequestSchema,
 	WorktreeDiscardRequestSchema as worktreeDiscardRequestSchema,
@@ -27,6 +29,8 @@ import {
 	type Entry,
 	type HandoffRequest,
 	type ModelInfo,
+	type RunYourselfRequest,
+	type RunYourselfResultRequest,
 	type EntryKind,
 	type EntryPayload,
 	type EntryRole,
@@ -67,6 +71,7 @@ import {
 	clearHandoffMarker,
 	closeSessionForHandoff,
 	compareAndSetWorktreeState,
+	countEntriesForTurnKind,
 	countActiveSessionRows,
 	countUserEntriesInTurnBefore,
 	findActiveTurn,
@@ -159,6 +164,7 @@ export type PiSessionServiceDeps = {
 	readonly redaction: Redactor;
 	readonly heartbeatMs?: number;
 	readonly silentCheckMs?: number;
+	readonly auditSweepMs?: number;
 	readonly getSilentAfterSeconds?: () => number;
 	readonly shutdownSignal?: AbortSignal;
 	readonly workspaceFs?: WorkspaceFs;
@@ -241,6 +247,8 @@ export type PiSessionService = {
 	abortSession(id: string): Promise<{ readonly aborted: true }>;
 	closeSession(id: string): Promise<SessionDto>;
 	handoffSession(id: string, input: HandoffRequest): Promise<{ readonly turnId: string }>;
+	runYourself(id: string, input: RunYourselfRequest): Promise<{ readonly operationId: string; readonly command: string; readonly root: string }>;
+	runYourselfResult(id: string, operationId: string, input: RunYourselfResultRequest): Promise<{ readonly outcome: "completed" | "failed" }>;
 	listModels(): readonly ModelInfo[];
 	grantWorktreeRelease(id: string, input: WorktreeReleaseRequest): Promise<SessionDto>;
 	grantWorktreeDiscard(
@@ -426,14 +434,21 @@ function toolDescriptorsForProject(projectId: string | null): readonly {
 	readonly parameters: unknown;
 	readonly capability: "read" | "edit" | "shell";
 }[] {
+	const suggest = {
+		name: "suggest_command",
+		description: "Suggest one command for the owner to copy or run themselves.",
+		parameters: {},
+		capability: "read",
+	} as const;
 	if (projectId === null) {
-		return [];
+		return [suggest];
 	}
 	return [
 		{ name: "read", description: "Read a workspace file.", parameters: {}, capability: "read" },
 		{ name: "write", description: "Write a workspace file.", parameters: {}, capability: "edit" },
 		{ name: "edit", description: "Edit a workspace file.", parameters: {}, capability: "edit" },
 		{ name: "bash", description: "Run a shell command.", parameters: {}, capability: "shell" },
+		suggest,
 	];
 }
 
@@ -1074,6 +1089,31 @@ function capDiffSection(
 }
 
 
+const SUGGEST_MAX_CHARS = 2000;
+const SUGGEST_FORBIDDEN = /[\p{Cc}\p{Cf}\u2028\u2029\uFEFF]/u;
+
+function suggestFieldValid(value: unknown): value is string {
+	if (typeof value !== "string") return false;
+	if (Array.from(value).length > SUGGEST_MAX_CHARS) return false;
+	return !SUGGEST_FORBIDDEN.test(value);
+}
+
+function validateSuggestArguments(
+	argumentsRecord: Record<string, unknown>,
+	redaction: Redactor,
+): "invalid_command" | "suggest_redacted" | null {
+	const command = argumentsRecord.command;
+	if (!suggestFieldValid(command)) return "invalid_command";
+	if (
+		argumentsRecord.explanation !== undefined &&
+		!suggestFieldValid(argumentsRecord.explanation)
+	) {
+		return "invalid_command";
+	}
+	if (redaction.redact(command) !== command) return "suggest_redacted";
+	return null;
+}
+
 function handoffSummaryText(
 	finalEntry: ExecutorEntryInput | undefined,
 	redaction: Redactor,
@@ -1108,6 +1148,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	const sessionChangeListeners = new Set<(session: SessionDto) => void>();
 	const lastAgentState = new Map<string, AgentState>();
 	let silentTimer: ReturnType<typeof setInterval> | null = null;
+	let auditSweepTimer: ReturnType<typeof setInterval> | null = null;
 	const silentAfterSeconds = (): number => deps.getSilentAfterSeconds?.() ?? 120;
 	const turnSessions = new Map<string, string>();
 	const locks = new Map<string, Promise<void>>();
@@ -2493,6 +2534,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				void completeHandoff(sessionId, turnId, summaryText).catch((error: unknown) => {
 					logLine(
 						`handoff_complete_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			} else if (sessionHandoffTurnId === turnId) {
+				void withSessionLock(sessionId, async () => {
+					await failHandoffLocked(sessionId, turnId, "turn_failed");
+				}).catch((error: unknown) => {
+					logLine(
+						`handoff_fail_after_settle_failed: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				});
 			}
@@ -4496,6 +4545,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	function fence(): void {
 		fenced = true;
 		stopSilentTimer();
+		if (auditSweepTimer !== null) {
+			clearInterval(auditSweepTimer);
+			auditSweepTimer = null;
+		}
 	}
 
 	function closeStreams(): void {
@@ -4516,6 +4569,138 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			),
 			available: model.available,
 		}));
+	}
+
+	async function resolveSessionToolRoot(
+		session: SessionRecord,
+	): Promise<{ readonly path: string; readonly kind: "worktree" | "project" | "cwd" }> {
+		if (session.worktreeProvider !== null) {
+			try {
+				await preflightSessionRoot(session);
+			} catch (error) {
+				if (error instanceof AppError) {
+					if (error.code === "worktree_lost") throw error;
+					if (
+						error.code === "worktree_unavailable" ||
+						error.code === "project_root_changed" ||
+						error.code === "root_unavailable"
+					) {
+						throw new AppError(
+							"root_unavailable",
+							"The session root is unavailable.",
+							409,
+						);
+					}
+				}
+				throw error;
+			}
+			return { path: session.worktreePath ?? "", kind: "worktree" };
+		}
+		if (session.projectId !== null) {
+			const project = unitOfWork(store, (tx) =>
+				projectRepository.findById(tx, session.projectId ?? ""),
+			);
+			if (project === null) {
+				throw new AppError("root_unavailable", "The session root is unavailable.", 409);
+			}
+			return { path: project.rootPath, kind: "project" };
+		}
+		return { path: session.cwd, kind: "cwd" };
+	}
+
+	async function runYourself(
+		id: string,
+		input: RunYourselfRequest,
+	): Promise<{ readonly operationId: string; readonly command: string; readonly root: string }> {
+		authority.ageReserved(60 * 60 * 1000);
+		const session = unitOfWork(store, (tx) => findSessionById(tx, id));
+		if (session === null) throw sessionNotFound();
+		if (session.status !== "open") {
+			throw new AppError("session_closed", "The session is closed.", 409);
+		}
+		const entry = unitOfWork(store, (tx) => findEntryBySeq(tx, id, input.seq));
+		if (entry === null || entry.kind !== "run_yourself") {
+			throw new AppError("entry_not_found", "The run-yourself entry was not found.", 404);
+		}
+		let payload: unknown = null;
+		try {
+			payload = JSON.parse(entry.payloadJson) as unknown;
+		} catch {
+			payload = null;
+		}
+		const command =
+			payload !== null &&
+			typeof payload === "object" &&
+			typeof (payload as { readonly command?: unknown }).command === "string"
+				? (payload as { readonly command: string }).command
+				: null;
+		if (command === null) {
+			throw new AppError("entry_not_found", "The run-yourself entry was not found.", 404);
+		}
+		const root = await resolveSessionToolRoot(session);
+		const sha = sha256Hex(command);
+		if (sha !== input.commandSha256 || root.path !== input.root) {
+			throw new AppError(
+				"run_yourself_digest_mismatch",
+				"The confirmed command or root differs from the recorded card.",
+				409,
+			);
+		}
+		const target = `run_yourself:${id}:${input.seq}:${sha}`;
+		const reserved = authority.reserveExternal(
+			"owner.run_yourself",
+			{
+				origin: "operator",
+				sessionId: id,
+				target,
+				seq: input.seq,
+				commandSha256: sha,
+				root: root.path,
+			},
+			JSON.stringify({ root: root.path }),
+		);
+		return { operationId: reserved.operationId, command, root: root.path };
+	}
+
+	async function runYourselfResult(
+		id: string,
+		operationId: string,
+		input: RunYourselfResultRequest,
+	): Promise<{ readonly outcome: "completed" | "failed" }> {
+		authority.ageReserved(60 * 60 * 1000);
+		const row = authority.findEffect(operationId);
+		if (row === null || row.action !== "owner.run_yourself") {
+			throw new AppError("operation_not_found", "The operation was not found.", 404);
+		}
+		const parts = row.target.split(":");
+		if (parts[0] !== "run_yourself" || parts[1] !== id || parts.length < 4) {
+			throw new AppError("operation_not_found", "The operation was not found.", 404);
+		}
+		if (row.outcome !== "reserved") {
+			throw new AppError("operation_settled", "The operation was already settled.", 409);
+		}
+		let root = "";
+		try {
+			const parsed = JSON.parse(row.reason ?? "{}") as { readonly root?: unknown };
+			if (typeof parsed.root === "string") root = parsed.root;
+		} catch {
+			root = "";
+		}
+		const commandSha256 = parts[3] ?? "";
+		const outcome: "completed" | "failed" = input.exitCode === 0 ? "completed" : "failed";
+		const finishedAt = isoNow(now);
+		const reason = JSON.stringify({
+			root,
+			commandSha256,
+			startedAt: row.createdAt,
+			finishedAt,
+			exitCode: input.exitCode,
+		});
+		const changed = authority.settleReserved(operationId, outcome, reason, finishedAt);
+		if (changed === 0) {
+			throw new AppError("operation_settled", "The operation was already settled.", 409);
+		}
+		return { outcome };
 	}
 
 	async function failHandoffLocked(
@@ -5791,6 +5976,35 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		return { ok: true, session, turn: active, project };
 	}
 
+	function resolveSuggestContext(
+		tx: TxScope,
+		conversationRef: string,
+	):
+		| { readonly ok: true; readonly session: SessionRecord; readonly turn: SessionTurnRecord }
+		| { readonly ok: false; readonly reason: string } {
+		const session = findSessionByExecutorRef(tx, conversationRef);
+		if (session === null) {
+			return { ok: false, reason: "session_not_found" };
+		}
+		if (session.status !== "open") {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		const active = findActiveTurn(tx, session.id);
+		if (active === null || active.status !== "running") {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		if (
+			active.executorGeneration === null ||
+			active.executorGeneration !== executor.generation()
+		) {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		if (session.handoffTurnId === active.id) {
+			return { ok: false, reason: "handoff_tools_disabled" };
+		}
+		return { ok: true, session, turn: active };
+	}
+
 	async function readWorkspaceForTool(
 		session: SessionRecord,
 		turn: SessionTurnRecord,
@@ -5861,6 +6075,30 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	async function toolGate(request: AuroraToolGateRequest): Promise<AuroraToolGateResult> {
 		if (shutdownRequested()) {
 			return { kind: "block", reason: "daemon_stopping" };
+		}
+		if (request.toolName === "suggest_command") {
+			const suggestContext = unitOfWork(store, (tx) =>
+				resolveSuggestContext(tx, request.conversationRef),
+			);
+			if (!suggestContext.ok) {
+				return { kind: "block", reason: suggestContext.reason };
+			}
+			const invalid = validateSuggestArguments(request.arguments, redaction);
+			if (invalid !== null) {
+				return { kind: "block", reason: invalid };
+			}
+			const count = unitOfWork(store, (tx) =>
+				countEntriesForTurnKind(
+					tx,
+					suggestContext.session.id,
+					suggestContext.turn.id,
+					"run_yourself",
+				),
+			);
+			if (count >= 3) {
+				return { kind: "block", reason: "suggest_limit" };
+			}
+			return { kind: "allow" };
 		}
 		const context = unitOfWork(store, (tx) => resolveToolContext(tx, request.conversationRef));
 		if (!context.ok) {
@@ -6120,6 +6358,66 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	): Promise<AuroraToolExecuteResult> {
 		if (shutdownRequested()) {
 			return { output: "daemon_stopping", isError: true };
+		}
+		if (request.toolName === "suggest_command") {
+			const suggestContext = unitOfWork(store, (tx) =>
+				resolveSuggestContext(tx, request.conversationRef),
+			);
+			if (!suggestContext.ok) {
+				return { output: suggestContext.reason, isError: true };
+			}
+			const invalid = validateSuggestArguments(request.arguments, redaction);
+			if (invalid !== null) {
+				return { output: invalid, isError: true };
+			}
+			const command = request.arguments.command as string;
+			const explanation = request.arguments.explanation;
+			const suggestSessionId = suggestContext.session.id;
+			const suggestTurnId = suggestContext.turn.id;
+			const runtime = runtimeFor(suggestSessionId);
+			const createdAt = isoNow(now);
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId: suggestSessionId },
+				(
+					ctx,
+					tx,
+				):
+					| { readonly kind: "limit" }
+					| { readonly kind: "entry"; readonly entry: SessionEntryRecord } => {
+					const existing = countEntriesForTurnKind(
+						tx,
+						suggestSessionId,
+						suggestTurnId,
+						"run_yourself",
+					);
+					if (existing >= 3) {
+						return { kind: "limit" };
+					}
+					const payload: Record<string, unknown> = { command };
+					if (typeof explanation === "string") {
+						payload.explanation = redaction.redact(explanation);
+					}
+					const entry = appendSessionEntry(ctx, tx, {
+						sessionId: suggestSessionId,
+						turnId: suggestTurnId,
+						role: "system",
+						kind: "run_yourself",
+						partial: false,
+						payloadJson: JSON.stringify(payload),
+						createdAt,
+						minRev: runtime.transientRev,
+					}).entry;
+					return { kind: "entry", entry };
+				},
+				undefined,
+			);
+			if (outcome.kind === "limit") {
+				return { output: "suggest_limit", isError: true };
+			}
+			touchRuntimeRev(suggestSessionId, outcome.entry.rev);
+			publishEntry(suggestSessionId, outcome.entry);
+			return { output: "ok" };
 		}
 		const context = unitOfWork(store, (tx) => resolveToolContext(tx, request.conversationRef));
 		if (!context.ok) {
@@ -6428,6 +6726,24 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			clearInterval(silentTimer);
 			silentTimer = null;
 		}
+	}
+
+	function startAuditSweepTimer(): void {
+		if (auditSweepTimer !== null || fenced) {
+			return;
+		}
+		const intervalMs = deps.auditSweepMs ?? 60000;
+		auditSweepTimer = setInterval(() => {
+			if (fenced) return;
+			try {
+				authority.ageReserved(60 * 60 * 1000);
+			} catch (error) {
+				logLine(
+					`audit_sweep_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}, intervalMs);
+		auditSweepTimer.unref?.();
 	}
 
 	function startSilentTimer(): void {
@@ -7408,6 +7724,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 	startSilentTimer();
+	startAuditSweepTimer();
 
 	return {
 		createSession: createSession as PiSessionService["createSession"],
@@ -7418,6 +7735,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		abortSession,
 		closeSession,
 		handoffSession,
+		runYourself,
+		runYourselfResult,
 		listModels,
 		grantWorktreeRelease,
 		grantWorktreeDiscard,
@@ -7672,6 +7991,46 @@ export function worktreeDiscardRoute(service: PiSessionService): RouteDefinition
 			const input = body as WorktreeDiscardRequest;
 			const result = await service.grantWorktreeDiscard(
 				params.id ?? "",
+				input,
+			);
+			return jsonResponse(200, result);
+		},
+	};
+}
+
+export function runYourselfRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/run-yourself",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return runYourselfRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues", "detail"],
+		handler: async ({ params, body }) => {
+			const input = body as RunYourselfRequest;
+			const result = await service.runYourself(params.id ?? "", input);
+			return jsonResponse(201, result);
+		},
+	};
+}
+
+export function runYourselfResultRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/run-yourself/:operationId/result",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return runYourselfResultRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues", "detail"],
+		handler: async ({ params, body }) => {
+			const input = body as RunYourselfResultRequest;
+			const result = await service.runYourselfResult(
+				params.id ?? "",
+				params.operationId ?? "",
 				input,
 			);
 			return jsonResponse(200, result);

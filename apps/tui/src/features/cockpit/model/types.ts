@@ -21,6 +21,19 @@ export type ModelPickerState = {
 	readonly error: string | null;
 };
 
+export type TerminalViewState = {
+	readonly open: boolean;
+	readonly input: string;
+	readonly lines: readonly string[];
+	readonly omittedBytes: number;
+	readonly running: boolean;
+	readonly leaderExited: boolean;
+	readonly status: string | null;
+	readonly unavailable: string | null;
+	readonly rootPath: string | null;
+	readonly rootLabel: string | null;
+};
+
 export type HandoffSwitchState = {
 	readonly requestId: string;
 	readonly fromSessionId: string;
@@ -173,6 +186,7 @@ export type CockpitState = {
 	readonly editorId: string | null;
 	readonly focusedCardSeq: number | null;
 	readonly handoffSwitch: HandoffSwitchState | null;
+	readonly terminal: TerminalViewState;
 	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;

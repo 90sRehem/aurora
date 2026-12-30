@@ -475,6 +475,31 @@ export const WorktreeDiscardResponseSchema = z.strictObject({
 });
 export type WorktreeDiscardResponse = z.infer<typeof WorktreeDiscardResponseSchema>;
 
+export const RunYourselfRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+	seq: z.number().int().min(1).max(999999999999999),
+	commandSha256: z.string().regex(/^[0-9a-f]{64}$/),
+	root: z.string().min(1),
+});
+export type RunYourselfRequest = z.infer<typeof RunYourselfRequestSchema>;
+
+export const RunYourselfResponseSchema = z.strictObject({
+	operationId: z.string().min(1),
+	command: z.string(),
+	root: z.string().min(1),
+});
+export type RunYourselfResponse = z.infer<typeof RunYourselfResponseSchema>;
+
+export const RunYourselfResultRequestSchema = z.strictObject({
+	exitCode: z.number().int(),
+});
+export type RunYourselfResultRequest = z.infer<typeof RunYourselfResultRequestSchema>;
+
+export const RunYourselfResultResponseSchema = z.strictObject({
+	outcome: z.enum(["completed", "failed"]),
+});
+export type RunYourselfResultResponse = z.infer<typeof RunYourselfResultResponseSchema>;
+
 export const SessionRootResponseSchema = z.strictObject({
 	root: z.strictObject({
 		kind: z.enum(["worktree", "project", "cwd"]),

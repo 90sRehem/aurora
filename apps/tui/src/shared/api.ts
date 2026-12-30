@@ -113,6 +113,24 @@ export type AuroraClient = {
 	getSessionDiff?(sessionId: string): Promise<DiffResponse>;
 	getModels?(): Promise<{ readonly models: readonly ModelInfo[] }>;
 	handoffSession?(sessionId: string, input: { readonly requestId: string }): Promise<{ readonly turnId: string }>;
+	runYourself?(
+		sessionId: string,
+		input: {
+			readonly requestId: string;
+			readonly seq: number;
+			readonly commandSha256: string;
+			readonly root: string;
+		},
+	): Promise<{
+		readonly operationId: string;
+		readonly command: string;
+		readonly root: string;
+	}>;
+	runYourselfResult?(
+		sessionId: string,
+		operationId: string,
+		input: { readonly exitCode: number },
+	): Promise<{ readonly outcome: "completed" | "failed" }>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
 	releaseWorktree?(
 		id: string,
@@ -288,6 +306,24 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 			return await request<{ readonly turnId: string }>(
 				"POST",
 				`/api/sessions/${encodeURIComponent(sessionId)}/handoff`,
+				input,
+			);
+		},
+		async runYourself(sessionId, input) {
+			return await request<{
+				readonly operationId: string;
+				readonly command: string;
+				readonly root: string;
+			}>(
+				"POST",
+				`/api/sessions/${encodeURIComponent(sessionId)}/run-yourself`,
+				input,
+			);
+		},
+		async runYourselfResult(sessionId, operationId, input) {
+			return await request<{ readonly outcome: "completed" | "failed" }>(
+				"POST",
+				`/api/sessions/${encodeURIComponent(sessionId)}/run-yourself/${encodeURIComponent(operationId)}/result`,
 				input,
 			);
 		},

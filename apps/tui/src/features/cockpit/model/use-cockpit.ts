@@ -9,7 +9,9 @@ import {
 	statSync,
 } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/react";
 import type { TextareaRenderable } from "@opentui/core";
@@ -41,6 +43,20 @@ import {
 import { readUiState, writeUiState, type StoredUiState } from "../../../shared/state-file";
 import type { CockpitController, CockpitState, CockpitOverlay, PaletteItem } from "./types";
 import type { FocusPane, RightTab, ShellMode } from "./types-enums";
+import {
+	TERMINAL_CHIPS,
+	TerminalOutputBuffer,
+	defaultReadProcStarttime,
+	defaultTerminalProcessGroup,
+	escapeNonAsciiCommand,
+	readTerminalRecords,
+	terminalLineFits,
+	terminalPasteText,
+	terminalRecordsPath,
+	writeTerminalRecords,
+	type TerminalChildProcess,
+	type TerminalProcessGroup,
+} from "./terminal";
 
 export type ReconnectTarget = {
 	readonly baseUrl: string;
@@ -84,7 +100,41 @@ export type CockpitOptions = {
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly env?: Record<string, string | undefined>;
 	readonly stdin?: { readonly resume: () => void; readonly pause: () => void };
+	readonly spawnTerminalProcess?: (
+		command: string,
+		args: readonly string[],
+		options: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: readonly ["ignore", "pipe", "pipe"];
+			readonly detached: true;
+		},
+	) => TerminalChildProcess;
+	readonly terminalProcessGroup?: TerminalProcessGroup;
+	readonly readProcStarttime?: (pid: number) => Promise<string | null> | string | null;
+	readonly clipboard?: {
+		readonly isOsc52Supported: () => boolean;
+		readonly copyOsc52: (text: string) => boolean;
+		readonly writeWlCopy: (text: string) => Promise<boolean>;
+	};
+	readonly stdout?: { write(text: string): unknown };
+	readonly readLine?: (promptText: string) => Promise<string>;
 };
+
+function defaultReadLine(): Promise<string> {
+	return new Promise((resolveLine) => {
+		const rl = createInterface({ input: process.stdin, output: process.stdout });
+		let settled = false;
+		const finish = (value: string): void => {
+			if (settled) return;
+			settled = true;
+			rl.close();
+			resolveLine(value);
+		};
+		rl.once("line", (line) => finish(line));
+		rl.once("close", () => finish(""));
+	});
+}
 
 function formatRetrySeconds(ms: number): string {
 	const seconds = ms / 1000;
@@ -317,6 +367,65 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			suspend: () => defaultRenderer.suspend(),
 			resume: () => defaultRenderer.resume(),
 		});
+	const spawnTerminalProcess =
+		options.spawnTerminalProcess ??
+		((command: string, args: readonly string[], spawnOptions: {
+			readonly cwd: string;
+			readonly env: Record<string, string | undefined>;
+			readonly stdio: readonly ["ignore", "pipe", "pipe"];
+			readonly detached: true;
+		}) =>
+			nodeSpawn(command, [...args], {
+				cwd: spawnOptions.cwd,
+				env: spawnOptions.env as NodeJS.ProcessEnv,
+				stdio: ["ignore", "pipe", "pipe"],
+				detached: true,
+			}) as unknown as TerminalChildProcess);
+	const terminalProcessGroupRef = useRef<TerminalProcessGroup>(
+		options.terminalProcessGroup ?? defaultTerminalProcessGroup(),
+	);
+	const terminalProcessGroup = terminalProcessGroupRef.current;
+	const readProcStarttimeImpl =
+		options.readProcStarttime ?? ((pid: number) => defaultReadProcStarttime(pid));
+	const stdoutRef = options.stdout ?? process.stdout;
+	const readLineImpl = options.readLine ?? (() => defaultReadLine());
+	const clipboardBackend = options.clipboard ?? {
+		isOsc52Supported: () =>
+			typeof (defaultRenderer as unknown as { isOsc52Supported?: () => boolean })
+				.isOsc52Supported === "function" &&
+			(defaultRenderer as unknown as { isOsc52Supported: () => boolean }).isOsc52Supported(),
+		copyOsc52: (text: string) =>
+			typeof (defaultRenderer as unknown as { copyToClipboardOSC52?: (value: string) => boolean })
+				.copyToClipboardOSC52 === "function" &&
+			(defaultRenderer as unknown as { copyToClipboardOSC52: (value: string) => boolean })
+				.copyToClipboardOSC52(text),
+		writeWlCopy: (text: string) =>
+			new Promise<boolean>((resolveCopy) => {
+				try {
+					const child = nodeSpawn("wl-copy", [], {
+						stdio: ["pipe", "ignore", "ignore"],
+						detached: true,
+					});
+					let settled = false;
+					const finish = (ok: boolean): void => {
+						if (settled) return;
+						settled = true;
+						resolveCopy(ok);
+					};
+					child.once("error", () => finish(false));
+					child.once("exit", (code) => finish(code === 0));
+					try {
+						child.stdin?.end(text);
+					} catch {
+						finish(false);
+					}
+					const timer = setTimeout(() => finish(false), 1000);
+					timer.unref?.();
+				} catch {
+					resolveCopy(false);
+				}
+			}),
+	};
 	const composerRef = useRef<TextareaRenderable | null>(null);
 	const clientRef = useRef<AuroraClient>(options.client);
 	const [clientEpoch, setClientEpoch] = useState(0);
@@ -392,6 +501,18 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		editorId: null,
 		focusedCardSeq: null,
 		handoffSwitch: null,
+		terminal: {
+			open: false,
+			input: "",
+			lines: [],
+			omittedBytes: 0,
+			running: false,
+			leaderExited: false,
+			status: null,
+			unavailable: null,
+			rootPath: null,
+			rootLabel: null,
+		},
 		turnSettleVersion: 0,
 		focusedApprovalId: null,
 		approvalNotice: null,
@@ -425,6 +546,22 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		readonly draft: string;
 	} | null>(null);
 	const focusedCardArmAtRef = useRef(0);
+	const terminalBufferRef = useRef(new TerminalOutputBuffer());
+	const terminalChildRef = useRef<{
+		readonly child: TerminalChildProcess;
+		readonly pgid: number;
+		readonly generation: number;
+		readonly root: string;
+	} | null>(null);
+	const terminalGenRef = useRef(0);
+	const terminalFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const terminalPendingBytesRef = useRef(0);
+	const terminalPausedRef = useRef(false);
+	const terminalChipIndexRef = useRef(0);
+	const terminalRecordPathRef = useRef<string | null>(
+		statePath === null ? null : terminalRecordsPath(statePath),
+	);
+	const runYourselfBusyRef = useRef(false);
 	const editorDepsRef = useRef({
 		spawnProcess,
 		processRef,
@@ -588,9 +725,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						.catch(() => undefined);
 					return;
 				}
-				if (entry.kind === "run_yourself") {
-					focusedCardArmAtRef.current = now() + 400;
-				}
+				focusedCardArmAtRef.current = now() + 400;
 				setState((current) => {
 					const nextFragment =
 						current.fragment !== null &&
@@ -1275,6 +1410,626 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[patch],
 	);
 
+	const updateTerminal = useCallback(
+		(partial: Partial<CockpitState["terminal"]>) => {
+			setState((current) => ({
+				...current,
+				terminal: { ...current.terminal, ...partial },
+			}));
+		},
+		[],
+	);
+
+	const clearTerminalRecord = useCallback(() => {
+		const recordPath = terminalRecordPathRef.current;
+		if (recordPath !== null) {
+			writeTerminalRecords(recordPath, []);
+		}
+	}, []);
+
+	const flushTerminalNow = useCallback(() => {
+		if (terminalFlushTimerRef.current !== null) {
+			clearTimeout(terminalFlushTimerRef.current);
+			terminalFlushTimerRef.current = null;
+		}
+		const snapshot = terminalBufferRef.current.snapshot();
+		terminalPendingBytesRef.current = 0;
+		if (terminalPausedRef.current) {
+			terminalPausedRef.current = false;
+			const child = terminalChildRef.current?.child ?? null;
+			child?.stdout?.resume();
+			child?.stderr?.resume();
+		}
+		setState((current) => ({
+			...current,
+			terminal: {
+				...current.terminal,
+				lines: snapshot.lines,
+				omittedBytes: snapshot.omittedBytes,
+			},
+		}));
+	}, []);
+
+	const scheduleTerminalFlush = useCallback(() => {
+		if (terminalFlushTimerRef.current !== null) return;
+		terminalFlushTimerRef.current = setTimeout(() => {
+			terminalFlushTimerRef.current = null;
+			flushTerminalNow();
+		}, 50);
+	}, [flushTerminalNow]);
+
+	const appendTerminalLine = useCallback(
+		(line: string) => {
+			terminalBufferRef.current.appendLine(line);
+			scheduleTerminalFlush();
+		},
+		[scheduleTerminalFlush],
+	);
+
+	const finishTerminalGroup = useCallback(
+		(generation: number) => {
+			if (terminalChildRef.current?.generation !== generation) return;
+			terminalChildRef.current = null;
+			terminalPendingBytesRef.current = 0;
+			terminalPausedRef.current = false;
+			clearTerminalRecord();
+			updateTerminal({ running: false });
+		},
+		[clearTerminalRecord, updateTerminal],
+	);
+
+	const terminateTerminalGroup = useCallback(
+		async (generation: number, pgid: number) => {
+			if (!terminalProcessGroup.alive(pgid)) {
+				finishTerminalGroup(generation);
+				return;
+			}
+			terminalProcessGroup.signal(pgid, "SIGTERM");
+			await sleepImpl(2000);
+			let attempts = 0;
+			while (terminalProcessGroup.alive(pgid) && attempts < 100) {
+				terminalProcessGroup.signal(pgid, "SIGKILL");
+				attempts += 1;
+				await sleepImpl(50);
+			}
+			finishTerminalGroup(generation);
+		},
+		[finishTerminalGroup, sleepImpl, terminalProcessGroup],
+	);
+
+	const killAllTerminalGroups = useCallback(() => {
+		const active = terminalChildRef.current;
+		if (active !== null) {
+			terminalProcessGroup.signal(active.pgid, "SIGTERM");
+			terminalProcessGroup.signal(active.pgid, "SIGKILL");
+			terminalChildRef.current = null;
+		}
+		if (terminalFlushTimerRef.current !== null) {
+			clearTimeout(terminalFlushTimerRef.current);
+			terminalFlushTimerRef.current = null;
+		}
+		clearTerminalRecord();
+	}, [clearTerminalRecord, terminalProcessGroup]);
+
+	const resolveTerminalRoot = useCallback(async (): Promise<
+		| { readonly ok: true; readonly rootPath: string; readonly rootLabel: string }
+		| { readonly ok: false; readonly message: string }
+	> => {
+		const current = stateRef.current;
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		const boardActive = current.centerTab === "board";
+		if (!boardActive && active !== null) {
+			if (active.worktree !== null && active.worktree.state !== "leased") {
+				return {
+					ok: false,
+					message: `worktree indisponível (${active.worktree.state})`,
+				};
+			}
+			try {
+				const response = await client.getSessionRoot(active.id);
+				return { ok: true, rootPath: response.root.path, rootLabel: response.root.label };
+			} catch (error) {
+				const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+				const stateValue =
+					active.worktree !== null && active.worktree.state !== "leased"
+						? active.worktree.state
+						: code === "worktree_lost"
+							? "lost"
+							: code;
+				return { ok: false, message: `worktree indisponível (${stateValue})` };
+			}
+		}
+		const scope: FilesScope =
+			boardActive && current.stored.boardFilter !== null ? "project" : "projects_root";
+		const id = scope === "project" ? (current.stored.boardFilter ?? undefined) : undefined;
+		try {
+			const response = await client.getFiles({
+				scope,
+				...(id === undefined ? {} : { id }),
+				path: "",
+			});
+			return { ok: true, rootPath: response.root.path, rootLabel: response.root.label };
+		} catch (error) {
+			const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+			return { ok: false, message: `worktree indisponível (${code})` };
+		}
+	}, [client]);
+
+	const refreshTerminalRoot = useCallback(() => {
+		void resolveTerminalRoot().then((result) => {
+			setState((current) => {
+				if (!current.terminal.open) return current;
+				if (result.ok) {
+					return {
+						...current,
+						terminal: {
+							...current.terminal,
+							rootPath: result.rootPath,
+							rootLabel: result.rootLabel,
+							unavailable: null,
+						},
+					};
+				}
+				return {
+					...current,
+					terminal: { ...current.terminal, unavailable: result.message },
+				};
+			});
+			return undefined;
+		});
+	}, [resolveTerminalRoot]);
+
+	const toggleTerminal = useCallback(() => {
+		const current = stateRef.current;
+		if (current.terminal.open && current.focus === "terminal") {
+			setState((prev) => ({
+				...prev,
+				terminal: { ...prev.terminal, open: false },
+				focus: "chat",
+				mode: "NORMAL",
+			}));
+			return;
+		}
+		if (current.terminal.open) {
+			setState((prev) => ({
+				...prev,
+				focus: "terminal",
+				mode: "TERM",
+				overlay: { kind: "none" },
+			}));
+			refreshTerminalRoot();
+			return;
+		}
+		const active =
+			current.sessions.find((session) => session.id === current.activeSessionId) ?? null;
+		let rootPath = current.terminal.rootPath ?? current.rootPath;
+		let rootLabel = current.terminal.rootLabel ?? current.rootLabel;
+		let unavailable: string | null = null;
+		if (active !== null && active.worktree !== null) {
+			rootPath = active.worktree.path;
+			rootLabel = active.worktree.label;
+			if (active.worktree.state !== "leased") {
+				unavailable = `worktree indisponível (${active.worktree.state})`;
+			}
+		} else if (active !== null && active.projectId === null) {
+			rootPath = active.cwd;
+		}
+		setState((prev) => ({
+			...prev,
+			terminal: {
+				...prev.terminal,
+				open: true,
+				rootPath,
+				rootLabel,
+				unavailable,
+			},
+			focus: "terminal",
+			mode: "TERM",
+			overlay: { kind: "none" },
+		}));
+		refreshTerminalRoot();
+	}, [refreshTerminalRoot]);
+
+	const submitTerminal = useCallback(async () => {
+		const current = stateRef.current;
+		const line = current.terminal.input;
+		if (line.trim() === "") return;
+		const activeChild = terminalChildRef.current;
+		if (activeChild !== null && terminalProcessGroup.alive(activeChild.pgid)) {
+			updateTerminal({ status: "ocupado" });
+			return;
+		}
+		const editorOpen = current.stored.center.editorPath !== null;
+		const splitOpen = editorOpen && dimensions.width >= 120;
+		const layout = layoutFor(dimensions.width, {
+			left: { mode: current.stored.left.mode, width: current.stored.left.width },
+			right: { mode: current.stored.right.mode, width: current.stored.right.width },
+			center: { tab: current.centerTab },
+			editor: { open: editorOpen, splitOpen },
+			editorSplitOpen: splitOpen,
+			smartZoneCollapsed: current.stored.smartZoneCollapsed,
+		});
+		const inputWidth = Math.max(8, layout.center.width - 4);
+		if (!terminalLineFits(line, inputWidth)) {
+			updateTerminal({ status: "linha longa: revise antes de executar" });
+			return;
+		}
+		const resolved = await resolveTerminalRoot();
+		if (!resolved.ok) {
+			updateTerminal({ status: null, unavailable: resolved.message });
+			return;
+		}
+		const active =
+			stateRef.current.sessions.find(
+				(session) => session.id === stateRef.current.activeSessionId,
+			) ?? null;
+		if (
+			stateRef.current.centerTab !== "board" &&
+			active !== null &&
+			active.worktree !== null &&
+			active.worktree.state !== "leased"
+		) {
+			updateTerminal({
+				status: null,
+				unavailable: `worktree indisponível (${active.worktree.state})`,
+			});
+			return;
+		}
+		const shell =
+			typeof envRef.SHELL === "string" && envRef.SHELL.trim() !== ""
+				? envRef.SHELL
+				: "/bin/sh";
+		const childEnv: Record<string, string | undefined> = {
+			...envRef,
+			TERM: "dumb",
+			PAGER: "cat",
+			GIT_PAGER: "cat",
+		};
+		terminalBufferRef.current.endCommand();
+		terminalBufferRef.current.appendLine(`$ ${line}`);
+		updateTerminal({
+			input: "",
+			status: null,
+			unavailable: null,
+			running: true,
+			leaderExited: false,
+			rootPath: resolved.rootPath,
+			rootLabel: resolved.rootLabel,
+		});
+		flushTerminalNow();
+		let child: TerminalChildProcess;
+		try {
+			child = spawnTerminalProcess(shell, ["-c", line], {
+				cwd: resolved.rootPath,
+				env: childEnv,
+				stdio: ["ignore", "pipe", "pipe"],
+				detached: true,
+			});
+		} catch {
+			appendTerminalLine("exit 1");
+			flushTerminalNow();
+			updateTerminal({ running: false, leaderExited: true });
+			return;
+		}
+		const generation = terminalGenRef.current + 1;
+		terminalGenRef.current = generation;
+		const pid = child.pid;
+		const pgid = pid ?? 0;
+		terminalChildRef.current = { child, pgid, generation, root: resolved.rootPath };
+		terminalPendingBytesRef.current = 0;
+		terminalPausedRef.current = false;
+		const streams: Array<{
+			readonly stream: "stdout" | "stderr";
+			readonly readable: TerminalChildProcess["stdout"];
+		}> = [
+			{ stream: "stdout", readable: child.stdout },
+			{ stream: "stderr", readable: child.stderr },
+		];
+		for (const entry of streams) {
+			const readable = entry.readable;
+			if (readable === null) continue;
+			readable.on("data", (chunk: Uint8Array | string) => {
+				if (terminalChildRef.current?.generation !== generation) return;
+				terminalBufferRef.current.push(entry.stream, chunk);
+				const bytes =
+					typeof chunk === "string" ? new TextEncoder().encode(chunk).length : chunk.byteLength;
+				terminalPendingBytesRef.current += bytes;
+				if (terminalPendingBytesRef.current > 256 * 1024 && !terminalPausedRef.current) {
+					terminalPausedRef.current = true;
+					for (const streamEntry of streams) {
+						streamEntry.readable?.pause();
+					}
+				}
+				scheduleTerminalFlush();
+			});
+		}
+		child.on("exit", (...args: unknown[]) => {
+			if (terminalChildRef.current?.generation !== generation) return;
+			const rawCode = args[0];
+			const rawSignal = args[1];
+			const code =
+				typeof rawCode === "number" ? rawCode : rawSignal === null || rawSignal === undefined ? 1 : 128;
+			appendTerminalLine(`exit ${code}`);
+			flushTerminalNow();
+			updateTerminal({ leaderExited: true });
+		});
+		child.on("error", () => {
+			if (terminalChildRef.current?.generation !== generation) return;
+			appendTerminalLine("exit 1");
+			flushTerminalNow();
+			updateTerminal({ leaderExited: true });
+		});
+		if (pid !== undefined && terminalRecordPathRef.current !== null) {
+			const recordPath = terminalRecordPathRef.current;
+			void Promise.resolve(readProcStarttimeImpl(pid)).then((rawStarttime) => {
+				if (terminalChildRef.current?.generation !== generation) return undefined;
+				const starttime =
+					typeof rawStarttime === "string" && rawStarttime !== "" ? rawStarttime : "0";
+				writeTerminalRecords(recordPath, [
+					{ pgid, pid, starttime, root: resolved.rootPath },
+				]);
+				return undefined;
+			});
+		}
+		void (async () => {
+			const started = now();
+			let timeoutAnnounced = false;
+			while (terminalChildRef.current?.generation === generation) {
+				const alive = pid !== undefined && terminalProcessGroup.alive(pgid);
+				if (!alive) {
+					finishTerminalGroup(generation);
+					return;
+				}
+				const timeoutMs =
+					(stateRef.current.config?.ui.terminalTimeoutSeconds ?? 600) * 1000;
+				if (!timeoutAnnounced && now() - started >= timeoutMs) {
+					timeoutAnnounced = true;
+					appendTerminalLine("tempo esgotado");
+					flushTerminalNow();
+					updateTerminal({ status: "tempo esgotado" });
+					await terminateTerminalGroup(generation, pgid);
+					return;
+				}
+				await sleepImpl(250);
+			}
+		})();
+	}, [
+		appendTerminalLine,
+		dimensions.width,
+		envRef,
+		finishTerminalGroup,
+		flushTerminalNow,
+		now,
+		readProcStarttimeImpl,
+		resolveTerminalRoot,
+		scheduleTerminalFlush,
+		sleepImpl,
+		spawnTerminalProcess,
+		terminalProcessGroup,
+		terminateTerminalGroup,
+		updateTerminal,
+	]);
+
+	const ctrlCTerminal = useCallback(() => {
+		const active = terminalChildRef.current;
+		if (active === null) return;
+		if (!terminalProcessGroup.alive(active.pgid)) {
+			finishTerminalGroup(active.generation);
+			return;
+		}
+		void terminateTerminalGroup(active.generation, active.pgid);
+	}, [finishTerminalGroup, terminalProcessGroup, terminateTerminalGroup]);
+
+	const focusedRunYourselfEntry = useCallback((): Entry | null => {
+		const current = stateRef.current;
+		if (current.focusedCardSeq === null) return null;
+		const entry = current.entries.find((candidate) => candidate.seq === current.focusedCardSeq);
+		if (entry === undefined || entry.kind !== "run_yourself") return null;
+		return entry;
+	}, []);
+
+	const copyFocusedRunYourself = useCallback(async () => {
+		const entry = focusedRunYourselfEntry();
+		if (entry === null || now() < focusedCardArmAtRef.current) return;
+		const payload = (isRecord(entry.payload) ? entry.payload : {}) as Record<string, unknown>;
+		const command = typeof payload.command === "string" ? payload.command : "";
+		if (command === "") return;
+		let copied = false;
+		try {
+			if (clipboardBackend.isOsc52Supported()) {
+				copied = clipboardBackend.copyOsc52(command);
+			}
+			if (!copied) {
+				copied = await clipboardBackend.writeWlCopy(command);
+			}
+		} catch {
+			copied = false;
+		}
+		setStatusMessage(copied ? "copiado" : "cópia indisponível");
+	}, [clipboardBackend, focusedRunYourselfEntry, now, setStatusMessage]);
+
+	const runFocusedRunYourself = useCallback(async () => {
+		const entry = focusedRunYourselfEntry();
+		if (entry === null || now() < focusedCardArmAtRef.current) return;
+		if (runYourselfBusyRef.current) return;
+		const payload = (isRecord(entry.payload) ? entry.payload : {}) as Record<string, unknown>;
+		const command = typeof payload.command === "string" ? payload.command : "";
+		if (command === "") return;
+		const currentState = stateRef.current;
+		const sessionId = currentState.activeSessionId;
+		if (sessionId === null) {
+			setStatusMessage("nenhuma sessão ativa");
+			return;
+		}
+		runYourselfBusyRef.current = true;
+		let suspended = false;
+		let handlersInstalled = false;
+		const noop = (): void => {};
+		try {
+			let rootPath = "";
+			try {
+				const response = await client.getSessionRoot(sessionId);
+				rootPath = response.root.path;
+			} catch (error) {
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+				return;
+			}
+			const escaped = escapeNonAsciiCommand(command);
+			const prompt = `Execute você mesmo\n$ ${escaped}\nExecutar em ${rootPath}? [y/N] > `;
+			processRef.on("SIGINT", noop);
+			processRef.on("SIGQUIT", noop);
+			handlersInstalled = true;
+			await rendererControl.suspend();
+			suspended = true;
+			stdoutRef.write(prompt);
+			let answer = "";
+			try {
+				answer = await readLineImpl(prompt);
+			} catch {
+				answer = "";
+			}
+			if (answer.trim().toLowerCase() !== "y") {
+				return;
+			}
+			if (client.runYourself === undefined) {
+				stdoutRef.write("erro: run_yourself_unavailable\n");
+				setStatusMessage("erro: run_yourself_unavailable");
+				return;
+			}
+			const digest = createHash("sha256").update(command, "utf8").digest("hex");
+			let reserved: { readonly operationId: string; readonly command: string; readonly root: string };
+			try {
+				reserved = await client.runYourself(sessionId, {
+					requestId: requestId("ryr"),
+					seq: entry.seq,
+					commandSha256: digest,
+					root: rootPath,
+				});
+			} catch (error) {
+				const code = error instanceof ApiRequestError ? error.code : errorCodeOf(error);
+				stdoutRef.write(`erro: ${sanitizeDisplay(code)}\n`);
+				setStatusMessage(`erro: ${sanitizeDisplay(code)}`);
+				return;
+			}
+			if (reserved.command !== command || reserved.root !== rootPath) {
+				stdoutRef.write("erro: run_yourself_digest_mismatch\n");
+				setStatusMessage("erro: run_yourself_digest_mismatch");
+				return;
+			}
+			const shell =
+				typeof envRef.SHELL === "string" && envRef.SHELL.trim() !== ""
+					? envRef.SHELL
+					: "/bin/sh";
+			let exitCode = 1;
+			await new Promise<void>((resolveExit) => {
+				let settled = false;
+				const finish = (code: number): void => {
+					if (settled) return;
+					settled = true;
+					exitCode = code;
+					resolveExit();
+				};
+				try {
+					const child = spawnProcess(shell, ["-c", command], {
+						cwd: rootPath,
+						env: envRef,
+						stdio: "inherit",
+					});
+					child.once("close", (code?: unknown) =>
+						finish(typeof code === "number" ? code : 1),
+					);
+					child.once("exit", (code?: unknown) =>
+						finish(typeof code === "number" ? code : 1),
+					);
+					child.once("error", () => finish(1));
+				} catch {
+					finish(1);
+				}
+			});
+			stdoutRef.write(`exit ${exitCode} - Enter para voltar\n`);
+			try {
+				await client.runYourselfResult?.(sessionId, reserved.operationId, { exitCode });
+			} catch {
+				// A failed result settlement must not trap the terminal.
+			}
+			try {
+				await readLineImpl("");
+			} catch {
+				// Ignore a cancelled read.
+			}
+			setStatusMessage(`exit ${exitCode}`);
+		} finally {
+			if (suspended) {
+				try {
+					stdinRef.resume();
+					await sleepImpl(50);
+					stdinRef.pause();
+				} catch {
+					// Ignore stdin restore errors.
+				}
+				try {
+					await rendererControl.resume();
+				} catch {
+					// Resume errors must not trap the terminal.
+				}
+			}
+			if (handlersInstalled) {
+				processRef.off("SIGINT", noop);
+				processRef.off("SIGQUIT", noop);
+			}
+			runYourselfBusyRef.current = false;
+		}
+	}, [
+		client,
+		clipboardBackend,
+		envRef,
+		focusedRunYourselfEntry,
+		now,
+		processRef,
+		readLineImpl,
+		rendererControl,
+		setStatusMessage,
+		sleepImpl,
+		spawnProcess,
+		stdinRef,
+		stdoutRef,
+	]);
+
+	useEffect(() => {
+		const recordPath = terminalRecordPathRef.current;
+		if (recordPath === null) return;
+		let cancelled = false;
+		const sweep = async (): Promise<void> => {
+			const records = readTerminalRecords(recordPath);
+			if (records.length === 0) return;
+			for (const record of records) {
+				if (cancelled) return;
+				const currentStart = await readProcStarttimeImpl(record.pid);
+				if (currentStart !== record.starttime) continue;
+				terminalProcessGroup.signal(record.pgid, "SIGTERM");
+				await sleepImpl(2000);
+				let attempts = 0;
+				while (terminalProcessGroup.alive(record.pgid) && attempts < 100) {
+					terminalProcessGroup.signal(record.pgid, "SIGKILL");
+					attempts += 1;
+					await sleepImpl(50);
+				}
+			}
+			if (!cancelled) writeTerminalRecords(recordPath, []);
+		};
+		void sweep();
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+
+	useEffect(() => {
+		return () => {
+			killAllTerminalGroups();
+		};
+	}, [killAllTerminalGroups]);
+
 	const quit = useCallback(() => {
 		if (quitRef.current) {
 			return;
@@ -1287,8 +2042,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		abortControllerRef.current?.abort();
 		approvalControllerRef.current?.abort();
 		daemonControllerRef.current?.abort();
+		killAllTerminalGroups();
 		onQuit();
-	}, [onQuit]);
+	}, [killAllTerminalGroups, onQuit]);
 
 	const submitDraft = useCallback(async () => {
 		const current = stateRef.current;
@@ -3000,8 +3756,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					openModelPicker();
 					return;
 				case "toggle_terminal":
-					setStatusMessage("terminal da worktree: em breve");
-					patch((current) => ({ ...current, overlay: { kind: "none" } }));
+					toggleTerminal();
 					return;
 				case "handoff":
 					patch((current) => ({ ...current, overlay: { kind: "none" } }));
@@ -3033,6 +3788,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			setStatusMessage,
 			setStored,
 			toggleRightSidebar,
+			toggleTerminal,
 			triggerHandoff,
 		],
 	);
@@ -3074,6 +3830,12 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					return;
 				case "handoff":
 					triggerHandoff();
+					return;
+				case "copy_command":
+					void copyFocusedRunYourself();
+					return;
+				case "run_command":
+					void runFocusedRunYourself();
 					return;
 				case "focus_approvals":
 					focusApprovals();
@@ -3177,7 +3939,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					openModelPicker();
 					return;
 				case "toggle_terminal":
-					setStatusMessage("terminal da worktree: em breve");
+					toggleTerminal();
 					return;
 				case "settle":
 					void toggleSettle();
@@ -3240,6 +4002,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			abortActive,
 			adjustSidebar,
 			closeEditor,
+			copyFocusedRunYourself,
 			cycleBoardFilter,
 			diffOpenEditor,
 			cycleLeftSidebar,
@@ -3257,8 +4020,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			openRightPane,
 			quit,
 			runLeaderAction,
+			runFocusedRunYourself,
 			sendApprovalResolution,
 			steerDraft,
+			toggleTerminal,
 			triggerHandoff,
 			requestDiscardWorktree,
 			requestReleaseDiscardIgnored,
@@ -3776,6 +4541,67 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		if (current.form.kind !== "none") {
 			return;
 		}
+		if (
+			current.mode === "TERM" &&
+			current.focus === "terminal" &&
+			current.terminal.open &&
+			current.overlay.kind === "none" &&
+			current.form.kind === "none" &&
+			current.confirm.kind === "none" &&
+			current.noteField === null
+		) {
+			key.preventDefault();
+			key.stopPropagation();
+			if (key.name === "escape") {
+				setState((prev) => ({ ...prev, mode: "NORMAL", focus: "chat" }));
+				return;
+			}
+			if (key.name === "enter" || key.name === "return") {
+				void submitTerminal();
+				return;
+			}
+			if (key.ctrl === true && key.name === "c") {
+				ctrlCTerminal();
+				return;
+			}
+			if (key.name === "tab") {
+				const chip =
+					TERMINAL_CHIPS[terminalChipIndexRef.current % TERMINAL_CHIPS.length] ?? "";
+				terminalChipIndexRef.current += 1;
+				updateTerminal({ input: chip, status: null });
+				return;
+			}
+			if (key.name === "backspace") {
+				setState((prev) => ({
+					...prev,
+					terminal: {
+						...prev.terminal,
+						input: prev.terminal.input.slice(0, -1),
+						status: null,
+					},
+				}));
+				return;
+			}
+			if (chord !== null) {
+				const globalActions = actionsForKeymap(keymap, "global", chord);
+				if (globalActions.includes("toggle_terminal")) {
+					dispatchAction("toggle_terminal");
+					return;
+				}
+			}
+			const character = keyCharOf(key);
+			if (character !== null) {
+				setState((prev) => ({
+					...prev,
+					terminal: {
+						...prev.terminal,
+						input: `${prev.terminal.input}${character}`.slice(0, 20000),
+						status: null,
+					},
+				}));
+			}
+			return;
+		}
 		if (current.mode === "INSERT") {
 			if (key.name === "escape") {
 				key.preventDefault();
@@ -4090,6 +4916,20 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			const field = current.form.field;
 			const value = field === "name" ? current.form.name : current.form.rootPath;
 			formEditText(field, `${value}${singleLineText(rawText).replaceAll(" ", "")}`);
+			return;
+		}
+		if (
+			current.mode === "TERM" &&
+			current.focus === "terminal" &&
+			current.terminal.open &&
+			current.overlay.kind === "none" &&
+			current.form.kind === "none" &&
+			current.noteField === null
+		) {
+			updateTerminal({
+				input: `${current.terminal.input}${terminalPasteText(rawText)}`.slice(0, 20000),
+				status: null,
+			});
 			return;
 		}
 		if (current.mode !== "INSERT" || current.focus !== "chat" || current.overlay.kind !== "none") {

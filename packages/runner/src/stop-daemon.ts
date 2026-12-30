@@ -1,3 +1,4 @@
+import { HealthResponseSchema, type DiscoveryRecord } from "@aurora/contracts";
 import { readDaemonDiscovery } from "./discovery";
 import type { AuroraPaths } from "./paths";
 
@@ -30,6 +31,24 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
+async function healthMatches(
+	record: DiscoveryRecord,
+	fetchImpl: typeof fetch,
+): Promise<boolean> {
+	try {
+		const response = await fetchImpl(`http://127.0.0.1:${record.port}/api/health`, {
+			signal: AbortSignal.timeout(1000),
+		});
+		if (response.status !== 200) {
+			return false;
+		}
+		const parsed = HealthResponseSchema.safeParse(await response.json());
+		return parsed.success && parsed.data.instanceId === record.instanceId;
+	} catch {
+		return false;
+	}
+}
+
 export async function stopDaemon(options: StopDaemonOptions): Promise<StopDaemonResult> {
 	const fetchImpl = options.fetchImpl ?? fetch;
 	const waitTimeoutMs = options.waitTimeoutMs ?? 15000;
@@ -40,13 +59,25 @@ export async function stopDaemon(options: StopDaemonOptions): Promise<StopDaemon
 		return { status: "not_running" };
 	}
 	if (discovery.status === "invalid") {
-		return { status: "not_running" };
+		return {
+			status: "unreachable",
+			detail: `discovery_invalid: ${discovery.reason}`,
+		};
 	}
 	if (discovery.status === "insecure") {
 		return { status: "unreachable", detail: `discovery_insecure: ${discovery.reason}` };
 	}
 
 	const record = discovery.record;
+	if (!(await healthMatches(record, fetchImpl))) {
+		if (!pidAlive(record.pid)) {
+			return { status: "not_running" };
+		}
+		return {
+			status: "unreachable",
+			detail: "daemon health check failed or instance mismatch",
+		};
+	}
 	let response: Response;
 	try {
 		response = await fetchImpl(`http://127.0.0.1:${record.port}/api/daemon/stop`, {
@@ -59,6 +90,9 @@ export async function stopDaemon(options: StopDaemonOptions): Promise<StopDaemon
 			signal: AbortSignal.timeout(5000),
 		});
 	} catch {
+		if (!pidAlive(record.pid)) {
+			return { status: "not_running" };
+		}
 		return { status: "unreachable", detail: "stop request failed" };
 	}
 

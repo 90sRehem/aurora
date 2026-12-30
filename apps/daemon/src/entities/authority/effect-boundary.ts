@@ -3,13 +3,14 @@ import {
 	createEffectPermit,
 	defaultExecutorIsolation,
 	EffectIndeterminate,
+	registerIssuedPermit,
 	type EffectContext,
 	type EffectPermit,
 	type ExecutorIsolation,
 } from "../../shared/effect-context";
-import { AppError } from "../../shared/errors";
+import { AppError, sanitizeMessage } from "../../shared/errors";
 import { newPrefixedId } from "../../shared/ids";
-import { unitOfWork, type Store, type TxScope } from "../../shared/store";
+import { runInSavepoint, unitOfWork, type Store, type TxScope } from "../../shared/store";
 import {
 	insertAuditRow,
 	listAuditRows,
@@ -50,6 +51,7 @@ export type EffectBoundaryOptions = {
 	readonly checksProbe?: ChecksProbe;
 	readonly mergeAuthority?: MergeAuthority;
 	readonly executorIsolation?: ExecutorIsolation;
+	readonly logger?: (line: string) => void;
 };
 
 export type EffectBoundary = {
@@ -277,23 +279,36 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 	};
 	const executorIsolation: ExecutorIsolation =
 		options.executorIsolation ?? defaultExecutorIsolation();
+	const logger = options.logger;
+	function reportHookError(error: unknown): void {
+		if (logger === undefined) {
+			return;
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		logger(`audit_hook_failed: ${sanitizeMessage(message)}`);
+	}
+	const hookOptions = { onHookError: reportHookError };
 
 	function writeInOwnTransaction(row: AuditInsert): void {
-		unitOfWork(store, (tx) => {
-			withInternalContext(
-				{
-					operationId: row.operationId,
-					action: row.action,
-					origin: row.origin,
-					target: row.target,
-					projectId: null,
-					sessionId: null,
-				},
-				(context) => {
-					insertAuditRow(context, tx, row);
-				},
-			);
-		});
+		unitOfWork(
+			store,
+			(tx) => {
+				withInternalContext(
+					{
+						operationId: row.operationId,
+						action: row.action,
+						origin: row.origin,
+						target: row.target,
+						projectId: null,
+						sessionId: null,
+					},
+					(context) => {
+						insertAuditRow(context, tx, row);
+					},
+				);
+			},
+			hookOptions,
+		);
 	}
 
 	function buildRefusedRow(
@@ -321,7 +336,11 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		input: EffectInput,
 		op: OperationDefinition | null,
 		refusal: BoundaryRefusal,
+		outerTx?: TxScope,
 	): never {
+		if (outerTx !== undefined) {
+			refuseInScope(outerTx, operationName, input, op, refusal);
+		}
 		writeInOwnTransaction(buildRefusedRow(operationName, input, op, refusal));
 		throw refusal.toAppError();
 	}
@@ -334,9 +353,20 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		refusal: BoundaryRefusal,
 	): never {
 		const row = buildRefusedRow(operationName, input, op, refusal);
-		scope.afterRollback(() => {
-			writeInOwnTransaction(row);
-		});
+		let written = false;
+		const write = (): void => {
+			if (written) {
+				return;
+			}
+			written = true;
+			try {
+				writeInOwnTransaction(row);
+			} catch (error) {
+				reportHookError(error);
+			}
+		};
+		scope.afterRollback(write);
+		scope.afterCommit(write);
 		throw refusal.toAppError();
 	}
 
@@ -357,6 +387,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					"The operation is not in the operation catalog.",
 					400,
 				),
+				outerTx,
 			);
 		}
 		const definition: OperationDefinition = op;
@@ -370,6 +401,20 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					"The effect origin is not allowed for this operation.",
 					403,
 				),
+				outerTx,
+			);
+		}
+		if (definition.mode !== "db") {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"operation_mode_mismatch",
+					"The operation is not a database effect operation.",
+					400,
+				),
+				outerTx,
 			);
 		}
 
@@ -407,7 +452,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 			}
 
 			let failure: unknown = null;
-			scope.afterRollback(() => {
+			const writeFailedRow = (): void => {
 				writeInOwnTransaction({
 					operationId,
 					origin: input.origin,
@@ -419,7 +464,25 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					createdAt,
 					settledAt: now().toISOString(),
 				});
+			};
+			scope.afterRollback(() => {
+				try {
+					writeFailedRow();
+				} catch (error) {
+					reportHookError(error);
+				}
 			});
+			if (outerTx !== undefined) {
+				outerTx.afterCommit(() => {
+					if (failure !== null) {
+						try {
+							writeFailedRow();
+						} catch (error) {
+							reportHookError(error);
+						}
+					}
+				});
+			}
 
 			try {
 				insertAuditRow(contextState.context, scope, {
@@ -450,7 +513,10 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		};
 
 		try {
-			return outerTx !== undefined ? execute(outerTx) : unitOfWork(store, execute);
+			if (outerTx !== undefined) {
+				return runInSavepoint(store, () => execute(outerTx));
+			}
+			return unitOfWork(store, execute, hookOptions);
 		} finally {
 			contextState.close();
 		}
@@ -484,6 +550,18 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					"origin_not_allowed",
 					"The effect origin is not allowed for this operation.",
 					403,
+				),
+			);
+		}
+		if (definition.mode !== "external") {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"operation_mode_mismatch",
+					"The operation is not an external effect operation.",
+					400,
 				),
 			);
 		}
@@ -523,66 +601,70 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		});
 
 		try {
-			unitOfWork(store, (scope) => {
-				try {
-					if (definition.action === "pr.merge") {
-						const approval = mergeAuthority.resolve(target);
-						if (approval === null) {
-							throw new BoundaryRefusal(
-								"merge_unauthorized",
-								"No live operator approval authorizes this merge.",
-								403,
-							);
+			unitOfWork(
+				store,
+				(scope) => {
+					try {
+						if (definition.action === "pr.merge") {
+							const approval = mergeAuthority.resolve(target);
+							if (approval === null) {
+								throw new BoundaryRefusal(
+									"merge_unauthorized",
+									"No live operator approval authorizes this merge.",
+									403,
+								);
+							}
+							if (approval.target !== target) {
+								throw new BoundaryRefusal(
+									"merge_target_mismatch",
+									"The merge approval belongs to another pull request.",
+									403,
+								);
+							}
+							const expiry = Date.parse(approval.expiresAt);
+							if (!Number.isFinite(expiry) || expiry <= now().getTime()) {
+								throw new BoundaryRefusal(
+									"merge_authorization_expired",
+									"The merge approval has expired.",
+									403,
+								);
+							}
+							if (headSha !== approval.approvedHeadSha) {
+								throw new BoundaryRefusal(
+									"head_mismatch",
+									"The pull request head does not match the approved head.",
+									409,
+								);
+							}
 						}
-						if (approval.target !== target) {
-							throw new BoundaryRefusal(
-								"merge_target_mismatch",
-								"The merge approval belongs to another pull request.",
-								403,
-							);
+						const grant = matchAndSpendGrant(
+							scope,
+							contextState.context,
+							definition,
+							input,
+							target,
+							createdAt,
+						);
+						insertAuditRow(contextState.context, scope, {
+							operationId,
+							origin: input.origin,
+							action: definition.action,
+							target,
+							grantId: grant?.id ?? null,
+							outcome: "reserved",
+							reason: null,
+							createdAt,
+							settledAt: null,
+						});
+					} catch (error) {
+						if (error instanceof BoundaryRefusal) {
+							refuseInScope(scope, operationName, input, definition, error);
 						}
-						const expiry = Date.parse(approval.expiresAt);
-						if (!Number.isFinite(expiry) || expiry <= now().getTime()) {
-							throw new BoundaryRefusal(
-								"merge_authorization_expired",
-								"The merge approval has expired.",
-								403,
-							);
-						}
-						if (headSha !== approval.approvedHeadSha) {
-							throw new BoundaryRefusal(
-								"head_mismatch",
-								"The pull request head does not match the approved head.",
-								409,
-							);
-						}
+						throw error;
 					}
-					const grant = matchAndSpendGrant(
-						scope,
-						contextState.context,
-						definition,
-						input,
-						target,
-						createdAt,
-					);
-					insertAuditRow(contextState.context, scope, {
-						operationId,
-						origin: input.origin,
-						action: definition.action,
-						target,
-						grantId: grant?.id ?? null,
-						outcome: "reserved",
-						reason: null,
-						createdAt,
-						settledAt: null,
-					});
-				} catch (error) {
-					if (error instanceof BoundaryRefusal) {
-						refuseInScope(scope, operationName, input, definition, error);
-					}
-					throw error;
-				}
-			});
+				},
+				hookOptions,
+			);
 		} finally {
 			contextState.close();
 		}
@@ -599,6 +681,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 				definition.action === "pr.merge" && headSha !== "" ? headSha : undefined,
 			isolation: definition.capability === "shell" ? executorIsolation : undefined,
 		});
+		registerIssuedPermit(permitState.permit);
 
 		let result!: T;
 		let failure: unknown = null;
@@ -631,16 +714,20 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 				sessionId,
 			});
 			try {
-				unitOfWork(store, (tx) => {
-					updateAuditRow(
-						settleState.context,
-						tx,
-						operationId,
-						outcome,
-						reason,
-						now().toISOString(),
-					);
-				});
+				unitOfWork(
+					store,
+					(tx) => {
+						updateAuditRow(
+							settleState.context,
+							tx,
+							operationId,
+							outcome,
+							reason,
+							now().toISOString(),
+						);
+					},
+					hookOptions,
+				);
 			} finally {
 				settleState.close();
 			}

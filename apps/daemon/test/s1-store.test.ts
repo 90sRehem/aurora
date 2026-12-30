@@ -2,17 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { resolveAuroraPaths } from "@aurora/runner";
+import { ensureProfileDir } from "../src/app/discovery";
 import {
 	closeStore,
 	openStore,
@@ -97,6 +100,16 @@ describe("AuroraPaths", () => {
 		symlinkSync(realData, linkData);
 		const paths = resolveAuroraPaths({ HOME: join(root, "home"), AURORA_DATA_DIR: linkData });
 		expect(paths.profileDir).toBe(realpathSync(realData));
+	});
+});
+
+describe("profile directory permissions", () => {
+	test("creates and enforces mode 0700 on dataDir", () => {
+		const dataDir = join(testRoot(), "private-profile");
+		mkdirSync(dataDir, { recursive: true });
+		chmodSync(dataDir, 0o755);
+		const profileDir = ensureProfileDir(dataDir);
+		expect(statSync(profileDir).mode & 0o777).toBe(0o700);
 	});
 });
 

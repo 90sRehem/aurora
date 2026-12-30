@@ -234,6 +234,126 @@ describe("daemon CLI lifecycle", () => {
 		}
 	});
 
+	test("a pre-seeded error line in daemon.log does not hide the new port_in_use failure", async () => {
+		const port = await fetchFreePort();
+		const foreignServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port,
+			fetch: () => Response.json({ status: "ok" }),
+		});
+		const env = cliEnv({
+			AURORA_PORT: String(port),
+			AURORA_DATA_DIR: join(testRoot(), "seeded-log-data"),
+			AURORA_STATE_DIR: join(testRoot(), "seeded-log-state"),
+		});
+		const paths = resolveAuroraPaths(env);
+		mkdirSync(paths.stateDir, { recursive: true });
+		writeFileSync(
+			join(paths.stateDir, "daemon.log"),
+			"error lock_held: another daemon holds the profile lock\n",
+			{ mode: 0o600 },
+		);
+		try {
+			const result = await runCli(["daemon", "start"], { env, timeoutMs: 15000 });
+			expect(result.code).toBe(1);
+			expect(result.stderr).toContain("port_in_use");
+			expect(result.stderr).not.toContain("lock_held");
+		} finally {
+			foreignServer.stop(true);
+		}
+	});
+
+	test("a stale daemon.json with a dead pid stops as not running", async () => {
+		const port = await fetchFreePort();
+		const env = cliEnv({
+			AURORA_DATA_DIR: join(testRoot(), "stale-stop-data"),
+			AURORA_STATE_DIR: join(testRoot(), "stale-stop-state"),
+		});
+		const paths = resolveAuroraPaths(env);
+		mkdirSync(paths.dataDir, { recursive: true });
+		const profileDir = realpathSync(paths.dataDir);
+		writeFileSync(
+			join(profileDir, "daemon.json"),
+			JSON.stringify({
+				instanceId: "stale-dead",
+				pid: 999999,
+				port,
+				protocolVersion: 1,
+				token: "stale-token",
+				startedAt: new Date().toISOString(),
+			}),
+			{ mode: 0o600 },
+		);
+		const result = await runCli(["daemon", "stop"], { env, timeoutMs: 10000 });
+		expect(result.code).toBe(0);
+		expect(result.stdout.trim()).toBe("not running");
+	});
+
+	test("stop refuses to send the bearer to a foreign listener with a different instanceId", async () => {
+		const port = await fetchFreePort();
+		let stopRequests = 0;
+		const foreignServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port,
+			fetch: (request) => {
+				if (request.method === "POST") {
+					stopRequests += 1;
+					return Response.json({ stopping: true, activeRuns: 0 });
+				}
+				return Response.json({
+					status: "ok",
+					protocolVersion: 1,
+					instanceId: "foreign-instance",
+					pid: process.pid,
+					uptimeMs: 1,
+					activeSessions: 0,
+					pendingApprovals: 0,
+				});
+			},
+		});
+		const env = cliEnv({
+			AURORA_DATA_DIR: join(testRoot(), "foreign-stop-data"),
+			AURORA_STATE_DIR: join(testRoot(), "foreign-stop-state"),
+		});
+		const paths = resolveAuroraPaths(env);
+		mkdirSync(paths.dataDir, { recursive: true });
+		const profileDir = realpathSync(paths.dataDir);
+		writeFileSync(
+			join(profileDir, "daemon.json"),
+			JSON.stringify({
+				instanceId: "expected-instance",
+				pid: process.pid,
+				port,
+				protocolVersion: 1,
+				token: "expected-token",
+				startedAt: new Date().toISOString(),
+			}),
+			{ mode: 0o600 },
+		);
+		try {
+			const result = await runCli(["daemon", "stop"], { env, timeoutMs: 10000 });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain("unreachable");
+			expect(stopRequests).toBe(0);
+		} finally {
+			foreignServer.stop(true);
+		}
+	});
+
+	test("stop reports an invalid discovery record as an error", async () => {
+		const env = cliEnv({
+			AURORA_DATA_DIR: join(testRoot(), "invalid-stop-data"),
+			AURORA_STATE_DIR: join(testRoot(), "invalid-stop-state"),
+		});
+		const paths = resolveAuroraPaths(env);
+		mkdirSync(paths.dataDir, { recursive: true });
+		const profileDir = realpathSync(paths.dataDir);
+		writeFileSync(join(profileDir, "daemon.json"), "{not json", { mode: 0o600 });
+		const result = await runCli(["daemon", "stop"], { env, timeoutMs: 10000 });
+		expect(result.code).toBe(2);
+		expect(result.stderr).toContain("discovery_invalid");
+	});
+
 	test("a foreign listener on the port makes serve exit port_in_use and leaves foreign discovery alone", async () => {
 		const port = await fetchFreePort();
 		const foreignServer = Bun.serve({

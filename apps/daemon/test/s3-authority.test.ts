@@ -15,6 +15,7 @@ import { startDaemon } from "../src/app/daemon-lifecycle";
 import {
 	createAuthority,
 	EffectIndeterminate,
+	lookupOperation,
 	type Authority,
 	type ChecksProbe,
 	type MergeAuthority,
@@ -28,7 +29,12 @@ import {
 	createWorkspaceFs,
 	type ForgeMergePort,
 } from "../src/shared/adapters";
-import { assertEffectPermitOpen, type ExecutorIsolation, type EffectPermit } from "../src/shared/effect-context";
+import {
+	assertEffectPermitOpen,
+	createEffectPermit,
+	type ExecutorIsolation,
+	type EffectPermit,
+} from "../src/shared/effect-context";
 import { sanitizedGitEnv } from "../src/shared/git";
 import { openStore, runMigrations, unitOfWork, type Store } from "../src/shared/store";
 import { daemonRoot, testRoot, waitFor } from "./support";
@@ -186,27 +192,28 @@ describe("grant matching and spending", () => {
 			});
 			let shellCalled = false;
 			let shellError: unknown;
+			const shellInput = {
+				origin: "session" as const,
+				projectId: world.projectIds.a,
+				sessionId: "ses_1",
+				target: "shell",
+				argv: ["true"],
+			};
 			try {
-				await world.authority.runExternal(
-					"shell.exec",
-					{
-						origin: "session",
-						projectId: world.projectIds.a,
-						sessionId: "ses_1",
-						target: "shell",
-					},
-					async () => {
-						shellCalled = true;
-						return "x";
-					},
-				);
+				await world.authority.runExternal("shell.exec", shellInput, async () => {
+					shellCalled = true;
+					return "x";
+				});
 			} catch (caught) {
 				shellError = caught;
 			}
 			expect(shellCalled).toBe(false);
 			expect(shellError).toMatchObject({
 				code: "missing_grant",
-				details: { requiredScope: "shell", target: "shell" },
+				details: {
+					requiredScope: "shell",
+					target: lookupOperation("shell.exec")?.deriveTarget(shellInput),
+				},
 			});
 
 			let otherProjectCalled = false;
@@ -489,6 +496,83 @@ describe("grant matching and spending", () => {
 			world.dispose();
 		}
 	});
+
+	test("run refuses external operations and runExternal refuses database operations without spending a grant", async () => {
+		const world = createWorld();
+		try {
+			const grant = world.grantService.create({
+				requestId: "req-mode-grant-1",
+				scope: "once",
+				capability: "merge",
+				projectId: world.projectIds.a,
+			});
+			let runCalled = false;
+			expect(() =>
+				world.authority.run(
+					"pr.merge",
+					{
+						origin: "session",
+						projectId: world.projectIds.a,
+						sessionId: "ses_1",
+						target: "forge:github.com/o/r#1",
+						headSha: "abc",
+					},
+					() => {
+						runCalled = true;
+						return true;
+					},
+				),
+			).toThrow();
+			expect(runCalled).toBe(false);
+			expect(grantRow(world.store, grant.id)?.spent_at).toBeNull();
+			const refusedRun = effectsFor(world.authority, "pr.merge").find(
+				(row) => row.outcome === "refused",
+			);
+			expect(refusedRun?.reason).toBe("operation_mode_mismatch");
+
+			let externalCalled = false;
+			await expect(
+				world.authority.runExternal(
+					"project.register",
+					{ origin: "operator", projectId: "prj_1" },
+					async () => {
+						externalCalled = true;
+						return true;
+					},
+				),
+			).rejects.toMatchObject({ code: "operation_mode_mismatch", httpStatus: 400 });
+			expect(externalCalled).toBe(false);
+			const refusedExternal = effectsFor(world.authority, "project.register").find(
+				(row) => row.outcome === "refused",
+			);
+			expect(refusedExternal?.reason).toBe("operation_mode_mismatch");
+		} finally {
+			world.dispose();
+		}
+	});
+
+	test("a permit minted outside the authority boundary is refused at runtime", () => {
+		const forged = createEffectPermit({
+			operationId: "op_forged",
+			action: "repo.write",
+			capability: "edit",
+			canonicalTarget: "workspace:prj_1:file.txt",
+			origin: "session",
+			projectId: "prj_1",
+			sessionId: "ses_1",
+		});
+		try {
+			let caught: unknown;
+			try {
+				assertEffectPermitOpen(forged.permit);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toMatchObject({ code: "permit_invalid", httpStatus: 403 });
+		} finally {
+			forged.close();
+		}
+	});
 });
 
 describe("external settlement and recovery", () => {
@@ -669,8 +753,12 @@ async function deferredOkCall(): Promise<string> {
 
 function workspaceWorld() {
 	const world = createWorld();
+	return { world, resolveProject: projectResolverFor(world) };
+}
+
+function projectResolverFor(world: World) {
 	const repository = createProjectRepository();
-	const resolveProject = (projectId: string | null) => {
+	return (projectId: string | null) => {
 		if (projectId === null) {
 			return null;
 		}
@@ -679,7 +767,6 @@ function workspaceWorld() {
 			? null
 			: { rootPath: row.rootPath, rootIdentity: row.rootIdentity };
 	};
-	return { world, resolveProject };
 }
 
 describe("workspace filesystem adapter", () => {
@@ -895,7 +982,7 @@ describe("workspace filesystem adapter", () => {
 
 describe("shell isolation seam", () => {
 	test("default isolation is none with verify false and the shell adapter spawns through it", async () => {
-		const world = createWorld();
+		const { world, resolveProject } = workspaceWorld();
 		try {
 			world.grantService.create({
 				requestId: "req-shell-default1",
@@ -903,7 +990,7 @@ describe("shell isolation seam", () => {
 				capability: "shell",
 				projectId: world.projectIds.a,
 			});
-			const shell = createShellAdapter();
+			const shell = createShellAdapter({ resolveProject });
 			const result = await world.authority.runExternal(
 				"shell.exec",
 				{
@@ -911,6 +998,7 @@ describe("shell isolation seam", () => {
 					projectId: world.projectIds.a,
 					sessionId: "ses_1",
 					target: "shell",
+					argv: ["true"],
 				},
 				async (permit) => {
 					const verified = await permit.isolation.verify();
@@ -919,6 +1007,53 @@ describe("shell isolation seam", () => {
 				},
 			);
 			expect(result).toEqual({ kind: "none", verified: false, exitCode: 0 });
+		} finally {
+			world.dispose();
+		}
+	});
+
+	test("the shell adapter binds argv and the project root cwd to the permit", async () => {
+		const { world, resolveProject } = workspaceWorld();
+		try {
+			world.grantService.create({
+				requestId: "req-shell-bound-0001",
+				scope: "always",
+				capability: "shell",
+				projectId: world.projectIds.a,
+			});
+			const repoA = (
+				world.store.sqlite
+					.query("SELECT root_path FROM project WHERE id = ?;")
+					.get(world.projectIds.a) as { root_path: string }
+			).root_path;
+			const shell = createShellAdapter({ resolveProject });
+			const argv = ["pwd"];
+			const input = {
+				origin: "session" as const,
+				projectId: world.projectIds.a,
+				sessionId: "ses_1",
+				target: "ignored",
+				argv,
+			};
+			const ran = await world.authority.runExternal("shell.exec", input, async (permit) =>
+				shell.run(permit, argv),
+			);
+			expect(ran.exitCode).toBe(0);
+			expect(ran.stdout.trim()).toBe(repoA);
+
+			const marker = join(testRoot(), "shell-argv-mismatch-marker");
+			world.grantService.create({
+				requestId: "req-shell-bound-0002",
+				scope: "always",
+				capability: "shell",
+				projectId: world.projectIds.a,
+			});
+			await expect(
+				world.authority.runExternal("shell.exec", input, async (permit) =>
+					shell.run(permit, ["touch", marker]),
+				),
+			).rejects.toMatchObject({ code: "permit_mismatch" });
+			expect(existsSync(marker)).toBe(false);
 		} finally {
 			world.dispose();
 		}
@@ -944,12 +1079,13 @@ describe("shell isolation seam", () => {
 				capability: "shell",
 				projectId: world.projectIds.a,
 			});
-			const shell = createShellAdapter();
+			const shell = createShellAdapter({ resolveProject: projectResolverFor(world) });
 			const input = {
 				origin: "session" as const,
 				projectId: world.projectIds.a,
 				sessionId: "ses_1",
 				target: "shell",
+				argv: ["echo", "hi"],
 			};
 			const kind = await world.authority.runExternal("shell.exec", input, async (permit) => {
 				shell.run(permit, ["echo", "hi"]);

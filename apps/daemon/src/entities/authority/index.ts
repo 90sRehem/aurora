@@ -120,6 +120,7 @@ export type AuthorityOptions = {
 	readonly checksProbe?: ChecksProbe;
 	readonly mergeAuthority?: MergeAuthority;
 	readonly executorIsolation?: ExecutorIsolation;
+	readonly logger?: (line: string) => void;
 };
 
 export function createAuthority(options: AuthorityOptions): Authority {
@@ -132,6 +133,7 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		checksProbe: options.checksProbe,
 		mergeAuthority: options.mergeAuthority,
 		executorIsolation: options.executorIsolation,
+		logger: options.logger,
 	});
 
 	function endSession(sessionId: string): number {

@@ -30,24 +30,31 @@ export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
 }
 
 export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
-	const authority = createAuthority({ store: context.store, now: context.now });
+	const authority = createAuthority({
+		store: context.store,
+		now: context.now,
+		logger: context.logger,
+	});
 	const projectRepository = createProjectRepository();
 	const projectService = createRegisterProject({
 		store: context.store,
 		authority,
 		now: context.now,
+		logger: context.logger,
 	});
 	const grantService = createGrantAuthority({
 		store: context.store,
 		projectRepository,
 		authority,
 		now: context.now,
+		logger: context.logger,
 	});
 	const configService = createConfigService({
 		paths: context.paths,
 		now: context.now,
 		store: context.store,
 		authority,
+		logger: context.logger,
 	});
 	configService.loadInitial();
 	configService.startWatching();

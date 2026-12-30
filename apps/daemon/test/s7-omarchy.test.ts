@@ -164,6 +164,24 @@ describe("Omarchy live palette", () => {
 		}
 	});
 
+	test("a 0-byte config.toml still follows Omarchy swaps", async () => {
+		const paths = labeledPaths("empty-config-swap");
+		writeConfig(paths, "");
+		writeOmarchyDirect(paths, manifestFor("#112233"));
+		await withDaemonAt(paths, async (daemon) => {
+			const initial = await getTheme(daemon);
+			expect(initial.activeTheme).toBe("omarchy");
+			expect(initial.palette.bg).toBe("#112233");
+			swapOmarchy(paths, manifestFor("#223344"));
+			await waitFor(
+				async () => (await getTheme(daemon)).palette.bg === "#223344",
+				1000,
+				10,
+			);
+			expect((await getTheme(daemon)).activeTheme).toBe("omarchy");
+		});
+	});
+
 	test("missing and invalid files keep the last valid palette; explicit reports and implicit stays quiet", async () => {
 		for (const mode of ["explicit", "implicit"] as const) {
 			const paths = labeledPaths(`invalid-${mode}`);

@@ -9,7 +9,7 @@ import {
 	type NewProject,
 	type ProjectRepository,
 } from "../../entities/project";
-import { AppError } from "../../shared/errors";
+import { AppError, sanitizeMessage } from "../../shared/errors";
 import { isValidBranchName, validateGitRoot } from "../../shared/git";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
 import { newPrefixedId } from "../../shared/ids";
@@ -29,6 +29,7 @@ export type RegisterProjectServiceDeps = {
 	readonly repository: ProjectRepository;
 	readonly authority: Authority;
 	readonly now?: () => Date;
+	readonly logger?: (line: string) => void;
 };
 
 type FieldIssue = { readonly path: string; readonly message: string };
@@ -94,6 +95,15 @@ export function createRegisterProjectService(
 	deps: RegisterProjectServiceDeps,
 ): RegisterProjectService {
 	const now = deps.now ?? (() => new Date());
+	const hookOptions =
+		deps.logger === undefined
+			? undefined
+			: {
+					onHookError(error: unknown): void {
+						const message = error instanceof Error ? error.message : String(error);
+						deps.logger?.(`audit_hook_failed: ${sanitizeMessage(message)}`);
+					},
+				};
 
 	function register(
 		input: CreateProjectRequest,
@@ -133,17 +143,20 @@ export function createRegisterProjectService(
 			createdAt: now().toISOString(),
 		};
 
-		const created = unitOfWork(deps.store, (tx) =>
-			deps.authority.run(
-				"project.register",
-				{ origin: "operator", projectId: record.id },
-				(ctx, ctxTx) => {
-					deps.repository.insert(ctx, ctxTx, record);
-					options.afterInsert?.();
-					return record;
-				},
-				tx,
-			),
+		const created = unitOfWork(
+			deps.store,
+			(tx) =>
+				deps.authority.run(
+					"project.register",
+					{ origin: "operator", projectId: record.id },
+					(ctx, ctxTx) => {
+						deps.repository.insert(ctx, ctxTx, record);
+						options.afterInsert?.();
+						return record;
+					},
+					tx,
+				),
+			hookOptions,
 		);
 		return toDto(created);
 	}
@@ -168,12 +181,14 @@ export function createRegisterProject(deps: {
 	readonly store: Store;
 	readonly authority: Authority;
 	readonly now?: () => Date;
+	readonly logger?: (line: string) => void;
 }): RegisterProjectService {
 	return createRegisterProjectService({
 		store: deps.store,
 		repository: createProjectRepository(),
 		authority: deps.authority,
 		now: deps.now,
+		logger: deps.logger,
 	});
 }
 

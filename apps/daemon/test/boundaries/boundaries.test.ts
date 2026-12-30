@@ -248,6 +248,47 @@ describe("effect boundary source checks", () => {
 		).toBe(true);
 	});
 
+	test("fails openSync write flags without flagging read-only opens", () => {
+		const violations = checkFixture("open-sync-write");
+		const openWrite = violations.filter(
+			(violation) =>
+				violation.file === "features/x/open-write.ts" && violation.rule === "raw-mutator",
+		);
+		expect(openWrite.length).toBe(2);
+		expect(openWrite.every((violation) => violation.detail.includes("openSync"))).toBe(true);
+	});
+
+	test("fails an aliased writeFileSync import", () => {
+		const violations = checkFixture("aliased-fs-write");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/fs-alias.ts" &&
+					violation.rule === "raw-mutator",
+			),
+		).toBe(true);
+	});
+
+	test("fails Bun.spawnSync outside adapter and infra paths", () => {
+		const violations = checkFixture("bun-spawn");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/spawn.ts" && violation.rule === "raw-mutator",
+			),
+		).toBe(true);
+	});
+
+	test("fails an aliased createEffectPermit import outside entities/authority", () => {
+		const violations = checkFixture("aliased-permit-mint");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "features/x/forge.ts" && violation.rule === "permit-mint",
+			),
+		).toBe(true);
+	});
+
 	test("passes a raw fs mutator inside an infra path", () => {
 		expect(checkFixture("raw-fs-allowed")).toEqual([]);
 	});
@@ -259,5 +300,9 @@ describe("effect boundary source checks", () => {
 		expect(checkFixture("permit-forgery").length).toBeGreaterThan(0);
 		expect(checkFixture("unrecorded-write").length).toBeGreaterThan(0);
 		expect(checkFixture("raw-fs-write").length).toBeGreaterThan(0);
+		expect(checkFixture("open-sync-write").length).toBeGreaterThan(0);
+		expect(checkFixture("aliased-fs-write").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-spawn").length).toBeGreaterThan(0);
+		expect(checkFixture("aliased-permit-mint").length).toBeGreaterThan(0);
 	});
 });

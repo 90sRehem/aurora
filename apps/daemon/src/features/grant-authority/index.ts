@@ -6,7 +6,7 @@ import {
 } from "@aurora/contracts";
 import type { AuthGrant, Authority } from "../../entities/authority";
 import type { ProjectRepository } from "../../entities/project";
-import { AppError } from "../../shared/errors";
+import { AppError, sanitizeMessage } from "../../shared/errors";
 import { newPrefixedId } from "../../shared/ids";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
 import { unitOfWork, type Store } from "../../shared/store";
@@ -16,6 +16,7 @@ export type GrantAuthorityDeps = {
 	readonly projectRepository: ProjectRepository;
 	readonly authority: Authority;
 	readonly now?: () => Date;
+	readonly logger?: (line: string) => void;
 };
 
 export type GrantAuthorityService = {
@@ -49,6 +50,15 @@ function toDto(grant: AuthGrant): GrantDto {
 export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthorityService {
 	const now = deps.now ?? (() => new Date());
 	const { store, authority, projectRepository } = deps;
+	const hookOptions =
+		deps.logger === undefined
+			? undefined
+			: {
+					onHookError(error: unknown): void {
+						const message = error instanceof Error ? error.message : String(error);
+						deps.logger?.(`audit_hook_failed: ${sanitizeMessage(message)}`);
+					},
+				};
 
 	function create(input: CreateGrantRequest): GrantDto {
 		if (input.scope === "session") {
@@ -96,48 +106,51 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 
 		const createdAt = now().toISOString();
 		const sessionId = input.sessionId ?? null;
-		const grant = unitOfWork(store, (tx) =>
-			authority.run(
-				"grant.create",
-				{ origin: "operator", projectId: input.projectId },
-				(ctx, ctxTx) => {
-					if (input.scope === "always") {
-						const existing = authority.grants.findLiveAlways(ctxTx, {
+		const grant = unitOfWork(
+			store,
+			(tx) =>
+				authority.run(
+					"grant.create",
+					{ origin: "operator", projectId: input.projectId },
+					(ctx, ctxTx) => {
+						if (input.scope === "always") {
+							const existing = authority.grants.findLiveAlways(ctxTx, {
+								capability: input.capability,
+								projectId: input.projectId,
+								sessionId,
+							});
+							if (existing !== null) {
+								authority.grants.insertRequest(ctx, ctxTx, {
+									requestId: input.requestId,
+									requestHash: hash,
+									grantId: existing.id,
+									createdAt,
+								});
+								return existing;
+							}
+						}
+						const created: AuthGrant = {
+							id: newPrefixedId("grt"),
+							scope: input.scope,
 							capability: input.capability,
 							projectId: input.projectId,
 							sessionId,
+							spentAt: null,
+							revokedAt: null,
+							createdAt,
+						};
+						authority.grants.insert(ctx, ctxTx, created);
+						authority.grants.insertRequest(ctx, ctxTx, {
+							requestId: input.requestId,
+							requestHash: hash,
+							grantId: created.id,
+							createdAt,
 						});
-						if (existing !== null) {
-							authority.grants.insertRequest(ctx, ctxTx, {
-								requestId: input.requestId,
-								requestHash: hash,
-								grantId: existing.id,
-								createdAt,
-							});
-							return existing;
-						}
-					}
-					const created: AuthGrant = {
-						id: newPrefixedId("grt"),
-						scope: input.scope,
-						capability: input.capability,
-						projectId: input.projectId,
-						sessionId,
-						spentAt: null,
-						revokedAt: null,
-						createdAt,
-					};
-					authority.grants.insert(ctx, ctxTx, created);
-					authority.grants.insertRequest(ctx, ctxTx, {
-						requestId: input.requestId,
-						requestHash: hash,
-						grantId: created.id,
-						createdAt,
-					});
-					return created;
-				},
-				tx,
-			),
+						return created;
+					},
+					tx,
+				),
+			hookOptions,
 		);
 		return toDto(grant);
 	}
@@ -151,16 +164,20 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 			return { revoked: true };
 		}
 		const revokedAt = now().toISOString();
-		unitOfWork(store, (tx) => {
-			authority.run(
-				"grant.revoke",
-				{ origin: "operator", grantId: id },
-				(ctx, ctxTx) => {
-					authority.grants.revokeLive(ctx, ctxTx, id, revokedAt);
-				},
-				tx,
-			);
-		});
+		unitOfWork(
+			store,
+			(tx) => {
+				authority.run(
+					"grant.revoke",
+					{ origin: "operator", grantId: id },
+					(ctx, ctxTx) => {
+						authority.grants.revokeLive(ctx, ctxTx, id, revokedAt);
+					},
+					tx,
+				);
+			},
+			hookOptions,
+		);
 		return { revoked: true };
 	}
 

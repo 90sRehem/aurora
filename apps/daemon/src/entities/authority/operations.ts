@@ -1,4 +1,5 @@
 import {
+	shellTarget,
 	workspaceTarget,
 	type EffectCapability,
 	type EffectOrigin,
@@ -17,6 +18,7 @@ export type EffectInput = {
 	readonly headSha?: string;
 	readonly path?: string;
 	readonly content?: string;
+	readonly argv?: readonly string[];
 	readonly [key: string]: unknown;
 };
 
@@ -31,6 +33,13 @@ export type OperationDefinition = {
 function repoTarget(input: EffectInput): string {
 	const relPath = input.path ?? input.target ?? "";
 	return workspaceTarget(input.projectId ?? null, relPath);
+}
+
+function shellArgv(input: EffectInput): readonly string[] {
+	if (!Array.isArray(input.argv)) {
+		return [];
+	}
+	return input.argv.filter((item): item is string => typeof item === "string");
 }
 
 export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
@@ -95,7 +104,7 @@ export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 		capability: "shell",
 		allowedOrigins: ["session", "factory_run"],
 		mode: "external",
-		deriveTarget: (input) => (typeof input.target === "string" ? input.target : "shell"),
+		deriveTarget: (input) => shellTarget(input.projectId ?? null, shellArgv(input)),
 	},
 	"pr.merge": {
 		action: "pr.merge",

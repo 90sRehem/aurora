@@ -1,4 +1,5 @@
 import {
+	chmodSync,
 	closeSync,
 	constants as fsConstants,
 	fsyncSync,
@@ -17,8 +18,10 @@ import { acquireExclusiveLock, type ExclusiveLock } from "../shared/store";
 export type ProfileLock = ExclusiveLock;
 
 export function ensureProfileDir(dataDir: string): string {
-	mkdirSync(dataDir, { recursive: true });
-	return realpathSync(dataDir);
+	mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+	const profileDir = realpathSync(dataDir);
+	chmodSync(profileDir, 0o700);
+	return profileDir;
 }
 
 export function acquireProfileLock(profileDir: string): ProfileLock | null {

@@ -74,7 +74,202 @@ const FS_MUTATORS: readonly string[] = [
 	"createWriteStream",
 	"truncateSync",
 	"truncate",
+	"writeSync",
+	"ftruncateSync",
+	"cpSync",
+	"rmdirSync",
+	"linkSync",
 ];
+
+const FS_MODULES: ReadonlySet<string> = new Set([
+	"node:fs",
+	"fs",
+	"node:fs/promises",
+	"fs/promises",
+]);
+
+const UNCONDITIONAL_MUTATOR_MODULES: ReadonlySet<string> = new Set([
+	"node:child_process",
+	"child_process",
+	"node:http",
+	"http",
+	"node:https",
+	"https",
+	"node:net",
+	"net",
+	"node:worker_threads",
+	"worker_threads",
+]);
+
+const FS_ALLOWED_IMPORT_BINDINGS: ReadonlySet<string> = new Set([
+	"readFileSync",
+	"statSync",
+	"lstatSync",
+	"realpathSync",
+	"existsSync",
+	"readdirSync",
+	"readSync",
+	"closeSync",
+	"fstatSync",
+	"watch",
+	"constants",
+	"openSync",
+	"open",
+]);
+
+const MINT_IMPORT_NAMES: ReadonlySet<string> = new Set([
+	"createEffectContext",
+	"createEffectPermit",
+	"registerIssuedPermit",
+]);
+
+type ModuleImport = {
+	readonly specifier: string;
+	readonly names: readonly string[];
+	readonly locals: readonly string[];
+	readonly unsafe: boolean;
+};
+
+function parseImportClause(clause: string): {
+	names: string[];
+	locals: string[];
+	unsafe: boolean;
+} {
+	const trimmed = clause.trim();
+	const names: string[] = [];
+	const locals: string[] = [];
+	let unsafe = false;
+	if (trimmed === "" || trimmed === "*" || trimmed.startsWith("*")) {
+		return { names, locals, unsafe: true };
+	}
+	let rest = trimmed;
+	if (!rest.startsWith("{")) {
+		const braceIndex = rest.indexOf("{");
+		const beforeBrace = braceIndex === -1 ? rest : rest.slice(0, braceIndex);
+		const defaultPart = beforeBrace.replace(/,$/, "").trim();
+		if (defaultPart !== "") {
+			names.push("default");
+			locals.push(defaultPart);
+			unsafe = true;
+		}
+		rest = braceIndex === -1 ? "" : rest.slice(braceIndex);
+	}
+	if (rest.startsWith("{")) {
+		const close = rest.indexOf("}");
+		const braces = close === -1 ? rest.slice(1) : rest.slice(1, close);
+		for (const item of braces.split(",")) {
+			let part = item.trim();
+			if (part === "") {
+				continue;
+			}
+			part = part.replace(/^type\s+/, "");
+			const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+			if (match === null) {
+				unsafe = true;
+				continue;
+			}
+			const imported = match[1] ?? "";
+			const local = match[2] ?? imported;
+			names.push(imported);
+			locals.push(local);
+		}
+	}
+	return { names, locals, unsafe };
+}
+
+function readModuleImports(text: string): readonly ModuleImport[] {
+	const imports: ModuleImport[] = [];
+	const fromPattern = /\b(import|export)\s+(?:type\s+)?([^;]*?)\s+from\s*["']([^"']+)["']/g;
+	for (const match of text.matchAll(fromPattern)) {
+		const specifier = match[3] ?? "";
+		if (specifier === "") {
+			continue;
+		}
+		const parsed = parseImportClause(match[2] ?? "");
+		imports.push({
+			specifier,
+			names: parsed.names,
+			locals: parsed.locals,
+			unsafe: parsed.unsafe,
+		});
+	}
+	for (const match of text.matchAll(/\bimport\s*["']([^"']+)["']/g)) {
+		imports.push({ specifier: match[1] ?? "", names: [], locals: [], unsafe: true });
+	}
+	for (const match of text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']/g)) {
+		imports.push({ specifier: match[1] ?? "", names: [], locals: [], unsafe: true });
+	}
+	return imports;
+}
+
+function splitCallArguments(text: string, openParen: number): readonly string[] {
+	const args: string[] = [];
+	let depth = 0;
+	let start = openParen + 1;
+	let index = start;
+	let quote: string | null = null;
+	while (index < text.length) {
+		const character = text[index] ?? "";
+		if (quote !== null) {
+			if (character === "\\") {
+				index += 2;
+				continue;
+			}
+			if (character === quote) {
+				quote = null;
+			}
+			index += 1;
+			continue;
+		}
+		if (character === '"' || character === "'" || character === "`") {
+			quote = character;
+			index += 1;
+			continue;
+		}
+		if (character === "(" || character === "[" || character === "{") {
+			depth += 1;
+			index += 1;
+			continue;
+		}
+		if (character === ")" || character === "]" || character === "}") {
+			if (character === ")" && depth === 0) {
+				args.push(text.slice(start, index).trim());
+				return args;
+			}
+			depth -= 1;
+			index += 1;
+			continue;
+		}
+		if (character === "," && depth === 0) {
+			args.push(text.slice(start, index).trim());
+			start = index + 1;
+			index += 1;
+			continue;
+		}
+		index += 1;
+	}
+	return args;
+}
+
+const OPEN_FLAG_TOKEN = /^(?:[A-Za-z_$][\w$]*\.)*(?:O_RDONLY|O_NONBLOCK)$/;
+
+function isReadOnlyOpenFlags(raw: string | undefined): boolean {
+	if (raw === undefined) {
+		return false;
+	}
+	let trimmed = raw.trim();
+	while (trimmed.startsWith("(") && trimmed.endsWith(")")) {
+		trimmed = trimmed.slice(1, -1).trim();
+	}
+	if (trimmed === '"r"' || trimmed === "'r'") {
+		return true;
+	}
+	const parts = trimmed
+		.split("|")
+		.map((part) => part.trim())
+		.filter((part) => part !== "");
+	return parts.length > 0 && parts.every((part) => OPEN_FLAG_TOKEN.test(part));
+}
 
 type FunctionSpan = {
 	readonly start: number;
@@ -255,10 +450,26 @@ export function checkEffectBoundary(
 
 		violations.push(...dynamicSqlViolations(file, input));
 
+		const moduleImports = readModuleImports(file.text);
+		const masked = stripCommentsAndStrings(file.text);
 		const mintCalls = /(?<!function\s)\b(createEffectContext|createEffectPermit)\s*\(/g;
 		const casts = /\bas\s+(?:unknown\s+as\s+)?(EffectContext|EffectPermit)\b/g;
 		const isAuthority = sliceOf(file.path) === "entities/authority";
 		if (!isAuthority) {
+			for (const entry of moduleImports) {
+				for (let index = 0; index < entry.names.length; index += 1) {
+					const name = entry.names[index] ?? "";
+					if (!MINT_IMPORT_NAMES.has(name)) {
+						continue;
+					}
+					const isPermit = name !== "createEffectContext";
+					violations.push({
+						file: file.path,
+						rule: isPermit ? "permit-mint" : "effect-context-mint",
+						detail: `"${file.path}" imports ${name} outside entities/authority.`,
+					});
+				}
+			}
 			for (const match of file.text.matchAll(mintCalls)) {
 				const name = match[1] ?? "";
 				violations.push({
@@ -278,18 +489,43 @@ export function checkEffectBoundary(
 		}
 
 		if (!isAllowedRawMutator(file.path, input)) {
-			for (const specifier of readImportSpecifiers(file.text)) {
-				if (specifier === "node:child_process" || specifier === "child_process") {
+			const openLocals: Array<{ local: string; imported: string }> = [];
+			for (const entry of moduleImports) {
+				if (UNCONDITIONAL_MUTATOR_MODULES.has(entry.specifier)) {
 					violations.push({
 						file: file.path,
 						rule: "raw-mutator",
-						detail: `"${file.path}" imports "${specifier}" outside adapterPaths and infraPaths.`,
+						detail: `"${file.path}" imports "${entry.specifier}" outside adapterPaths and infraPaths.`,
+					});
+					continue;
+				}
+				if (!FS_MODULES.has(entry.specifier)) {
+					continue;
+				}
+				let bad = entry.unsafe || entry.names.length === 0;
+				if (!entry.unsafe) {
+					for (let index = 0; index < entry.names.length; index += 1) {
+						const name = entry.names[index] ?? "";
+						if (!FS_ALLOWED_IMPORT_BINDINGS.has(name)) {
+							bad = true;
+							continue;
+						}
+						if (name === "openSync" || name === "open") {
+							openLocals.push({ local: entry.locals[index] ?? name, imported: name });
+						}
+					}
+				}
+				if (bad) {
+					violations.push({
+						file: file.path,
+						rule: "raw-mutator",
+						detail: `"${file.path}" imports "${entry.specifier}" outside adapterPaths and infraPaths with a non-read-only binding.`,
 					});
 				}
 			}
 			for (const name of FS_MUTATORS) {
 				const pattern = new RegExp(`\\b${name}\\s*\\(`);
-				if (pattern.test(file.text)) {
+				if (pattern.test(masked)) {
 					violations.push({
 						file: file.path,
 						rule: "raw-mutator",
@@ -297,14 +533,55 @@ export function checkEffectBoundary(
 					});
 				}
 			}
-			if (/\bBun\.write\s*\(/.test(file.text)) {
+			for (const openLocal of openLocals) {
+				const escaped = openLocal.local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+				const pattern = new RegExp(`(?<![.\\w$])${escaped}\\s*\\(`, "g");
+				for (const match of file.text.matchAll(pattern)) {
+					const start = match.index ?? 0;
+					const openParen = file.text.indexOf("(", start);
+					if (openParen === -1) {
+						continue;
+					}
+					const args = splitCallArguments(file.text, openParen);
+					if (isReadOnlyOpenFlags(args[1])) {
+						continue;
+					}
+					violations.push({
+						file: file.path,
+						rule: "raw-mutator",
+						detail: `"${file.path}" calls ${openLocal.imported} with non-read-only flags outside adapterPaths and infraPaths.`,
+					});
+				}
+			}
+			if (/\bBun\s*\.\s*(?:spawn|spawnSync)\s*\(/.test(masked)) {
+				violations.push({
+					file: file.path,
+					rule: "raw-mutator",
+					detail: `"${file.path}" calls Bun.spawn or Bun.spawnSync outside adapterPaths and infraPaths.`,
+				});
+			}
+			if (/\bBun\s*\.\s*\$/.test(masked)) {
+				violations.push({
+					file: file.path,
+					rule: "raw-mutator",
+					detail: `"${file.path}" uses Bun.$ outside adapterPaths and infraPaths.`,
+				});
+			}
+			if (/\bBun\s*\.\s*file\s*\([^;]{0,300}?\)\s*\.\s*writer\b/.test(masked)) {
+				violations.push({
+					file: file.path,
+					rule: "raw-mutator",
+					detail: `"${file.path}" uses Bun.file(...).writer outside adapterPaths and infraPaths.`,
+				});
+			}
+			if (/\bBun\.write\s*\(/.test(masked)) {
 				violations.push({
 					file: file.path,
 					rule: "raw-mutator",
 					detail: `"${file.path}" calls Bun.write outside adapterPaths and infraPaths.`,
 				});
 			}
-			if (/(?<![.\w$])fetch\s*\(/.test(file.text)) {
+			if (/(?:\bglobalThis\s*\.\s*fetch|\bBun\s*\.\s*fetch|(?<![.\w$])fetch)\s*\(/.test(masked)) {
 				violations.push({
 					file: file.path,
 					rule: "raw-mutator",

@@ -10,6 +10,7 @@ import { createProjectRepository, type NewProject } from "../src/entities/projec
 import { createRegisterProject } from "../src/features/register-project";
 import { isValidBranchName, sanitizedGitEnv, validateGitRoot } from "../src/shared/git";
 import { openStore, runMigrations, unitOfWork } from "../src/shared/store";
+import { AppError } from "../src/shared/errors";
 import { testRoot } from "./support";
 
 function runGit(args: readonly string[], cwd?: string): void {
@@ -85,7 +86,10 @@ function projectRows(daemon: DaemonHandle): Array<Record<string, unknown>> {
 		.all() as Array<Record<string, unknown>>;
 }
 
-function setupDirectService(now: () => Date): {
+function setupDirectService(
+	now: () => Date,
+	logger?: (line: string) => void,
+): {
 	store: ReturnType<typeof openStore>;
 	authority: ReturnType<typeof createAuthority>;
 	service: ReturnType<typeof createRegisterProject>;
@@ -100,8 +104,8 @@ function setupDirectService(now: () => Date): {
 		instanceId: "direct",
 		now,
 	});
-	const authority = createAuthority({ store, now });
-	const service = createRegisterProject({ store, authority, now });
+	const authority = createAuthority({ store, now, logger });
+	const service = createRegisterProject({ store, authority, now, logger });
 	return { store, authority, service };
 }
 
@@ -520,6 +524,110 @@ describe("transaction seam", () => {
 				"refused:origin_not_allowed",
 				"refused:unknown_operation",
 			]);
+		} finally {
+			store.sqlite.close();
+		}
+	});
+
+	test("a refusal inside an outer transaction writes its refused row after rollback", () => {
+		const fixed = new Date("2026-12-29T12:00:00.000Z");
+		const { store, authority } = setupDirectService(() => fixed);
+		try {
+			let called = false;
+			expect(() =>
+				unitOfWork(store, (tx) =>
+					authority.run(
+						"project.register",
+						{ origin: "session" },
+						() => {
+							called = true;
+							return 1;
+						},
+						tx,
+					),
+				),
+			).toThrow();
+			expect(called).toBe(false);
+			const rows = authority.listEffects();
+			expect(rows.map((row) => `${row.outcome}:${row.reason}`)).toEqual([
+				"refused:origin_not_allowed",
+			]);
+		} finally {
+			store.sqlite.close();
+		}
+	});
+
+	test("a swallowed failure inside an outer transaction rolls back its savepoint and writes one failed row after commit", () => {
+		const fixed = new Date("2026-12-29T12:00:00.000Z");
+		const { store, authority } = setupDirectService(() => fixed);
+		const repo = makeRepo("swallow-repo");
+		const repository = createProjectRepository();
+		const record: NewProject = {
+			id: "prj_swallow",
+			name: "swallow",
+			rootPath: repo,
+			rootIdentity: expectedRootIdentity(repo),
+			defaultBranch: "main",
+			approvalPolicy: "ask",
+			createdAt: fixed.toISOString(),
+		};
+		try {
+			let caught: unknown = null;
+			unitOfWork(store, (tx) => {
+				try {
+					authority.run(
+						"project.register",
+						{ origin: "operator", projectId: record.id },
+						(ctx, ctxTx) => {
+							repository.insert(ctx, ctxTx, record);
+							throw new AppError("invalid_request", "inner boom", 400);
+						},
+						tx,
+					);
+				} catch (error) {
+					caught = error;
+				}
+			});
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("invalid_request");
+			expect(
+				store.sqlite.query("SELECT count(*) AS count FROM project;").get() as {
+					count: number;
+				},
+			).toEqual({ count: 0 });
+			const rows = store.sqlite
+				.query("SELECT outcome, action, reason FROM effect_audit;")
+				.all() as Array<Record<string, unknown>>;
+			expect(rows).toEqual([
+				{ outcome: "failed", action: "project.register", reason: "invalid_request" },
+			]);
+		} finally {
+			store.sqlite.close();
+		}
+	});
+
+	test("a failing afterRollback audit hook is reported without masking the original AppError", () => {
+		const fixed = new Date("2026-12-29T12:00:00.000Z");
+		const logs: string[] = [];
+		const { store, authority } = setupDirectService(() => fixed, (line) => logs.push(line));
+		try {
+			store.sqlite.exec(
+				"CREATE TRIGGER block_failed_audit BEFORE INSERT ON effect_audit WHEN NEW.outcome = 'failed' BEGIN SELECT RAISE(ABORT, 'audit hook blocked'); END;",
+			);
+			const original = new AppError("invalid_request", "boom", 400);
+			let caught: unknown = null;
+			try {
+				authority.run("project.register", { origin: "operator", projectId: "prj_hook" }, () => {
+					throw original;
+				});
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBe(original);
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("invalid_request");
+			expect(logs.some((line) => line.startsWith("audit_hook_failed:"))).toBe(true);
+			expect(authority.listEffects().some((row) => row.outcome === "failed")).toBe(false);
 		} finally {
 			store.sqlite.close();
 		}

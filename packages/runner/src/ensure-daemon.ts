@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
 	HealthResponseSchema,
@@ -60,12 +60,24 @@ async function fetchHealth(
 	}
 }
 
-function readLogReason(logPath: string): string | null {
+function readLogSize(logPath: string): number {
 	try {
-		const text = readFileSync(logPath, "utf8");
-		const tail = text.slice(-4000);
-		const match = /(?:^|\n)error ([a-z0-9_]+):/.exec(tail);
-		return match?.[1] ?? null;
+		return statSync(logPath).size;
+	} catch {
+		return 0;
+	}
+}
+
+function readLogReason(logPath: string, offset: number): string | null {
+	try {
+		const content = readFileSync(logPath);
+		const start = Math.min(offset, content.byteLength);
+		const appended = content.subarray(start).toString("utf8");
+		let reason: string | null = null;
+		for (const match of appended.matchAll(/(?:^|\n)error ([a-z0-9_]+):/g)) {
+			reason = match[1] ?? reason;
+		}
+		return reason;
 	} catch {
 		return null;
 	}
@@ -104,10 +116,12 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Ensure
 		exit: null,
 	};
 	let spawned = false;
+	let logOffset = 0;
 
 	function spawnServe(): void {
 		spawned = true;
 		mkdirSync(options.paths.stateDir, { recursive: true });
+		logOffset = readLogSize(logPath);
 		const logFd = openSync(logPath, "a", 0o600);
 		try {
 			const [command, ...args] = options.spawnCommand;
@@ -173,7 +187,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions): Promise<Ensure
 				childState.exit = null;
 				child = null;
 			} else {
-				const reason = readLogReason(logPath);
+				const reason = readLogReason(logPath, logOffset);
 				const detail =
 					exit.code === null ? `signal ${exit.signal ?? "unknown"}` : `code ${exit.code}`;
 				return {

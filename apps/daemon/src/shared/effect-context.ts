@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { AppError } from "./errors";
 
 export type EffectOrigin = "session" | "factory_run" | "operator" | "system";
@@ -11,6 +12,11 @@ export class EffectIndeterminate extends Error {
 
 export function workspaceTarget(projectId: string | null, relPath: string): string {
 	return `workspace:${projectId ?? "none"}:${relPath}`;
+}
+
+export function shellTarget(projectId: string | null, argv: readonly string[]): string {
+	const hash = createHash("sha256").update(JSON.stringify(argv)).digest("hex");
+	return `shell:${projectId ?? "unknown"}:${hash}`;
 }
 
 export type EffectCapability = "read" | "edit" | "shell" | "delivery" | "merge";
@@ -125,6 +131,11 @@ export type EffectPermitState = {
 };
 
 const closedPermits = new WeakSet<object>();
+const issuedPermits = new WeakSet<object>();
+
+export function registerIssuedPermit(permit: EffectPermit): void {
+	issuedPermits.add(permit);
+}
 
 export function createEffectPermit(init: EffectPermitInit): EffectPermitState {
 	const permit: EffectPermit = {
@@ -148,6 +159,13 @@ export function createEffectPermit(init: EffectPermitInit): EffectPermitState {
 }
 
 export function assertEffectPermitOpen(permit: EffectPermit): void {
+	if (!issuedPermits.has(permit)) {
+		throw new AppError(
+			"permit_invalid",
+			"The effect permit was not issued by the effect boundary.",
+			403,
+		);
+	}
 	if (closedPermits.has(permit)) {
 		throw new AppError("permit_closed", "The effect permit is closed.", 403);
 	}

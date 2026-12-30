@@ -63,6 +63,10 @@ export type TxScope = {
 	afterRollback(fn: () => void): void;
 };
 
+export type UnitOfWorkOptions = {
+	readonly onHookError?: (error: unknown) => void;
+};
+
 export type ExclusiveLock = {
 	release(): void;
 };
@@ -305,7 +309,15 @@ export function runMigrations(options: RunMigrationsOptions): MigrationOutcome {
 	};
 }
 
-export function unitOfWork<T>(store: Store, fn: (tx: TxScope) => T): T {
+export function runInSavepoint<T>(store: Store, fn: () => T): T {
+	return store.sqlite.transaction(fn)();
+}
+
+export function unitOfWork<T>(
+	store: Store,
+	fn: (tx: TxScope) => T,
+	options?: UnitOfWorkOptions,
+): T {
 	const afterCommit: Array<() => void> = [];
 	const afterRollback: Array<() => void> = [];
 	let result: T;
@@ -340,8 +352,15 @@ export function unitOfWork<T>(store: Store, fn: (tx: TxScope) => T): T {
 		for (const callback of rollbacks) {
 			try {
 				callback();
-			} catch {
+			} catch (hookError) {
 				// A rollback hook must not hide the error that caused the rollback.
+				if (options?.onHookError !== undefined) {
+					try {
+						options.onHookError(hookError);
+					} catch {
+						// A failing reporter must not replace the original error either.
+					}
+				}
 			}
 		}
 		throw error;

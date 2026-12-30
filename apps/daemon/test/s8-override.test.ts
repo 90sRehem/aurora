@@ -322,6 +322,70 @@ describe("PUT /api/config/theme override", () => {
 		});
 	});
 
+	test("a DB error during override clear keeps the daemon alive, logs, and the next valid edit applies", async () => {
+		const paths = labeledPaths("db-error-reload");
+		const configPath = writeConfig(paths, 'theme = "catppuccin-mocha"\n');
+		const logs: string[] = [];
+		const unhandled: unknown[] = [];
+		const listener = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", listener);
+		const daemon = startDaemon({
+			paths,
+			port: 0,
+			installSignalHandlers: false,
+			migrations: composedMigrations(),
+			prepare: composedPrepare,
+			logger: (line) => logs.push(line),
+		});
+		try {
+			const put = await putTheme(daemon, {
+				theme: "kanagawa-wave",
+				backgroundMode: "off",
+			});
+			expect(put.status).toBe(200);
+			daemon.store.sqlite.exec(
+				"CREATE TRIGGER block_override_delete BEFORE DELETE ON theme_override BEGIN SELECT RAISE(ABORT, 'db error simulated'); END;",
+			);
+			writeFileSync(configPath, 'theme = "catppuccin-latte"\n', "utf8");
+			await waitFor(
+				() => logs.some((line) => line.startsWith("config_reload_failed:")),
+				2000,
+				10,
+			);
+			expect(unhandled).toEqual([]);
+			const still = await getConfig(daemon);
+			expect(still.overrideActive).toBe(true);
+			expect(still.theme.activeTheme).toBe("kanagawa-wave");
+			expect(still.background.mode).toBe("off");
+			const health = await fetch(`http://127.0.0.1:${daemon.port}/api/health`);
+			expect(health.status).toBe(200);
+
+			daemon.store.sqlite.exec("DROP TRIGGER block_override_delete;");
+			writeFileSync(
+				configPath,
+				'theme = "catppuccin-latte"\n[appearance]\nbackground = "theme"\n',
+				"utf8",
+			);
+			await waitFor(
+				async () => {
+					const view = await getConfig(daemon);
+					return !view.overrideActive && view.theme.activeTheme === "catppuccin-latte";
+				},
+				2500,
+				15,
+			);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", listener);
+			if (!daemon.stopping) {
+				daemon.requestStop(true);
+			}
+			await daemon.whenStopped;
+		}
+	});
+
 	test("a pending reload read is discarded when PUT publishes, then the keybind edit applies on top of the override", async () => {
 		const paths = labeledPaths("race");
 		const configPath = writeConfig(

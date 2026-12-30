@@ -116,6 +116,7 @@ export type ConfigServiceOptions = {
 	readonly createWatcher?: CreateWatcher;
 	readonly store?: Store;
 	readonly authority?: Authority;
+	readonly logger?: (line: string) => void;
 };
 
 export type ConfigService = {
@@ -136,6 +137,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 	const now = options.now ?? (() => new Date());
 	const overrideRepository = createThemeOverrideRepository();
 	const createWatcher = options.createWatcher ?? defaultCreateWatcher;
+	const logger = options.logger ?? (() => undefined);
 	const configPath = join(paths.configDir, "config.toml");
 
 	let revision = 0;
@@ -368,9 +370,15 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		}
 	}
 
+	function reportReloadFailure(error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		logger(`config_reload_failed: ${sanitizeMessage(message)}`);
+	}
+
 	function processStableRead(read: BoundedReadResult): void {
 		if (read.kind === "ok") {
 			if (read.text.length === 0) {
+				repaintIfOmarchyDirty();
 				return;
 			}
 			const hash = hashText(read.text);
@@ -485,7 +493,13 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		const runner = (async () => {
 			for (;;) {
 				pendingReload = false;
-				await runReloadSequence();
+				try {
+					await runReloadSequence();
+				} catch (error) {
+					reportReloadFailure(error);
+					pendingReload = true;
+					break;
+				}
 				if (!pendingReload || stopped) {
 					break;
 				}
@@ -510,7 +524,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 
 	function fireDebouncedReload(): void {
 		clearDebounce();
-		void triggerReload();
+		void triggerReload().catch(reportReloadFailure);
 	}
 
 	function scheduleReload(): void {
@@ -626,10 +640,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		}
 	}
 
-	function reconcile(): void {
-		if (stopped) {
-			return;
-		}
+	function reconcileInternal(): void {
 		ensureWatches();
 		let changed = false;
 		const omarchySig = omarchySignature();
@@ -643,8 +654,20 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			lastConfigSignature = configSig;
 			changed = true;
 		}
-		if (changed) {
+		if (changed || pendingReload) {
 			scheduleReload();
+		}
+	}
+
+	function reconcile(): void {
+		if (stopped) {
+			return;
+		}
+		try {
+			reconcileInternal();
+		} catch (error) {
+			reportReloadFailure(error);
+			pendingReload = true;
 		}
 	}
 

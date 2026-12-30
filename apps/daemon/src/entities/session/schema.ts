@@ -17,6 +17,22 @@ export const session = sqliteTable("session", {
 	lastActiveAt: text("last_active_at").notNull(),
 	createdAt: text("created_at").notNull(),
 	closedAt: text("closed_at"),
+	worktreeProvider: text("worktree_provider"),
+	worktreePath: text("worktree_path"),
+	worktreeLabel: text("worktree_label"),
+	worktreeLeaseId: text("worktree_lease_id"),
+	worktreeLeaseHolder: text("worktree_lease_holder"),
+	worktreeRootIdentity: text("worktree_root_identity"),
+	worktreeGitDir: text("worktree_git_dir"),
+	worktreeCommonDir: text("worktree_common_dir"),
+	worktreeBaseSha: text("worktree_base_sha"),
+	worktreeIgnoredManifest: text("worktree_ignored_manifest"),
+	worktreeState: text("worktree_state"),
+	worktreeReason: text("worktree_reason"),
+	handoffTurnId: text("handoff_turn_id"),
+	handoffRequestId: text("handoff_request_id"),
+	handoffRequestedAt: text("handoff_requested_at"),
+	settledAt: text("settled_at"),
 });
 
 export const sessionTurn = sqliteTable("session_turn", {

@@ -1,4 +1,9 @@
-export { useCockpit, applyStoredPatch, type CockpitOptions } from "./model/use-cockpit";
+export {
+	useCockpit,
+	applyStoredPatch,
+	type CockpitOptions,
+	type ReconnectTarget,
+} from "./model/use-cockpit";
 export {
 	type CockpitActions,
 	type CockpitController,

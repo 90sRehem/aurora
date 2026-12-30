@@ -1,8 +1,9 @@
-export { sessionMigrations } from "./migrations";
+export { sessionMigrations, sessionWorktreeMigrations } from "./migrations";
 export {
 	appendSessionEntry,
 	type AppendEntryResult,
 	bumpSessionRev,
+	bumpSessionRevQuiet,
 	countActiveSessionRows,
 	countUserEntriesInTurnBefore,
 	findActiveTurn,
@@ -11,6 +12,7 @@ export {
 	findEntryByRequestId,
 	findEntryBySeq,
 	findFirstUserEntryForTurn,
+	findLatestEntryAt,
 	findLatestEntryForTurn,
 	findSessionById,
 	findSessionByExecutorRef,
@@ -37,6 +39,8 @@ export {
 	type SessionRecord,
 	type SessionStatus,
 	type SessionTurnRecord,
+	type WorktreeProvider,
+	type WorktreeState,
 	type TurnPatch,
 } from "./repository";
 export type { SessionEntryRow, SessionRow, SessionTurnRow } from "./schema";

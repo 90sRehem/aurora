@@ -361,3 +361,85 @@ describe("background resolution", () => {
 		expect(resolveBackground("#1A1B26", palette)).toBe("#1a1b26");
 	});
 });
+
+import {
+	contextFromUsage,
+	contextZone,
+	deriveAgentState,
+} from "../src/index";
+
+describe("agent states", () => {
+	const now = "2026-12-30T12:00:00.000Z";
+	test("derives states in the documented first-match order", () => {
+		expect(deriveAgentState({ closed: true, pendingApprovals: 2 })).toBe("idle");
+		expect(deriveAgentState({ pendingApprovals: 1, settled: true })).toBe("needs_input");
+		expect(
+			deriveAgentState({
+				activeTurn: { status: "running", lastActivityAt: "2026-12-30T11:58:01.000Z" },
+				now,
+				silentAfterSeconds: 120,
+			}),
+		).toBe("working");
+		expect(
+			deriveAgentState({
+				activeTurn: { status: "queued", lastActivityAt: "2026-12-30T11:57:59.000Z" },
+				now,
+				silentAfterSeconds: 120,
+			}),
+		).toBe("silent");
+		expect(
+			deriveAgentState({
+				activeTurn: { status: "running", lastActivityAt: "2026-12-30T11:50:00.000Z" },
+				settled: true,
+				now,
+				silentAfterSeconds: 120,
+			}),
+		).toBe("silent");
+		expect(deriveAgentState({ settled: true, lastFinishedTurn: { status: "confirmed" } })).toBe("idle");
+		expect(deriveAgentState({ lastFinishedTurn: { status: "confirmed" } })).toBe("done");
+		for (const reason of [
+			"executor_lost",
+			"provider_failed",
+			"provider_not_configured",
+			"provider_auth_expired",
+			"daemon_restart",
+			"approval_delivery_failed",
+			"worktree_lost",
+		]) {
+			expect(
+				deriveAgentState({ lastFinishedTurn: { status: "interrupted", errorReason: reason } }),
+			).toBe("errored");
+		}
+		expect(
+			deriveAgentState({ lastFinishedTurn: { status: "interrupted", errorReason: "aborted" } }),
+		).toBe("idle");
+		expect(
+			deriveAgentState({ lastFinishedTurn: { status: "interrupted", errorReason: "session_closed" } }),
+		).toBe("idle");
+		expect(deriveAgentState({})).toBe("idle");
+	});
+
+	test("derives context zones at the 40 and 70 boundaries", () => {
+		expect(contextZone(39)).toBe("smart");
+		expect(contextZone(40)).toBe("warm");
+		expect(contextZone(70)).toBe("warm");
+		expect(contextZone(71)).toBe("dumb");
+		expect(
+			contextFromUsage({ input: 50000, cacheRead: 20000, cacheWrite: 5000, output: 5000 }, 200000),
+		).toEqual({ tokens: 80000, window: 200000, percent: 40, zone: "warm" });
+		expect(contextFromUsage({ input: 79999, output: 0, cacheRead: 0, cacheWrite: 0 }, 200000)).toEqual({
+			tokens: 79999,
+			window: 200000,
+			percent: 39,
+			zone: "smart",
+		});
+		expect(contextFromUsage({ input: 142000 }, 200000)).toEqual({
+			tokens: 142000,
+			window: 200000,
+			percent: 71,
+			zone: "dumb",
+		});
+		expect(contextFromUsage({ input: 10 }, 0)).toBeNull();
+		expect(contextFromUsage(null, 200000)).toBeNull();
+	});
+});

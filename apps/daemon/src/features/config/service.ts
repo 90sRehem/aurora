@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync, watch as fsWatch } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	UpdateThemeRequestSchema,
@@ -128,6 +129,14 @@ export type ConfigService = {
 	getTheme(): ThemeView;
 	getRevision(): number;
 	updateTheme(input: UpdateThemeRequest): Promise<ThemeView>;
+	onSnapshot(listener: (snapshot: ConfigView) => void): () => void;
+	getSilentAfterSeconds(): number;
+	getProjectsRoot(): string;
+	getUiSettings(): { readonly leaderUi: string; readonly terminalTimeoutSeconds: number };
+	getWorktreeSettings(): {
+		readonly disposableIgnored: readonly string[];
+		readonly disposablePolicy: "clean" | "keep";
+	};
 };
 
 export function createConfigService(options: ConfigServiceOptions): ConfigService {
@@ -151,6 +160,12 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 	let lastAppliedHash: string | null = null;
 	let lastObservedHash: string | null = null;
 	let lastPresent = false;
+
+	const snapshotListeners = new Set<(snapshot: ConfigView) => void>();
+	const parseOptions = {
+		homeDir: process.env.HOME ?? homedir(),
+		profileDir: paths.profileDir,
+	};
 
 	let lastConfigSignature = "";
 	let lastOmarchySignature = "";
@@ -334,6 +349,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 		const palette: ThemePalette = manifest.palette;
 		const theme: ThemeView = {
 			activeTheme,
+			name: manifest.name,
 			source,
 			mode: manifest.mode,
 			palette,
@@ -357,10 +373,24 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				surfaces: appliedConfig.surfaces,
 			},
 			keymap,
+			workspace: { projectsRoot: appliedConfig.projectsRoot },
+			ui: {
+				leaderUi: appliedConfig.leaderUi,
+				terminalTimeoutSeconds: appliedConfig.terminalTimeoutSeconds,
+			},
 			overrideActive,
 			errors: orderedErrors,
 		};
 		snapshot = view;
+		for (const listener of Array.from(snapshotListeners)) {
+			try {
+				listener(view);
+			} catch (error) {
+				logger(
+					`config_listener_failed: ${sanitizeMessage(error instanceof Error ? error.message : String(error))}`,
+				);
+			}
+		}
 		return view;
 	}
 
@@ -382,7 +412,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				return;
 			}
 			const hash = hashText(read.text);
-			const parsed: ParsedConfigFile = parseConfigText(read.text);
+			const parsed: ParsedConfigFile = parseConfigText(read.text, parseOptions);
 			if (parsed.error !== null) {
 				if (
 					lastPresent &&
@@ -694,7 +724,7 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 				lastObservedHash = null;
 				lastPresent = false;
 			} else {
-				const parsed = parseConfigText(read.text);
+				const parsed = parseConfigText(read.text, parseOptions);
 				if (parsed.error !== null) {
 					appliedConfig = defaultParsedConfig();
 					configError = parsed.error;
@@ -810,6 +840,30 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			return revision;
 		},
 		updateTheme,
+		onSnapshot(listener) {
+			snapshotListeners.add(listener);
+			return () => {
+				snapshotListeners.delete(listener);
+			};
+		},
+		getSilentAfterSeconds() {
+			return appliedConfig.silentAfterSeconds;
+		},
+		getProjectsRoot() {
+			return appliedConfig.projectsRoot;
+		},
+		getUiSettings() {
+			return {
+				leaderUi: appliedConfig.leaderUi,
+				terminalTimeoutSeconds: appliedConfig.terminalTimeoutSeconds,
+			};
+		},
+		getWorktreeSettings() {
+			return {
+				disposableIgnored: appliedConfig.disposableIgnored,
+				disposablePolicy: appliedConfig.disposablePolicy,
+			};
+		},
 	};
 }
 

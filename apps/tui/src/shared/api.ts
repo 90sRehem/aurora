@@ -1,6 +1,7 @@
 import type {
 	Approval,
 	ConfigView,
+	HealthResponse,
 	MessageReceipt,
 	Project,
 	Session,
@@ -53,6 +54,7 @@ export type UpdateSessionInput = Partial<{
 }>;
 
 export type AuroraClient = {
+	getHealth(): Promise<HealthResponse>;
 	getConfig(): Promise<ConfigView>;
 	getSessions(): Promise<readonly Session[]>;
 	getProjects(): Promise<readonly Project[]>;
@@ -156,6 +158,9 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 	}
 
 	return {
+		async getHealth() {
+			return await request<HealthResponse>("GET", "/api/health");
+		},
 		async getConfig() {
 			return await request<ConfigView>("GET", "/api/config");
 		},

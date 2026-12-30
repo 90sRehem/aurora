@@ -6,6 +6,7 @@ import { createCliRenderer } from "@opentui/core";
 import { PROTOCOL_VERSION } from "@aurora/contracts";
 import {
 	ensureDaemon,
+	readDaemonDiscovery,
 	resolveAuroraPaths,
 	type AuroraPaths,
 	type EnsureDaemonResult,
@@ -124,11 +125,22 @@ export async function runInteractive(
 	});
 	const statePath = deps.statePath ?? uiStatePath(paths.stateDir);
 	const lifecycleFactory = deps.runSessionImpl ?? startShellLifecycle;
+	const rediscover = async () => {
+		const discovery = readDaemonDiscovery(paths.profileDir);
+		if (discovery.status !== "ok") return null;
+		return {
+			baseUrl: `http://127.0.0.1:${discovery.record.port}`,
+			token: discovery.record.token,
+			instanceId: discovery.record.instanceId,
+		};
+	};
 	const lifecycle = lifecycleFactory({
 		renderer,
 		client,
 		initialCwd: deps.initialCwd ?? process.cwd(),
 		statePath,
+		initialInstanceId: result.record.instanceId,
+		rediscover,
 		stderr,
 	});
 	return await lifecycle.done;

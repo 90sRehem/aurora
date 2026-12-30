@@ -24,7 +24,7 @@ function approvalLine(approval: Approval): string {
 
 export function RightPane(props: RightPaneProps) {
 	const palette = props.palette;
-	const bg = props.background ?? palette.bg;
+	const bg = props.background;
 	const labelColor = (tab: RightTab): string =>
 		props.tab === tab ? palette.accent : palette.fgMuted;
 	return (

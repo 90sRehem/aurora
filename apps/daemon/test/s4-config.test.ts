@@ -120,6 +120,7 @@ describe("config defaults and presets", () => {
 				const theme = await getTheme(daemon);
 				expect(theme).toEqual({
 					activeTheme: "catppuccin-mocha",
+					name: "catppuccin-mocha",
 					source: "preset",
 					mode: "dark",
 					palette: themePresets["catppuccin-mocha"].manifest.palette,
@@ -278,7 +279,7 @@ describe("appearance and background", () => {
 				expect(config.background.surfaces).toEqual({
 					sidebar: {
 						left: { background: "#aabbcc", visible: false, width: 40 },
-						right: { background: "", visible: true, width: 30 },
+						right: { background: "", visible: true, width: 42 },
 					},
 					center: { background: "off" },
 					status_bar: { background: "theme" },

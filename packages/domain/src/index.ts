@@ -15,6 +15,20 @@ export {
 export { chordFromKeyEvent, chordDispatchKey, type KeyEventLike } from "./key-chord";
 export { resolveBackground } from "./background";
 export {
+	agentStateGlyph,
+	deriveAgentState,
+	type AgentState,
+	type AgentStateInput,
+	type AgentTurnSnapshot,
+} from "./agent-state";
+export {
+	contextFromUsage,
+	contextZone,
+	type ContextView,
+	type ContextZone,
+	type UsageLike,
+} from "./context-zone";
+export {
 	createDisplaySanitizer,
 	sanitizeDisplay,
 	type DisplaySanitizer,

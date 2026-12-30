@@ -46,6 +46,23 @@ class ScriptedExecutor implements ProviderExecutor {
 		return "scripted:1";
 	}
 
+	modelInfo(modelRef: string) {
+		if (modelRef === "") return null;
+		return {
+			ref: modelRef,
+			name: modelRef,
+			provider: modelRef.split("/")[0] ?? modelRef,
+			contextWindow: 200000,
+			reasoning: true,
+			thinkingLevels: ["low", "medium", "high"] as const,
+			available: true,
+		};
+	}
+
+	listModels() {
+		return [];
+	}
+
 	async ready(): Promise<void> {}
 
 	async preflight(): Promise<Awaited<ReturnType<ProviderExecutor["preflight"]>>> {
@@ -135,6 +152,22 @@ function makeSession(store: Store, authority: Authority, overrides: Partial<Sess
 		lastActiveAt: now,
 		createdAt: now,
 		closedAt: null,
+		worktreeProvider: null,
+		worktreePath: null,
+		worktreeLabel: null,
+		worktreeLeaseId: null,
+		worktreeLeaseHolder: null,
+		worktreeRootIdentity: null,
+		worktreeGitDir: null,
+		worktreeCommonDir: null,
+		worktreeBaseSha: null,
+		worktreeIgnoredManifest: null,
+		worktreeState: null,
+		worktreeReason: null,
+		handoffTurnId: null,
+		handoffRequestId: null,
+		handoffRequestedAt: null,
+		settledAt: null,
 		...overrides,
 	};
 	authority.run(
@@ -656,6 +689,22 @@ describe("S4 fork", () => {
 				lastActiveAt: now,
 				createdAt: now,
 				closedAt: null,
+		worktreeProvider: null,
+		worktreePath: null,
+		worktreeLabel: null,
+		worktreeLeaseId: null,
+		worktreeLeaseHolder: null,
+		worktreeRootIdentity: null,
+		worktreeGitDir: null,
+		worktreeCommonDir: null,
+		worktreeBaseSha: null,
+		worktreeIgnoredManifest: null,
+		worktreeState: null,
+		worktreeReason: null,
+		handoffTurnId: null,
+		handoffRequestId: null,
+		handoffRequestedAt: null,
+		settledAt: null,
 			};
 			world.authority.run(
 				"session.create",

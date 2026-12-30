@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import {
+	contextFromUsage,
+	deriveAgentState,
+	type AgentState,
+	type UsageLike,
+} from "@aurora/domain";
+import {
 	DEFAULT_SESSION_MODEL,
 	DEFAULT_SESSION_THINKING_LEVEL,
 	AbortRequestSchema as abortRequestSchema,
@@ -21,6 +27,7 @@ import {
 	type MessageMode,
 	type MessageReceipt,
 	type Session as SessionDto,
+	type SessionContextView,
 	type ToolStatus,
 	type Turn as TurnDto,
 	type TurnErrorReason,
@@ -32,6 +39,7 @@ import {
 	findApprovalById,
 	insertApproval,
 	listPendingApprovals,
+	listPendingApprovalsBySource,
 	listApprovalsBySource,
 	listApprovalsByTurn,
 	listApprovedPendingDeliveryApprovals,
@@ -45,6 +53,7 @@ import type { ProjectRepository } from "../../entities/project";
 import {
 	appendSessionEntry,
 	bumpSessionRev,
+	bumpSessionRevQuiet,
 	countActiveSessionRows,
 	countUserEntriesInTurnBefore,
 	findActiveTurn,
@@ -53,6 +62,7 @@ import {
 	findEntryByRequestId,
 	findEntryBySeq,
 	findFirstUserEntryForTurn,
+	findLatestEntryAt,
 	findLatestEntryForTurn,
 	findSessionById,
 	findSessionByExecutorRef,
@@ -117,6 +127,8 @@ export type PiSessionServiceDeps = {
 	readonly executor: ProviderExecutor;
 	readonly redaction: Redactor;
 	readonly heartbeatMs?: number;
+	readonly silentCheckMs?: number;
+	readonly getSilentAfterSeconds?: () => number;
 	readonly shutdownSignal?: AbortSignal;
 	readonly workspaceFs?: WorkspaceFs;
 	readonly now?: () => Date;
@@ -139,6 +151,7 @@ type ToolState = {
 
 type RuntimeState = {
 	activeTurnId: string | null;
+	lastActivityAt: string | null;
 	fragmentRaw: string;
 	fragmentPublished: string;
 	fragmentRev: number;
@@ -198,6 +211,9 @@ export type PiSessionService = {
 	fence(): void;
 	closeStreams(): void;
 	countActiveSessions(): number;
+	onSessionChanged(listener: (session: SessionDto) => void): () => void;
+	notifySessionChanged(sessionId: string): void;
+	listSnapshotSessions(): readonly SessionDto[];
 	hub: SseHub;
 	terminateShells(deadlineMs: number): Promise<void>;
 	closeExecutor(deadlineMs: number): Promise<void>;
@@ -207,7 +223,54 @@ function isoNow(now: () => Date): string {
 	return now().toISOString();
 }
 
-function toSessionDto(session: SessionRecord, headSeq: number, activeTurnId: string | null): SessionDto {
+type SessionDtoExtras = {
+	readonly pendingApprovals: number;
+	readonly activeTurn: { readonly status: string; readonly lastActivityAt: string | null } | null;
+	readonly lastFinishedTurn: { readonly status: string; readonly errorReason: string | null } | null;
+	readonly context: SessionContextView | null;
+	readonly silentAfterSeconds: number;
+	readonly nowIso: string;
+};
+
+function pickLatestTime(values: readonly (string | null | undefined)[]): string | null {
+	let best: string | null = null;
+	let bestMs = Number.NEGATIVE_INFINITY;
+	for (const value of values) {
+		if (value === null || value === undefined || value === "") continue;
+		const parsed = Date.parse(value);
+		if (Number.isFinite(parsed) && parsed > bestMs) {
+			bestMs = parsed;
+			best = value;
+		}
+	}
+	return best;
+}
+
+function toSessionDto(
+	session: SessionRecord,
+	headSeq: number,
+	activeTurnId: string | null,
+	extras: SessionDtoExtras,
+): SessionDto {
+	const agentState: AgentState = deriveAgentState({
+		closed: session.status === "closed",
+		pendingApprovals: extras.pendingApprovals,
+		activeTurn: extras.activeTurn,
+		settled: session.settledAt !== null,
+		lastFinishedTurn: extras.lastFinishedTurn,
+		now: extras.nowIso,
+		silentAfterSeconds: extras.silentAfterSeconds,
+	});
+	const worktree =
+		session.worktreeProvider === null
+			? null
+			: {
+					provider: session.worktreeProvider,
+					path: session.worktreePath ?? "",
+					label: session.worktreeLabel ?? "",
+					state: session.worktreeState ?? "leased",
+					reason: session.worktreeReason,
+				};
 	return {
 		id: session.id,
 		projectId: session.projectId,
@@ -225,6 +288,10 @@ function toSessionDto(session: SessionRecord, headSeq: number, activeTurnId: str
 		lastActiveAt: session.lastActiveAt,
 		createdAt: session.createdAt,
 		closedAt: session.closedAt,
+		settled: session.settledAt !== null,
+		agentState,
+		context: extras.context,
+		worktree,
 	};
 }
 
@@ -617,6 +684,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		heartbeatMs: deps.heartbeatMs,
 	});
 	const runtimes = new Map<string, RuntimeState>();
+	const sessionChangeListeners = new Set<(session: SessionDto) => void>();
+	const lastAgentState = new Map<string, AgentState>();
+	let silentTimer: ReturnType<typeof setInterval> | null = null;
+	const silentAfterSeconds = (): number => deps.getSilentAfterSeconds?.() ?? 120;
 	const turnSessions = new Map<string, string>();
 	const locks = new Map<string, Promise<void>>();
 	const pendingSteers = new Map<
@@ -681,6 +752,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 		const created: RuntimeState = {
 			activeTurnId: null,
+			lastActivityAt: null,
 			fragmentRaw: "",
 			fragmentPublished: "",
 			fragmentRev: 0,
@@ -697,6 +769,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	function touchRuntimeRev(sessionId: string, rev: number): void {
 		const runtime = runtimeFor(sessionId);
 		runtime.transientRev = Math.max(runtime.transientRev, rev);
+		runtime.lastActivityAt = isoNow(now);
 	}
 
 	function nextTransientRev(sessionId: string): number {
@@ -705,6 +778,143 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		const stored = session?.rev ?? 0;
 		runtime.transientRev = Math.max(runtime.transientRev, stored) + 1;
 		return runtime.transientRev;
+	}
+
+	function computeDtoExtras(
+		tx: TxScope,
+		session: SessionRecord,
+		runtimeActivityAt: string | null,
+	): SessionDtoExtras {
+		const pendingApprovals = listPendingApprovalsBySource(tx, "session", session.id).length;
+		const active = findActiveTurn(tx, session.id);
+		const queued = active === null ? (listQueuedTurns(tx, session.id)[0] ?? null) : null;
+		const latestEntryAt = findLatestEntryAt(tx, session.id);
+		let activeTurn: SessionDtoExtras["activeTurn"] = null;
+		if (active !== null) {
+			activeTurn = {
+				status: active.status,
+				lastActivityAt: pickLatestTime([
+					latestEntryAt,
+					runtimeActivityAt,
+					active.startedAt,
+					active.createdAt,
+				]),
+			};
+		} else if (queued !== null) {
+			activeTurn = {
+				status: queued.status,
+				lastActivityAt: pickLatestTime([latestEntryAt, runtimeActivityAt, queued.createdAt]),
+			};
+		}
+		const turns = listTurns(tx, session.id);
+		const finished = turns
+			.filter(
+				(turn) =>
+					turn.status === "confirmed" ||
+					turn.status === "interrupted" ||
+					turn.status === "refused",
+			)
+			.toSorted((left, right) => {
+				const leftAt = left.finishedAt ?? left.createdAt;
+				const rightAt = right.finishedAt ?? right.createdAt;
+				if (leftAt === rightAt) return left.id.localeCompare(right.id);
+				return leftAt < rightAt ? -1 : 1;
+			});
+		const last = finished[finished.length - 1] ?? null;
+		const lastFinishedTurn =
+			last === null ? null : { status: last.status, errorReason: last.errorReason };
+		const confirmedWithUsage = turns
+			.filter((turn) => turn.status === "confirmed" && turn.usageJson !== null)
+			.toSorted((left, right) => {
+				const leftAt = left.finishedAt ?? left.createdAt;
+				const rightAt = right.finishedAt ?? right.createdAt;
+				if (leftAt === rightAt) return left.id.localeCompare(right.id);
+				return leftAt < rightAt ? -1 : 1;
+			});
+		const lastUsageTurn = confirmedWithUsage[confirmedWithUsage.length - 1] ?? null;
+		let context: SessionContextView | null = null;
+		if (lastUsageTurn !== null && lastUsageTurn.usageJson !== null) {
+			try {
+				const parsed = JSON.parse(lastUsageTurn.usageJson) as unknown;
+				const usage = parsed as UsageLike | null;
+				const info =
+					executor.modelInfo(lastUsageTurn.modelRef) ?? executor.modelInfo(session.modelRef);
+				context = contextFromUsage(usage, info?.contextWindow ?? null);
+			} catch {
+				context = null;
+			}
+		}
+		return {
+			pendingApprovals,
+			activeTurn,
+			lastFinishedTurn,
+			context,
+			silentAfterSeconds: silentAfterSeconds(),
+			nowIso: isoNow(now),
+		};
+	}
+
+	function buildSessionDtoInTx(
+		tx: TxScope,
+		session: SessionRecord,
+		headSeq: number,
+		activeTurnId: string | null,
+		runtimeActivityAt: string | null,
+	): SessionDto {
+		const extras = computeDtoExtras(tx, session, runtimeActivityAt);
+		return toSessionDto(session, headSeq, activeTurnId, extras);
+	}
+
+	function sessionDtoById(id: string): SessionDto | null {
+		return unitOfWork(store, (tx) => {
+			const session = findSessionById(tx, id);
+			if (session === null) return null;
+			const headSeq = maxEntrySeq(tx, id);
+			const active = findActiveTurn(tx, id);
+			return buildSessionDtoInTx(
+				tx,
+				session,
+				headSeq,
+				active?.id ?? null,
+				runtimes.get(id)?.lastActivityAt ?? null,
+			);
+		});
+	}
+
+	function broadcastSession(id: string): void {
+		const dto = sessionDtoById(id);
+		if (dto === null) return;
+		lastAgentState.set(id, dto.agentState);
+		for (const listener of Array.from(sessionChangeListeners)) {
+			try {
+				listener(dto);
+			} catch (error) {
+				logLine(
+					`session_listener_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+	}
+
+	function maybeNotifyAgentState(id: string): void {
+		const dto = sessionDtoById(id);
+		if (dto === null) return;
+		const previous = lastAgentState.get(id);
+		if (previous === undefined) {
+			lastAgentState.set(id, dto.agentState);
+			return;
+		}
+		if (previous === dto.agentState) return;
+		lastAgentState.set(id, dto.agentState);
+		for (const listener of Array.from(sessionChangeListeners)) {
+			try {
+				listener(dto);
+			} catch (error) {
+				logLine(
+					`session_listener_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
 	}
 
 	async function withSessionLock<T>(sessionId: string, fn: () => Promise<T> | T): Promise<T> {
@@ -779,6 +989,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			touchRuntimeRev(sessionId, event.rev);
 		}
 		hub.publish(sessionKey(sessionId), event);
+		if (event.event === "turn") {
+			broadcastSession(sessionId);
+		} else if (event.event === "entry" || event.event === "fragment" || event.event === "tool") {
+			maybeNotifyAgentState(sessionId);
+		}
 	}
 
 	function publishTurn(sessionId: string, turn: SessionTurnRecord): void {
@@ -1579,7 +1794,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			);
 			return {
 				session,
-				dto: toSessionDto(session, headSeq, activeTurnId),
+				dto: buildSessionDtoInTx(
+					tx,
+					session,
+					headSeq,
+					activeTurnId,
+					runtimes.get(sessionId)?.lastActivityAt ?? null,
+				),
 				headSeq,
 				turns,
 				activeTurnId,
@@ -1776,8 +1997,24 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			lastActiveAt: createdAt,
 			createdAt,
 			closedAt: null,
+			worktreeProvider: null,
+			worktreePath: null,
+			worktreeLabel: null,
+			worktreeLeaseId: null,
+			worktreeLeaseHolder: null,
+			worktreeRootIdentity: null,
+			worktreeGitDir: null,
+			worktreeCommonDir: null,
+			worktreeBaseSha: null,
+			worktreeIgnoredManifest: null,
+			worktreeState: null,
+			worktreeReason: null,
+			handoffTurnId: null,
+			handoffRequestId: null,
+			handoffRequestedAt: null,
+			settledAt: null,
 		};
-		const created = authority.run(
+		authority.run(
 			"session.create",
 			{ origin: "operator", projectId, sessionId: record.id },
 			(ctx, tx) => {
@@ -1786,7 +2023,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			},
 			undefined,
 		);
-		return toSessionDto(created, 0, null);
+		broadcastSession(record.id);
+		const dto = sessionDtoById(record.id);
+		if (dto === null) {
+			throw sessionNotFound();
+		}
+		return dto;
 	}
 
 	function listSessions(): readonly SessionDto[] {
@@ -1795,20 +2037,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			return rows.map((session) => {
 				const headSeq = maxEntrySeq(tx, session.id);
 				const active = findActiveTurn(tx, session.id);
-				return toSessionDto(session, headSeq, active?.id ?? null);
+				return buildSessionDtoInTx(
+					tx,
+					session,
+					headSeq,
+					active?.id ?? null,
+					runtimes.get(session.id)?.lastActivityAt ?? null,
+				);
 			});
-		});
-	}
-
-	function sessionDtoById(id: string): SessionDto | null {
-		return unitOfWork(store, (tx) => {
-			const session = findSessionById(tx, id);
-			if (session === null) {
-				return null;
-			}
-			const headSeq = maxEntrySeq(tx, id);
-			const active = findActiveTurn(tx, id);
-			return toSessionDto(session, headSeq, active?.id ?? null);
 		});
 	}
 
@@ -1817,12 +2053,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		if (existing === null) {
 			throw sessionNotFound();
 		}
-		if (existing.status === "closed") {
-			throw new AppError("session_closed", "The session is closed.", 409);
-		}
 		const fields = Object.entries(input).filter(([, value]) => value !== undefined);
 		if (fields.length === 0) {
 			throw new AppError("invalid_request", "At least one field is required.", 400);
+		}
+		const onlySettled = fields.length === 1 && input.settled !== undefined;
+		const hasNonSettled = fields.some(([key]) => key !== "settled");
+		if (existing.status === "closed" && hasNonSettled) {
+			throw new AppError("session_closed", "The session is closed.", 409);
 		}
 		if (input.permissionMode === "auto" && existing.projectId === null) {
 			throw new AppError(
@@ -1835,6 +2073,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			input.title === undefined &&
 			input.modelRef === undefined &&
 			input.thinkingLevel === undefined &&
+			input.settled === undefined &&
 			input.permissionMode !== undefined;
 		if (onlyPermissionMode && input.permissionMode === existing.permissionMode) {
 			const dto = sessionDtoById(id);
@@ -1853,7 +2092,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				if (current === null) {
 					throw sessionNotFound();
 				}
-				if (current.status === "closed") {
+				if (current.status === "closed" && hasNonSettled) {
 					throw new AppError("session_closed", "The session is closed.", 409);
 				}
 				if (input.title !== undefined) {
@@ -1887,7 +2126,16 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					updateSession(ctx, tx, id, { permissionMode: "ask" });
 					authority.revokeSessionAutoGrants(tx, id);
 				}
-				bumpSessionRev(ctx, tx, id, createdAt, runtime.transientRev);
+				if (input.settled !== undefined) {
+					updateSession(ctx, tx, id, {
+						settledAt: input.settled ? createdAt : null,
+					});
+				}
+				if (onlySettled) {
+					bumpSessionRevQuiet(ctx, tx, id, runtime.transientRev);
+				} else {
+					bumpSessionRev(ctx, tx, id, createdAt, runtime.transientRev);
+				}
 				const result = findSessionById(tx, id);
 				if (result === null) {
 					throw sessionNotFound();
@@ -1896,10 +2144,15 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			},
 			undefined,
 		);
-		touchRuntimeRev(id, updated.rev);
-		const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
-		const active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
-		return toSessionDto(updated, headSeq, active?.id ?? null);
+		if (!onlySettled) {
+			touchRuntimeRev(id, updated.rev);
+		}
+		broadcastSession(id);
+		const dto = sessionDtoById(id);
+		if (dto === null) {
+			throw sessionNotFound();
+		}
+		return dto;
 	}
 
 	function buildReceipt(
@@ -2219,8 +2472,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					entry = authority.run(
 						"session.message",
 						{ origin: "operator", projectId: existing.projectId, sessionId: id },
-						(ctx, tx) =>
-							appendSessionEntry(ctx, tx, {
+						(ctx, tx) => {
+							updateSession(ctx, tx, id, { settledAt: null });
+							return appendSessionEntry(ctx, tx, {
 								sessionId: id,
 								turnId: activeTurn.id,
 								role: "user",
@@ -2231,7 +2485,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 								requestId: input.requestId,
 								createdAt,
 								minRev: runtime.transientRev,
-							}).entry,
+							}).entry;
+						},
 						undefined,
 					);
 					appended = true;
@@ -2290,6 +2545,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						if (title !== existing.title) {
 							updateSession(ctx, tx, id, { title });
 						}
+						updateSession(ctx, tx, id, { settledAt: null });
 						const turnRev = bumpSessionRev(
 							ctx,
 							tx,
@@ -2378,6 +2634,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					if (title !== rechecked.title) {
 						updateSession(ctx, tx, id, { title });
 					}
+					updateSession(ctx, tx, id, { settledAt: null });
 					const turnRev = bumpSessionRev(
 						ctx,
 						tx,
@@ -3059,9 +3316,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 
 	function fence(): void {
 		fenced = true;
+		stopSilentTimer();
 	}
 
 	function closeStreams(): void {
+		stopSilentTimer();
 		hub.closeAll();
 	}
 
@@ -3073,8 +3332,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				throw sessionNotFound();
 			}
 			if (existing.status === "closed") {
-				const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
-				return toSessionDto(existing, headSeq, null);
+				const dto = sessionDtoById(id);
+				if (dto === null) {
+					throw sessionNotFound();
+				}
+				return dto;
 			}
 			let active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
 			if (active?.status === "recovering") {
@@ -3084,8 +3346,11 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					throw sessionNotFound();
 				}
 				if (refreshed.status === "closed") {
-					const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
-					return toSessionDto(refreshed, headSeq, null);
+					const dto = sessionDtoById(id);
+					if (dto === null) {
+						throw sessionNotFound();
+					}
+					return dto;
 				}
 				active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
 			}
@@ -3232,9 +3497,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					);
 				});
 			}
-			const closed = unitOfWork(store, (tx) => findSessionById(tx, id));
-			const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
-			return toSessionDto(closed ?? existing, headSeq, null);
+			broadcastSession(id);
+			const dto = sessionDtoById(id);
+			if (dto === null) {
+				throw sessionNotFound();
+			}
+			return dto;
 		});
 	}
 
@@ -3315,6 +3583,22 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						lastActiveAt: createdAt,
 						createdAt,
 						closedAt: null,
+						worktreeProvider: null,
+						worktreePath: null,
+						worktreeLabel: null,
+						worktreeLeaseId: null,
+						worktreeLeaseHolder: null,
+						worktreeRootIdentity: null,
+						worktreeGitDir: null,
+						worktreeCommonDir: null,
+						worktreeBaseSha: null,
+						worktreeIgnoredManifest: null,
+						worktreeState: null,
+						worktreeReason: null,
+						handoffTurnId: null,
+						handoffRequestId: null,
+						handoffRequestedAt: null,
+						settledAt: null,
 					};
 					insertSession(ctx, tx, record);
 					const turnMap = new Map<string, SessionTurnRecord>();
@@ -3406,8 +3690,13 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			if (executorRef !== null) {
 				ensureSessionDefaultGrant(childId);
 			}
-			const head = unitOfWork(store, (tx) => maxEntrySeq(tx, childId));
-			return toSessionDto(finalChild, head, null);
+			void finalChild;
+			broadcastSession(childId);
+			const dto = sessionDtoById(childId);
+			if (dto === null) {
+				throw sessionNotFound();
+			}
+			return dto;
 		});
 	}
 
@@ -3476,6 +3765,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			data: approvalToDto(record),
 			rev: record.rev,
 		});
+		if (record.sourceType === "session") {
+			broadcastSession(record.sourceId);
+		}
 	}
 
 	function publishApprovalCreatedEvent(record: ApprovalRecord): void {
@@ -3484,6 +3776,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			data: approvalToDto(record),
 			rev: record.rev,
 		});
+		if (record.sourceType === "session") {
+			broadcastSession(record.sourceId);
+		}
 	}
 
 	function expireApprovalInTx(
@@ -4421,6 +4716,86 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		}
 	}
 
+	function stopSilentTimer(): void {
+		if (silentTimer !== null) {
+			clearInterval(silentTimer);
+			silentTimer = null;
+		}
+	}
+
+	function startSilentTimer(): void {
+		if (silentTimer !== null || fenced) {
+			return;
+		}
+		const intervalMs = deps.silentCheckMs ?? 5000;
+		if (intervalMs <= 0) {
+			return;
+		}
+		silentTimer = setInterval(() => {
+			if (fenced) {
+				return;
+			}
+			try {
+				const activeIds = unitOfWork(store, (tx) =>
+					listSessionRecords(tx)
+						.filter(
+							(session) =>
+								session.status === "open" &&
+								(findActiveTurn(tx, session.id) !== null ||
+									listQueuedTurns(tx, session.id).length > 0),
+						)
+						.map((session) => session.id),
+				);
+				for (const id of activeIds) {
+					maybeNotifyAgentState(id);
+				}
+			} catch (error) {
+				logLine(
+					`silent_check_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}, intervalMs);
+		silentTimer.unref?.();
+	}
+
+	function listSnapshotSessions(): readonly SessionDto[] {
+		return unitOfWork(store, (tx) => {
+			const rows = listSessionRecords(tx);
+			const open = rows.filter((session) => session.status === "open");
+			const chosen = new Set(open.map((session) => session.id));
+			const worktreePending = rows.filter(
+				(session) =>
+					!chosen.has(session.id) &&
+					(session.worktreeState === "releasing" || session.worktreeState === "preserved"),
+			);
+			for (const session of worktreePending) {
+				chosen.add(session.id);
+			}
+			const otherClosed = rows
+				.filter((session) => session.status === "closed" && !chosen.has(session.id))
+				.toSorted((left, right) => {
+					if (left.lastActiveAt === right.lastActiveAt) return left.id.localeCompare(right.id);
+					return left.lastActiveAt < right.lastActiveAt ? 1 : -1;
+				})
+				.slice(0, 50);
+			const otherClosedIds = new Set(otherClosed.map((session) => session.id));
+			const selected = rows.filter(
+				(session) => chosen.has(session.id) || otherClosedIds.has(session.id),
+			);
+			return selected.map((session) => {
+				const headSeq = maxEntrySeq(tx, session.id);
+				const active = findActiveTurn(tx, session.id);
+				return buildSessionDtoInTx(
+					tx,
+					session,
+					headSeq,
+					active?.id ?? null,
+					runtimes.get(session.id)?.lastActivityAt ?? null,
+				);
+			});
+		});
+	}
+
 	async function terminateShells(deadlineMs: number): Promise<void> {
 		abortAllToolCalls();
 		const remaining = deadlineMs - Date.now();
@@ -4432,6 +4807,8 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	async function closeExecutor(deadlineMs: number): Promise<void> {
 		await executor.close(deadlineMs);
 	}
+
+	startSilentTimer();
 
 	return {
 		createSession,
@@ -4453,6 +4830,16 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		countActiveSessions() {
 			return unitOfWork(store, (tx) => countActiveSessionRows(tx));
 		},
+		onSessionChanged(listener) {
+			sessionChangeListeners.add(listener);
+			return () => {
+				sessionChangeListeners.delete(listener);
+			};
+		},
+		notifySessionChanged(sessionId) {
+			broadcastSession(sessionId);
+		},
+		listSnapshotSessions,
 		hub,
 		terminateShells,
 		closeExecutor,

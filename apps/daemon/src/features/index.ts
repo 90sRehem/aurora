@@ -15,6 +15,7 @@ export {
 	type GrantAuthorityDeps,
 	type GrantAuthorityService,
 } from "./grant-authority/index";
+export { createDaemonEventsRoute, type DaemonEventsDeps } from "./daemon-events/index";
 export {
 	CONFIG_FILE_MAX_BYTES,
 	OMARCHY_AURORA_TEMPLATE,

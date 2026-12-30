@@ -17,30 +17,30 @@ export function TopBar(props: TopBarProps) {
 			height={1}
 			flexShrink={0}
 			flexDirection="row"
-			backgroundColor={props.background ?? palette.bg}
+			backgroundColor={props.background}
 		>
-			<text fg={palette.accent} bg={props.background ?? palette.bg}>
+			<text fg={palette.accent} bg={props.background}>
 				{"◧ "}
 			</text>
-			<text fg={palette.accent} bg={props.background ?? palette.bg}>
+			<text fg={palette.accent} bg={props.background}>
 				{"◆ aurora"}
 			</text>
-			<text fg={palette.fg} bg={props.background ?? palette.bg}>
+			<text fg={palette.fg} bg={props.background}>
 				{`  ${sanitizeDisplay(props.projectLabel)} · ${sanitizeDisplay(props.sessionTitle)}`}
 			</text>
-			<text fg={palette.fgDim} bg={props.background ?? palette.bg}>
+			<text fg={palette.fgDim} bg={props.background}>
 				{"  Ctrl+P · buscar…"}
 			</text>
 			<box flexGrow={1} backgroundColor={props.background ?? palette.bg} />
 			{props.pendingFleet > 0 ? (
-				<text fg={palette.warning} bg={props.background ?? palette.bg}>
+				<text fg={palette.warning} bg={props.background}>
 					{`⚡ ${props.pendingFleet} pendentes  `}
 				</text>
 			) : null}
-			<text fg={palette.accent} bg={props.background ?? palette.bg}>
+			<text fg={palette.accent} bg={props.background}>
 				{props.pendingApprovals > 0 ? `◨ ${props.pendingApprovals}` : "◨"}
 			</text>
-			<text fg={palette.fg} bg={props.background ?? palette.bg}>
+			<text fg={palette.fg} bg={props.background}>
 				{" "}
 			</text>
 		</box>

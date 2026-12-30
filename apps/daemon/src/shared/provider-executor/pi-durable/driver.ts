@@ -26,6 +26,7 @@ import type {
 	ExecutorEntry,
 	ExecutorEntryInput,
 	ExecutorEntryPart,
+	ModelInfo,
 	OpenConversationInput,
 	PreflightResult,
 	ProviderExecutor,
@@ -110,6 +111,34 @@ function parseModelRef(modelRef: string): { provider: string; modelId: string } 
 	return {
 		provider: modelRef.slice(0, slash),
 		modelId: modelRef.slice(slash + 1),
+	};
+}
+
+function modelInfoOf(
+	model: {
+		readonly id: string;
+		readonly name: string;
+		readonly provider: string;
+		readonly contextWindow: number;
+		readonly reasoning?: boolean;
+		readonly thinkingLevelMap?: Record<string, unknown>;
+	},
+	available: boolean,
+): ModelInfo {
+	const levels: ("low" | "medium" | "high")[] = [];
+	for (const level of ["low", "medium", "high"] as const) {
+		if (model.thinkingLevelMap === undefined || model.thinkingLevelMap[level] !== null) {
+			levels.push(level);
+		}
+	}
+	return {
+		ref: `${model.provider}/${model.id}`,
+		name: model.name,
+		provider: model.provider,
+		contextWindow: model.contextWindow,
+		reasoning: model.reasoning === true,
+		thinkingLevels: levels,
+		available,
 	};
 }
 
@@ -747,6 +776,16 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 		capabilities: { toolGate: true, steer: true, fork: true },
 		generation() {
 			return currentGeneration === "" ? `${instanceId}:0` : currentGeneration;
+		},
+		modelInfo(modelRef: string) {
+			const parsed = parseModelRef(modelRef);
+			if (parsed === null) return null;
+			const model = models.getModel(parsed.provider, parsed.modelId);
+			if (model === undefined) return null;
+			return modelInfoOf(model, status === "ready");
+		},
+		listModels() {
+			return models.getModels().map((model) => modelInfoOf(model, status === "ready"));
 		},
 		async ready(signal: AbortSignal): Promise<void> {
 			if (shuttingDown) {

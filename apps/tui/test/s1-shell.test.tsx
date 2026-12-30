@@ -62,6 +62,7 @@ function makeConfig(): ConfigView {
 		revision: 1,
 		theme: {
 			activeTheme: "catppuccin-mocha",
+			name: "catppuccin-mocha",
 			source: "preset",
 			mode: "dark",
 			palette,
@@ -81,6 +82,8 @@ function makeConfig(): ConfigView {
 			},
 		},
 		keymap: {},
+		workspace: { projectsRoot: "~/Projects" },
+		ui: { leaderUi: "both", terminalTimeoutSeconds: 600 },
 		overrideActive: false,
 		errors: [],
 	};
@@ -104,6 +107,10 @@ function makeSession(overrides: Partial<Session> = {}): Session {
 		lastActiveAt: "2026-12-30T10:00:00.000Z",
 		createdAt: "2026-12-30T09:00:00.000Z",
 		closedAt: null,
+		settled: false,
+		agentState: "idle",
+		context: null,
+		worktree: null,
 		...overrides,
 	};
 }
@@ -136,6 +143,17 @@ class FakeClient implements AuroraClient {
 	nextSessionId = "ses_new";
 	configCalls = 0;
 
+	async getHealth() {
+		return {
+			status: "ok" as const,
+			protocolVersion: 2,
+			instanceId: "inst-1",
+			pid: 1,
+			uptimeMs: 1,
+			activeSessions: 0,
+			pendingApprovals: 0,
+		};
+	}
 	async getConfig(): Promise<ConfigView> {
 		this.configCalls += 1;
 		return this.config;

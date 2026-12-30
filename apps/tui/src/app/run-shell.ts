@@ -19,6 +19,9 @@ export type RunTuiSessionOptions = {
 	readonly client: AuroraClient;
 	readonly initialCwd: string;
 	readonly statePath: string | null;
+	readonly initialInstanceId?: string | null;
+	readonly rediscover?: () => Promise<{ readonly baseUrl: string; readonly token: string; readonly instanceId?: string | null } | null>;
+	readonly createClient?: (target: { readonly baseUrl: string; readonly token: string; readonly instanceId?: string | null }) => AuroraClient;
 	readonly stderr?: { write(text: string): unknown };
 	readonly createRootImpl?: (renderer: RendererLike) => Root;
 	readonly installSignals?: boolean;

@@ -70,7 +70,9 @@ export type CockpitState = {
 	readonly confirm: ConfirmState;
 	readonly statusMessage: string | null;
 	readonly banner: string | null;
+	readonly connectionBanner: string | null;
 	readonly connected: boolean;
+	readonly instanceId: string | null;
 	readonly daemonVersion: number;
 	readonly lastSeq: number;
 	readonly sessionListVersion: number;

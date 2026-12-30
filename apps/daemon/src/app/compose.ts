@@ -10,6 +10,7 @@ import {
 	findSessionById,
 	findTurnById,
 	sessionMigrations,
+	sessionWorktreeMigrations,
 } from "../entities/session";
 import { themeOverrideMigrations } from "../entities/theme-override";
 import {
@@ -25,6 +26,7 @@ import {
 	listApprovalsRoute,
 	resolveApprovalRoute,
 } from "../features/approval-queue";
+import { createDaemonEventsRoute } from "../features/daemon-events";
 import {
 	abortSessionRoute,
 	closeSessionRoute,
@@ -63,6 +65,7 @@ export function composedMigrations(): readonly Migration[] {
 		...sessionMigrations,
 		...authoritySessionMigrations,
 		...approvalMigrations,
+		...sessionWorktreeMigrations,
 	];
 }
 
@@ -236,8 +239,24 @@ export function createComposedPrepare(
 			redaction: redactor,
 			hub: piSessionService.hub,
 			effectEligibility,
+			onApprovalChanged(sourceType, sourceId) {
+				if (sourceType === "session") {
+					piSessionService.notifySessionChanged(sourceId);
+				}
+			},
 			now: context.now,
 			logger,
+		});
+		let lastPublishedConfigRevision = 0;
+		const unsubscribeConfig = configService.onSnapshot((snapshot) => {
+			if (snapshot.revision <= lastPublishedConfigRevision) {
+				return;
+			}
+			lastPublishedConfigRevision = snapshot.revision;
+			piSessionService.hub.publish("daemon", { event: "config", data: snapshot });
+		});
+		const unsubscribeSession = piSessionService.onSessionChanged((session) => {
+			piSessionService.hub.publish("daemon", { event: "session", data: session });
 		});
 		context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
 		context.admission.registerProbe(
@@ -248,6 +267,8 @@ export function createComposedPrepare(
 		configService.loadInitial();
 		configService.startWatching();
 		context.registerShutdownHook(() => {
+			unsubscribeConfig();
+			unsubscribeSession();
 			configService.stop();
 			piSessionService.fence();
 			piSessionService.closeStreams();
@@ -281,6 +302,13 @@ export function createComposedPrepare(
 				approvalEventsRoute(approvalQueueService),
 				sendMessageRoute(piSessionService),
 				sessionEventsRoute(piSessionService),
+				createDaemonEventsRoute({
+					hub: piSessionService.hub,
+					redactor,
+					getConfig: () => configService.getConfig(),
+					getSessionsSnapshot: () => piSessionService.listSnapshotSessions(),
+					countPendingApprovals: () => approvalQueueService.countPending(),
+				}),
 			],
 			redaction: {
 				redactText: (text) => redactor.redact(text),

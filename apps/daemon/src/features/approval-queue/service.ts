@@ -47,6 +47,7 @@ export type ApprovalQueueServiceDeps = {
 	readonly redaction: Redactor;
 	readonly hub?: SseHub;
 	readonly effectEligibility?: EffectEligibility;
+	readonly onApprovalChanged?: (sourceType: "session" | "factory_run", sourceId: string) => void;
 	readonly now?: () => Date;
 	readonly logger?: ApprovalQueueLogger;
 };
@@ -441,6 +442,7 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 		);
 		if (outcome.kind === "expired") {
 			publishResolved(outcome.approval);
+			deps.onApprovalChanged?.(outcome.approval.sourceType, outcome.approval.sourceId);
 			throw new AppError(
 				"approval_already_resolved",
 				"The approval is no longer eligible.",
@@ -450,6 +452,7 @@ export function createApprovalQueueService(deps: ApprovalQueueServiceDeps): Appr
 		}
 		const updated = outcome.approval;
 		publishResolved(updated);
+		deps.onApprovalChanged?.(updated.sourceType, updated.sourceId);
 		const owner = owners.get(updated.sourceType);
 		if (owner === undefined) {
 			logLine("approval_owner_missing");

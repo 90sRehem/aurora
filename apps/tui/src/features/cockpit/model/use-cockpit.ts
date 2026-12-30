@@ -5,6 +5,7 @@ import type { TextareaRenderable } from "@opentui/core";
 import {
 	sanitizeDisplay,
 	chordFromKeyEvent,
+	layoutFor,
 	resolveKeymap,
 	KEYBIND_SCOPES,
 	type KeybindMap,
@@ -13,12 +14,19 @@ import {
 import type { ConfigView, Entry, Session, Turn } from "@aurora/contracts";
 import {
 	ApiRequestError,
+	createHttpAuroraClient,
 	requestId,
 	type AuroraClient,
 } from "../../../shared/api";
 import { readUiState, writeUiState, type StoredUiState } from "../../../shared/state-file";
 import type { CockpitController, CockpitState, CockpitOverlay } from "./types";
 import type { FocusPane, RightTab, ShellMode } from "./types-enums";
+
+export type ReconnectTarget = {
+	readonly baseUrl: string;
+	readonly token: string;
+	readonly instanceId?: string | null;
+};
 
 export type CockpitOptions = {
 	readonly client: AuroraClient;
@@ -29,7 +37,23 @@ export type CockpitOptions = {
 	readonly onError?: (error: unknown) => void;
 	readonly writeState?: (path: string, state: StoredUiState) => void;
 	readonly now?: () => number;
+	readonly initialInstanceId?: string | null;
+	readonly rediscover?: () => Promise<ReconnectTarget | null>;
+	readonly createClient?: (target: ReconnectTarget) => AuroraClient;
 };
+
+function formatRetrySeconds(ms: number): string {
+	const seconds = ms / 1000;
+	if (Number.isInteger(seconds)) return String(seconds);
+	return String(seconds).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function configBannerOf(config: ConfigView | null): string | null {
+	if (config === null) return null;
+	const first = config.errors[0];
+	if (first === undefined || first.code !== "config_invalid") return null;
+	return formatConfigError(config);
+}
 
 function errorCodeOf(error: unknown): string {
 	if (error instanceof ApiRequestError) {
@@ -109,11 +133,23 @@ const INSERT_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 export function useCockpit(options: CockpitOptions): CockpitController {
-	const { client, onQuit } = options;
+	const { onQuit } = options;
+	const onError = options.onError;
+	const initialCwd = options.initialCwd;
+	const statePath = options.statePath;
+	const writeState = options.writeState;
+	const rediscover = options.rediscover;
+	const createClient =
+		options.createClient ??
+		((target: ReconnectTarget) =>
+			createHttpAuroraClient({ baseUrl: target.baseUrl, token: target.token }));
 	const now = options.now ?? (() => Date.now());
 	const dimensions = useTerminalDimensions();
 	const composerRef = useRef<TextareaRenderable | null>(null);
-	const initialStored = options.initialState ?? (options.statePath === null ? readUiState("") : readUiState(options.statePath));
+	const clientRef = useRef<AuroraClient>(options.client);
+	const [clientEpoch, setClientEpoch] = useState(0);
+	const client = clientRef.current;
+	const initialStored = options.initialState ?? (statePath === null ? readUiState("") : readUiState(statePath));
 	const [state, setState] = useState<CockpitState>(() => ({
 		booted: false,
 		config: null,
@@ -137,7 +173,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		confirm: { kind: "none" },
 		statusMessage: null,
 		banner: null,
+		connectionBanner: null,
 		connected: true,
+		instanceId: options.initialInstanceId ?? null,
 		daemonVersion: 2,
 		lastSeq: 0,
 		sessionListVersion: 0,
@@ -149,10 +187,29 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 	const abortControllerRef = useRef<AbortController | null>(null);
 	const approvalControllerRef = useRef<AbortController | null>(null);
 	const daemonControllerRef = useRef<AbortController | null>(null);
-
+	const configOkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const reconnectAttemptRef = useRef(0);
+	const reconnectStoppedRef = useRef(false);
+	const instanceIdRef = useRef<string | null>(options.initialInstanceId ?? null);
+	const bootedRef = useRef(false);
+	const attemptReconnectRef = useRef<() => Promise<void>>(async () => {});
 	const patch = useCallback((updater: (current: CockpitState) => CockpitState) => {
 		setState((current) => updater(current));
 	}, []);
+
+	const showConfigOk = useCallback(() => {
+		if (configOkTimerRef.current !== null) {
+			clearTimeout(configOkTimerRef.current);
+		}
+		patch((current) => ({ ...current, statusMessage: "config: ok" }));
+		configOkTimerRef.current = setTimeout(() => {
+			configOkTimerRef.current = null;
+			patch((current) =>
+				current.statusMessage === "config: ok" ? { ...current, statusMessage: null } : current,
+			);
+		}, 3000);
+	}, [patch]);
 
 	const setStored = useCallback(
 		(updater: (stored: StoredUiState) => StoredUiState) => {
@@ -262,23 +319,33 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						sessions.some((session) => session.id === current.activeSessionId)
 							? current.activeSessionId
 							: (firstOpenSession(sessions, current.stored.activeSessionId)?.id ?? null);
+					const activeChanged = activeId !== current.activeSessionId;
+					const nextActive = sessions.find((session) => session.id === activeId) ?? null;
 					return {
 						...current,
 						config: config ?? current.config,
 						sessions,
 						activeSessionId: activeId,
+						activeProjectId: activeChanged
+							? (nextActive?.projectId ?? null)
+							: current.activeProjectId,
 						connected: true,
-						banner: config !== null && config.errors.length > 0 ? formatConfigError(config) : null,
+						connectionBanner: null,
+						banner: config !== null ? configBannerOf(config) : current.banner,
+						...(activeChanged ? { entries: [], turns: [], fragment: null, lastSeq: 0 } : {}),
 					};
 				});
 				return;
 			}
 			if (event.event === "config" && isRecord(data)) {
 				const config = data as unknown as ConfigView;
+				if (config.errors.length === 0) {
+					showConfigOk();
+				}
 				setState((current) => ({
 					...current,
 					config,
-					banner: config.errors.length > 0 ? formatConfigError(config) : null,
+					banner: configBannerOf(config),
 				}));
 				return;
 			}
@@ -291,7 +358,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				}));
 			}
 		},
-		[],
+		[showConfigOk],
 	);
 
 	const applyApprovalEvent = useCallback(
@@ -347,58 +414,165 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		[applyApprovalEvent],
 	);
 
-	const bootedRef = useRef(false);
-	useEffect(() => {
-		if (bootedRef.current) {
+
+	const loadInitial = useCallback(async (activeClient: AuroraClient): Promise<void> => {
+		const [health, config, sessions, projects, approvals] = await Promise.all([
+			activeClient.getHealth().catch(() => null),
+			activeClient.getConfig(),
+			activeClient.getSessions(),
+			activeClient.getProjects(),
+			activeClient.getApprovals().catch(() => ({ approvals: [], pendingCount: 0, rev: 0 })),
+		]);
+		if (health !== null) {
+			instanceIdRef.current = health.instanceId;
+		}
+		const stored = stateRef.current.stored;
+		const active = firstOpenSession(sessions, stored.activeSessionId);
+		bootedRef.current = true;
+		setState((current) => ({
+			...current,
+			booted: true,
+			config,
+			sessions,
+			projects,
+			approvals: approvals.approvals,
+			activeSessionId: active?.id ?? null,
+			activeProjectId: active?.projectId ?? null,
+			entries: [],
+			turns: [],
+			fragment: null,
+			lastSeq: 0,
+			mode: "INSERT",
+			focus: "chat",
+			banner: configBannerOf(config),
+			connectionBanner: null,
+			connected: true,
+			instanceId: instanceIdRef.current,
+			daemonVersion: health?.protocolVersion ?? current.daemonVersion,
+			stored: { ...current.stored, activeSessionId: active?.id ?? null },
+		}));
+	}, []);
+
+	const scheduleReconnect = useCallback(() => {
+		if (quitRef.current || reconnectStoppedRef.current) return;
+		if (reconnectTimerRef.current !== null) return;
+		const delays = [250, 500, 1000, 2000, 4000, 8000];
+		const index = Math.min(reconnectAttemptRef.current, delays.length - 1);
+		const delay = delays[index] ?? 8000;
+		reconnectAttemptRef.current = Math.min(index + 1, delays.length - 1);
+		setState((current) => ({
+			...current,
+			connected: false,
+			connectionBanner: `daemon desconectado - reconectando em ${formatRetrySeconds(delay)}s`,
+		}));
+		reconnectTimerRef.current = setTimeout(() => {
+			reconnectTimerRef.current = null;
+			void attemptReconnectRef.current();
+		}, delay);
+	}, []);
+
+	const handleDisconnect = useCallback(() => {
+		if (quitRef.current || reconnectStoppedRef.current) return;
+		abortControllerRef.current?.abort();
+		approvalControllerRef.current?.abort();
+		daemonControllerRef.current?.abort();
+		scheduleReconnect();
+	}, [scheduleReconnect]);
+
+	const attemptReconnect = useCallback(async (): Promise<void> => {
+		if (quitRef.current || reconnectStoppedRef.current) return;
+		let target: ReconnectTarget | null = null;
+		try {
+			target = rediscover === undefined ? null : await rediscover();
+		} catch {
+			target = null;
+		}
+		if (target === null) {
+			scheduleReconnect();
 			return;
 		}
-		bootedRef.current = true;
-		let cancelled = false;
-		async function boot(): Promise<void> {
-			try {
-				const [config, sessions, projects, approvals] = await Promise.all([
-					client.getConfig(),
-					client.getSessions(),
-					client.getProjects(),
-					client.getApprovals().catch(() => ({ approvals: [], pendingCount: 0, rev: 0 })),
-				]);
-				if (cancelled) {
-					return;
-				}
-				const stored = stateRef.current.stored;
-				const active = firstOpenSession(sessions, stored.activeSessionId);
-				setState((current) => ({
-					...current,
-					booted: true,
-					config,
-					sessions,
-					projects,
-					approvals: approvals.approvals,
-					activeSessionId: active?.id ?? null,
-					activeProjectId: active?.projectId ?? null,
-					mode: "INSERT",
-					focus: "chat",
-					banner: config.errors.length > 0 ? formatConfigError(config) : null,
-					stored: { ...current.stored, activeSessionId: active?.id ?? null },
-				}));
-			} catch (error) {
-				if (cancelled) {
-					return;
-				}
-				options.onError?.(error);
-				setState((current) => ({
-					...current,
-					booted: true,
-					connected: false,
-					statusMessage: `erro: ${sanitizeDisplay(errorCodeOf(error))}`,
-				}));
-			}
+		let nextClient: AuroraClient;
+		try {
+			nextClient = createClient(target);
+		} catch {
+			scheduleReconnect();
+			return;
 		}
-		void boot();
+		try {
+			const health = await nextClient.getHealth();
+			if (health.protocolVersion !== 2) {
+				reconnectStoppedRef.current = true;
+				setState((current) => ({
+					...current,
+					connected: false,
+					connectionBanner: `daemon protocolo ${health.protocolVersion}; pare com aurora daemon stop (recusa com turnos ativos)`,
+				}));
+				return;
+			}
+			const previousInstance = instanceIdRef.current;
+			const instanceChanged =
+				previousInstance !== null && previousInstance !== health.instanceId;
+			const wasBooted = bootedRef.current;
+			instanceIdRef.current = health.instanceId;
+			clientRef.current = nextClient;
+			reconnectAttemptRef.current = 0;
+			setState((current) => ({
+				...current,
+				connected: true,
+				connectionBanner: null,
+				daemonVersion: health.protocolVersion,
+				instanceId: health.instanceId,
+			}));
+			setClientEpoch((value) => value + 1);
+			if (!wasBooted) {
+				await loadInitial(nextClient);
+				return;
+			}
+			if (instanceChanged || previousInstance === null) {
+				const [sessions, approvals] = await Promise.all([
+					nextClient.getSessions(),
+					nextClient.getApprovals().catch(() => ({ approvals: [], pendingCount: 0, rev: 0 })),
+				]);
+				if (clientRef.current === nextClient) {
+					setState((current) => {
+						const active =
+							sessions.find((session) => session.id === current.activeSessionId) ??
+							firstOpenSession(sessions, current.stored.activeSessionId);
+						return {
+							...current,
+							sessions,
+							approvals: approvals.approvals,
+							activeSessionId: active?.id ?? null,
+							activeProjectId: active?.projectId ?? null,
+						};
+					});
+				}
+			}
+		} catch (error) {
+			onError?.(error);
+			scheduleReconnect();
+		}
+	}, [createClient, loadInitial, onError, rediscover, scheduleReconnect]);
+
+	attemptReconnectRef.current = attemptReconnect;
+
+	useEffect(() => {
+		if (bootedRef.current) return;
+		let cancelled = false;
+		const run = async (): Promise<void> => {
+			try {
+				await loadInitial(clientRef.current);
+			} catch (error) {
+				if (cancelled) return;
+				onError?.(error);
+				scheduleReconnect();
+			}
+		};
+		void run();
 		return () => {
 			cancelled = true;
 		};
-	}, [client, options]);
+	}, [loadInitial, onError, scheduleReconnect]);
 
 	useEffect(() => {
 		const activeId = state.activeSessionId;
@@ -408,11 +582,13 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		}
 		const controller = new AbortController();
 		abortControllerRef.current = controller;
+		const activeClient = client;
+		const after = stateRef.current.lastSeq > 0 ? stateRef.current.lastSeq : null;
 		const run = async (): Promise<void> => {
 			try {
-				await client.openSessionEvents(
+				await activeClient.openSessionEvents(
 					activeId,
-					null,
+					after,
 					(event) => {
 						if (!controller.signal.aborted) {
 							applySessionEvent(activeId, event);
@@ -420,9 +596,13 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 					},
 					controller.signal,
 				);
+				if (!controller.signal.aborted) {
+					handleDisconnect();
+				}
 			} catch (error) {
 				if (!controller.signal.aborted) {
-					options.onError?.(error);
+					onError?.(error);
+					handleDisconnect();
 				}
 			}
 		};
@@ -430,28 +610,33 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		return () => {
 			controller.abort();
 		};
-	}, [client, state.activeSessionId, applySessionEvent, options]);
+	}, [client, clientEpoch, state.activeSessionId, applySessionEvent, handleDisconnect, onError]);
 
 	useEffect(() => {
 		const controller = new AbortController();
 		approvalControllerRef.current = controller;
+		const activeClient = client;
 		const run = async (): Promise<void> => {
 			try {
-				await client.openApprovalEvents(
+				await activeClient.openApprovalEvents(
 					(event) => {
 						if (!controller.signal.aborted) applyApprovalEvent(event);
 					},
 					controller.signal,
 				);
+				if (!controller.signal.aborted) handleDisconnect();
 			} catch (error) {
-				if (!controller.signal.aborted) options.onError?.(error);
+				if (!controller.signal.aborted) {
+					onError?.(error);
+					handleDisconnect();
+				}
 			}
 		};
 		void run();
 		return () => {
 			controller.abort();
 		};
-	}, [client, applyApprovalEvent, options]);
+	}, [client, clientEpoch, applyApprovalEvent, handleDisconnect, onError]);
 
 	useEffect(() => {
 		if (!state.booted) {
@@ -459,29 +644,34 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		}
 		const controller = new AbortController();
 		daemonControllerRef.current = controller;
+		const activeClient = client;
 		const run = async (): Promise<void> => {
 			try {
-				await client.openDaemonEvents(
+				await activeClient.openDaemonEvents(
 					(event) => {
 						if (!controller.signal.aborted) applyDaemonEvent(event);
 					},
 					controller.signal,
 				);
+				if (!controller.signal.aborted) handleDisconnect();
 			} catch (error) {
-				if (!controller.signal.aborted) options.onError?.(error);
+				if (!controller.signal.aborted) {
+					onError?.(error);
+					handleDisconnect();
+				}
 			}
 		};
 		void run();
 		return () => {
 			controller.abort();
 		};
-	}, [client, state.booted, applyDaemonEvent, options]);
+	}, [client, clientEpoch, state.booted, applyDaemonEvent, handleDisconnect, onError]);
 
 	useEffect(() => {
-		if (!state.booted || options.statePath === null) {
+		if (!state.booted || statePath === null) {
 			return;
 		}
-		const path = options.statePath;
+		const path = statePath;
 		const stored: StoredUiState = {
 			...state.stored,
 			activeSessionId: state.activeSessionId,
@@ -495,18 +685,43 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				tab: state.rightTab,
 			},
 		};
-		const writer = options.writeState ?? writeUiState;
+		const writer = writeState ?? writeUiState;
 		const timer = setTimeout(() => {
 			try {
 				writer(path, stored);
 			} catch (error) {
-				options.onError?.(error);
+				onError?.(error);
 			}
 		}, 120);
 		return () => {
 			clearTimeout(timer);
 		};
-	}, [options, state.booted, state.stored, state.activeSessionId, state.centerTab, state.rightTab]);
+	}, [
+		state.booted,
+		state.stored,
+		state.activeSessionId,
+		state.centerTab,
+		state.rightTab,
+		statePath,
+		writeState,
+		onError,
+	]);
+
+	useEffect(() => {
+		return () => {
+			if (configOkTimerRef.current !== null) {
+				clearTimeout(configOkTimerRef.current);
+				configOkTimerRef.current = null;
+			}
+			if (reconnectTimerRef.current !== null) {
+				clearTimeout(reconnectTimerRef.current);
+				reconnectTimerRef.current = null;
+			}
+			abortControllerRef.current?.abort();
+			approvalControllerRef.current?.abort();
+			daemonControllerRef.current?.abort();
+		};
+	}, []);
 
 	const keymap = useMemo<KeybindMap>(() => {
 		const fallback = resolveKeymap();
@@ -533,6 +748,10 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			return;
 		}
 		quitRef.current = true;
+		if (reconnectTimerRef.current !== null) {
+			clearTimeout(reconnectTimerRef.current);
+			reconnectTimerRef.current = null;
+		}
 		abortControllerRef.current?.abort();
 		approvalControllerRef.current?.abort();
 		daemonControllerRef.current?.abort();
@@ -552,7 +771,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		let sessionId = current.activeSessionId;
 		try {
 			if (sessionId === null) {
-				const created = await client.createSession({ cwd: options.initialCwd });
+				const created = await client.createSession({ cwd: initialCwd });
 				sessionId = created.id;
 				setState((prev) => ({
 					...prev,
@@ -586,7 +805,7 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				statusMessage: disconnected ? "sem conexão - mensagem não enviada" : `erro: ${code}`,
 			}));
 		}
-	}, [client, options.initialCwd, setStatusMessage]);
+	}, [client, initialCwd, setStatusMessage]);
 
 	const abortActive = useCallback(async () => {
 		const current = stateRef.current;
@@ -682,6 +901,73 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			right: { ...stored.right, mode: stored.right.mode === "hidden" ? "expanded" : "hidden" },
 		}));
 	}, [setStored]);
+
+	const toggleSettle = useCallback(async () => {
+		const current = stateRef.current;
+		const active = current.sessions.find((session) => session.id === current.activeSessionId);
+		if (active === undefined) {
+			setStatusMessage("nenhuma sessão ativa");
+			return;
+		}
+		try {
+			const updated = await client.updateSession(active.id, { settled: !active.settled });
+			setState((prev) => ({
+				...prev,
+				sessions: replaceSession(prev.sessions, updated),
+			}));
+		} catch (error) {
+			setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+		}
+	}, [client, setStatusMessage]);
+
+	const adjustSidebar = useCallback(
+		(delta: number) => {
+			const current = stateRef.current;
+			const cols = dimensions.width;
+			const editorOpen =
+				current.stored.center.editorPath !== null || current.centerTab === "editor";
+			const splitOpen = editorOpen && current.centerTab === "editor";
+			const minCenter = splitOpen && cols >= 120 ? 64 : 40;
+			const layout = layoutFor(cols, {
+				left: { mode: current.stored.left.mode, width: current.stored.left.width },
+				right: { mode: current.stored.right.mode, width: current.stored.right.width },
+				center: { tab: current.centerTab },
+				editor: { open: editorOpen, splitOpen },
+				editorSplitOpen: splitOpen,
+				smartZoneCollapsed: current.stored.smartZoneCollapsed,
+			});
+			const leftFocused = current.focus === "sessions" || current.focus === "projects";
+			const rightFocused =
+				current.focus === "needs" ||
+				current.focus === "files" ||
+				current.focus === "diff" ||
+				current.focus === "limits";
+			if (leftFocused && current.stored.left.mode === "expanded" && cols >= 120) {
+				const rightWidth = layout.right.mode === "hidden" ? 0 : layout.right.width;
+				const maxByCenter = cols - rightWidth - minCenter;
+				const wanted = current.stored.left.width + delta;
+				const next = Math.min(42, Math.max(18, wanted), maxByCenter);
+				if (next >= 18 && next !== current.stored.left.width) {
+					setStored((stored) => ({
+						...stored,
+						left: { ...stored.left, width: next },
+					}));
+				}
+			} else if (rightFocused && current.stored.right.mode !== "hidden" && cols >= 120) {
+				const leftWidth = layout.left.mode === "hidden" ? 0 : layout.left.width;
+				const maxByCenter = cols - leftWidth - minCenter;
+				const wanted = current.stored.right.width + delta;
+				const next = Math.min(60, Math.max(28, wanted), maxByCenter);
+				if (next >= 28 && next !== current.stored.right.width) {
+					setStored((stored) => ({
+						...stored,
+						right: { ...stored.right, width: next },
+					}));
+				}
+			}
+		},
+		[dimensions.width, setStored],
+	);
 
 	const setLeftWidth = useCallback(
 		(width: number) => {
@@ -897,11 +1183,42 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				case "toggle_terminal":
 					setStatusMessage("terminal da worktree: em breve");
 					return;
+				case "settle":
+					void toggleSettle();
+					return;
+				case "toggle_settled":
+					setStored((stored) => ({
+						...stored,
+						left: { ...stored.left, showSettled: !stored.left.showSettled },
+					}));
+					return;
+				case "sidebar_narrow":
+					adjustSidebar(-2);
+					return;
+				case "sidebar_widen":
+					adjustSidebar(2);
+					return;
+				case "toggle_section":
+				case "new_session":
+				case "register_project":
+					setStatusMessage(null);
+					return;
 				default:
 					runLeaderAction(action);
 			}
 		},
-		[abortActive, cycleLeftSidebar, quit, runLeaderAction, setStatusMessage, submitDraft, toggleRightSidebar],
+		[
+			abortActive,
+			adjustSidebar,
+			cycleLeftSidebar,
+			quit,
+			runLeaderAction,
+			setStatusMessage,
+			setStored,
+			submitDraft,
+			toggleRightSidebar,
+			toggleSettle,
+		],
 	);
 
 	useKeyboard((key) => {
@@ -1033,9 +1350,11 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 								? "board"
 								: current.focus === "chat"
 									? "chat"
-									: current.focus === "terminal"
-										? "terminal"
-										: null;
+									: current.focus === "sessions" || current.focus === "projects"
+										? "navigation"
+										: current.focus === "terminal"
+											? "terminal"
+											: null;
 		const scopedActions = focusScope === null ? [] : actionsForKeymap(keymap, focusScope, chord);
 		if (scopedActions.length > 0) {
 			const onlyCommandBar =

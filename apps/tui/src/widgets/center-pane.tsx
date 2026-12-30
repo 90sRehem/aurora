@@ -49,7 +49,7 @@ function entryGlyph(entry: Entry): string {
 export function CenterPane(props: CenterPaneProps) {
 	const { controller, palette } = props;
 	const state = controller.state;
-	const bg = props.background ?? palette.bg;
+	const bg = props.background;
 	const composerFocused =
 		props.mode === "INSERT" &&
 		props.focus === "chat" &&
@@ -57,7 +57,7 @@ export function CenterPane(props: CenterPaneProps) {
 		state.overlay.kind === "none" &&
 		state.form.kind === "none" &&
 		state.confirm.kind === "none";
-	const inputBg = palette.surface;
+	const inputBg = bg;
 	const tabItems = ["1 Chat", "2 Board", "3 Editor"];
 	if (props.centerTab === "chat") {
 		return (

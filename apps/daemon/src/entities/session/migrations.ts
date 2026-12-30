@@ -69,3 +69,30 @@ export const sessionMigrations: readonly Migration[] = [
 		],
 	},
 ];
+
+export const sessionWorktreeMigrations: readonly Migration[] = [
+	{
+		version: 9,
+		name: "session_worktree_and_settled",
+		statements: [
+			`ALTER TABLE session ADD COLUMN worktree_provider TEXT NULL CHECK (worktree_provider IN ('fob','git'));`,
+			`ALTER TABLE session ADD COLUMN worktree_path TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_label TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_lease_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_lease_holder TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_root_identity TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_git_dir TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_common_dir TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_base_sha TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_ignored_manifest TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_state TEXT NULL CHECK (worktree_state IN ('leased','releasing','discarding','released','preserved','lost'));`,
+			`ALTER TABLE session ADD COLUMN worktree_reason TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_turn_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_request_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_requested_at TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN settled_at TEXT NULL;`,
+			`CREATE UNIQUE INDEX idx_session_worktree_live_lease ON session (worktree_lease_id) WHERE worktree_state IN ('leased','releasing','discarding','preserved');`,
+			`CREATE INDEX idx_session_worktree_path ON session (worktree_path) WHERE worktree_path IS NOT NULL;`,
+		],
+	},
+];

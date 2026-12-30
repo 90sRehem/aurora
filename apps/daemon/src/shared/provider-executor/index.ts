@@ -156,6 +156,16 @@ export type AuroraToolRuntime = {
 	execute(request: AuroraToolExecuteRequest): Promise<AuroraToolExecuteResult>;
 };
 
+export type ModelInfo = {
+	readonly ref: string;
+	readonly name: string;
+	readonly provider: string;
+	readonly contextWindow: number;
+	readonly reasoning: boolean;
+	readonly thinkingLevels: readonly ThinkingLevel[];
+	readonly available: boolean;
+};
+
 export type ProviderExecutorCapabilities = {
 	readonly toolGate: boolean;
 	readonly steer: boolean;
@@ -168,6 +178,8 @@ export type ProviderExecutor = {
 	generation(): string;
 	ready(signal: AbortSignal): Promise<void>;
 	preflight(modelRef: string, thinkingLevel: ThinkingLevel): Promise<PreflightResult>;
+	modelInfo(modelRef: string): ModelInfo | null;
+	listModels(): readonly ModelInfo[];
 	openConversation(input: OpenConversationInput): Promise<{ readonly executorRef: string }>;
 	startTurn(input: StartTurnInput, sink: TurnSink): Promise<"accepted" | "idle">;
 	abort(executorRef: string): Promise<void>;
@@ -200,6 +212,12 @@ export function createRefusingExecutor(): ProviderExecutor {
 				code: "provider_not_configured",
 				detail: "executor_unavailable",
 			};
+		},
+		modelInfo() {
+			return null;
+		},
+		listModels() {
+			return [];
 		},
 		async openConversation() {
 			throw new Error("executor_unavailable");

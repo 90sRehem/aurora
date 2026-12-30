@@ -18,7 +18,7 @@ export type StatusBarProps = {
 
 export function StatusBar(props: StatusBarProps) {
 	const palette = props.palette;
-	const bg = props.background ?? palette.bg;
+	const bg = props.background;
 	const modeColor =
 		props.mode === "INSERT" ? palette.info : props.mode === "TERM" ? palette.info : palette.accent;
 	const theme = props.config.theme;

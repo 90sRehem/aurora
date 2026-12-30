@@ -67,13 +67,11 @@ export function ShellFrame(props: ShellFrameProps) {
 	});
 	const labels = projectLabelOf(controller);
 	const activeSession = state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
-	const pendingFleet = state.sessions.filter((session) => {
-		const extended = session as typeof session & { agentState?: string; settled?: boolean };
-		return (
-			extended.settled !== true &&
-			(extended.agentState === "needs_input" || extended.agentState === "errored")
-		);
-	}).length;
+	const pendingFleet = state.sessions.filter(
+		(session) =>
+			!session.settled &&
+			(session.agentState === "needs_input" || session.agentState === "errored"),
+	).length;
 	const leftFocused = state.focus === "sessions" || state.focus === "projects";
 	const centerFocused =
 		state.focus === "chat" || state.focus === "board" || state.focus === "editor";
@@ -94,17 +92,33 @@ export function ShellFrame(props: ShellFrameProps) {
 	const rightWidth = layout.right.drawer ? 0 : layout.right.width;
 	const showLeft = leftMode !== "hidden" && leftWidth > 0;
 	const showRight = layout.right.mode !== "hidden" && rightWidth > 0;
+	const topBackground =
+		config.background.mode === "off" ? undefined : (config.background.resolved ?? undefined);
 	return (
-		<box width="100%" height="100%" flexDirection="column" backgroundColor={palette.bg}>
+		<box width="100%" height="100%" flexDirection="column">
 			<TopBar
 				palette={palette}
-				background={undefined}
+				background={topBackground}
 				projectLabel={labels.projectLabel}
 				sessionTitle={labels.sessionTitle}
 				pendingFleet={pendingFleet}
 				pendingApprovals={state.approvals.length}
 			/>
-			<box flexGrow={1} flexDirection="row" backgroundColor={palette.bg} overflow="hidden">
+			{state.connectionBanner !== null ? (
+				<box height={1} flexShrink={0} backgroundColor={palette.bg}>
+					<text fg={palette.warning} bg={palette.bg} wrapMode="none" truncate>
+						{sanitizeDisplay(state.connectionBanner)}
+					</text>
+				</box>
+			) : null}
+			{state.banner !== null ? (
+				<box height={1} flexShrink={0} backgroundColor={palette.bg}>
+					<text fg={palette.error} bg={palette.bg} wrapMode="none" truncate>
+						{sanitizeDisplay(state.banner)}
+					</text>
+				</box>
+			) : null}
+			<box flexGrow={1} flexDirection="row" overflow="hidden">
 				{showLeft ? (
 					<LeftSidebar
 						palette={palette}
@@ -115,6 +129,7 @@ export function ShellFrame(props: ShellFrameProps) {
 						headerColor={header(leftFocused)}
 						sessions={state.sessions}
 						projects={state.projects}
+						approvals={state.approvals}
 						activeSessionId={state.activeSessionId}
 						activeProjectId={activeSession?.projectId ?? state.activeProjectId}
 						focus={state.focus}

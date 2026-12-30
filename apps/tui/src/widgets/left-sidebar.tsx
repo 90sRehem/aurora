@@ -1,4 +1,4 @@
-import type { Project, Session, ThemePalette } from "@aurora/contracts";
+import type { Approval, Project, Session, ThemePalette } from "@aurora/contracts";
 import { sanitizeDisplay } from "@aurora/domain";
 import type { FocusPane, SidebarMode } from "./widget-types";
 
@@ -11,6 +11,7 @@ export type LeftSidebarProps = {
 	readonly headerColor: string;
 	readonly sessions: readonly Session[];
 	readonly projects: readonly Project[];
+	readonly approvals: readonly Approval[];
 	readonly activeSessionId: string | null;
 	readonly activeProjectId: string | null;
 	readonly focus: FocusPane;
@@ -19,7 +20,7 @@ export type LeftSidebarProps = {
 	readonly showSettled: boolean;
 };
 
-function fleetGlyph(state: string | undefined): string {
+function fleetGlyph(state: string): string {
 	switch (state) {
 		case "working":
 			return "●";
@@ -36,27 +37,31 @@ function fleetGlyph(state: string | undefined): string {
 	}
 }
 
-function sessionWorktreeLabel(session: Session): string {
-	const worktree = (session as Session & { worktree?: { label: string } | null }).worktree;
-	if (worktree !== null && worktree !== undefined) {
-		return worktree.label;
+function sessionWorktreeLabel(session: Session, approvals: readonly Approval[]): string {
+	if (session.worktree !== null) {
+		return sanitizeDisplay(session.worktree.label);
 	}
-	return session.projectId === null ? "avulsa" : "main";
+	if (session.projectId === null) {
+		return "avulsa";
+	}
+	const gate = approvals.some(
+		(approval) =>
+			approval.kind === "factory_gate" &&
+			(approval.sourceId === session.id || approval.sourceId === session.projectId),
+	);
+	return gate ? "gate" : "";
 }
 
 function visibleSessions(
 	sessions: readonly Session[],
 	showSettled: boolean,
 ): readonly Session[] {
-	return sessions.filter((session) => {
-		const settled = (session as Session & { settled?: boolean }).settled === true;
-		return showSettled || !settled;
-	});
+	return sessions.filter((session) => showSettled || !session.settled);
 }
 
 export function LeftSidebar(props: LeftSidebarProps) {
 	const palette = props.palette;
-	const bg = props.background ?? palette.bg;
+	const bg = props.background;
 	const sessions = visibleSessions(props.sessions, props.showSettled);
 	const standalone = sessions
 		.filter((session) => session.projectId === null)
@@ -114,7 +119,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
 								wrapMode="none"
 								truncate
 							>
-								{`${fleetGlyph((session as Session & { agentState?: string }).agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session)}`}
+								{`${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
 							</text>
 						))
 					: null}
@@ -145,7 +150,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
 									wrapMode="none"
 									truncate
 								>
-									{`  ${fleetGlyph((session as Session & { agentState?: string }).agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session)}`}
+									{`  ${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
 								</text>
 							));
 							const board = (

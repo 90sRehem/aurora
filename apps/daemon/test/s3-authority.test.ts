@@ -817,7 +817,10 @@ describe("workspace filesystem adapter", () => {
 					},
 					async (permit) => workspaceFs.read(permit, "file-a.txt"),
 				),
-			).resolves.toBe("hello");
+			).resolves.toEqual({
+				content: "hello",
+				revision: expect.stringMatching(/^[0-9a-f]{64}$/),
+			});
 
 			await expect(
 				world.authority.runExternal(

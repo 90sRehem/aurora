@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
 import {
 	closeSync,
 	constants as fsConstants,
 	fstatSync,
+	fsyncSync,
 	openSync,
 	readFileSync,
 	writeSync,
@@ -27,16 +29,58 @@ export type ProjectRootResolver = (projectId: string | null) => ProjectRoot | nu
 export type WorkspaceFsOptions = {
 	readonly resolveProject: ProjectRootResolver;
 	readonly disableOpenAt2?: boolean;
+	readonly syscalls?: {
+		readonly openBeneath?: (
+			dirfd: number,
+			relPath: string,
+			flags: number,
+			mode: number,
+		) => { readonly fd: number; readonly errno: number };
+		readonly writeSync?: (
+			fd: number,
+			buffer: Uint8Array,
+			offset: number,
+			length: number,
+		) => number;
+		readonly renameat?: (
+			oldDirfd: number,
+			oldName: string,
+			newDirfd: number,
+			newName: string,
+		) => number;
+		readonly fsyncSync?: (fd: number) => void;
+	};
+};
+
+export type WorkspaceReadResult = {
+	readonly content: string;
+	readonly revision: string;
 };
 
 export type WorkspaceWriteResult = {
 	readonly path: string;
 	readonly bytes: number;
+	readonly revision?: string;
+};
+
+export type WorkspaceReplaceOptions = {
+	readonly expectedRevision?: string;
 };
 
 export type WorkspaceFs = {
-	read(permit: EffectPermit, relPath: string): string;
-	write(permit: EffectPermit, relPath: string, content: string): WorkspaceWriteResult;
+	read(permit: EffectPermit, relPath: string): WorkspaceReadResult;
+	write(
+		permit: EffectPermit,
+		relPath: string,
+		content: string,
+		options?: WorkspaceReplaceOptions,
+	): WorkspaceWriteResult;
+	replace(
+		permit: EffectPermit,
+		relPath: string,
+		content: string,
+		options?: WorkspaceReplaceOptions,
+	): WorkspaceWriteResult;
 };
 
 const SYS_OPENAT2_X64 = 437n;
@@ -59,6 +103,14 @@ function loadLibc() {
 			args: [],
 			returns: FFIType.ptr,
 		},
+		renameat: {
+			args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring],
+			returns: FFIType.i32,
+		},
+		unlinkat: {
+			args: [FFIType.i32, FFIType.cstring, FFIType.i32],
+			returns: FFIType.i32,
+		},
 	});
 }
 
@@ -80,7 +132,9 @@ function openAt2Available(options: WorkspaceFsOptions): boolean {
 			const libc = loadLibc();
 			if (
 				typeof libc.symbols.syscall === "function" &&
-				typeof libc.symbols.__errno_location === "function"
+				typeof libc.symbols.__errno_location === "function" &&
+				typeof libc.symbols.renameat === "function" &&
+				typeof libc.symbols.unlinkat === "function"
 			) {
 				libcState = { kind: "ok", libc };
 			} else {
@@ -93,7 +147,7 @@ function openAt2Available(options: WorkspaceFsOptions): boolean {
 	return libcState.kind === "ok";
 }
 
-function openBeneath(
+function openBeneathRaw(
 	libc: LibcHandle,
 	dirfd: number,
 	relPath: string,
@@ -179,7 +233,7 @@ function validateRelPath(relPath: string): void {
 		);
 	}
 	const segments = relPath.split("/");
-	if (segments.includes("..")) {
+	if (segments.includes("..") || segments.includes("") || segments.includes(".")) {
 		throw new AppError(
 			"path_outside_workspace",
 			"The workspace path escapes the registered project.",
@@ -224,83 +278,214 @@ function openVerifiedRoot(root: ProjectRoot): number {
 	}
 }
 
+function sha256Hex(bytes: Uint8Array): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+type TargetProbe =
+	| { readonly kind: "absent" }
+	| {
+			readonly kind: "present";
+			readonly bytes: Buffer;
+			readonly revision: string;
+			readonly mode: number;
+	  };
+
+function assertRevision(probe: TargetProbe, expectedRevision: string | undefined): void {
+	if (expectedRevision === undefined) {
+		return;
+	}
+	const actual = probe.kind === "absent" ? "absent" : probe.revision;
+	if (actual !== expectedRevision) {
+		throw new AppError(
+			"workspace_revision_conflict",
+			"The workspace file changed since it was read.",
+			409,
+		);
+	}
+}
+
+function unlinkAt(dirfd: number, name: string): void {
+	if (libcState.kind !== "ok") {
+		return;
+	}
+	try {
+		libcState.libc.symbols.unlinkat(dirfd, Buffer.from(`${name}\0`, "utf8"), 0);
+	} catch {
+		// Cleanup is best-effort; the original failure is kept.
+	}
+}
+
 export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
-	return {
-		read(permit, relPath) {
-			assertPermitFor(permit, "repo.read", relPath);
-			validateRelPath(relPath);
-			if (!openAt2Available(options) || libcState.kind !== "ok") {
+	const syscalls = options.syscalls ?? {};
+	const writeBytes =
+		syscalls.writeSync ??
+		((fd: number, buffer: Uint8Array, offset: number, length: number) =>
+			writeSync(fd, buffer, offset, length));
+	const fsyncFd = syscalls.fsyncSync ?? ((fd: number) => fsyncSync(fd));
+
+	function openBeneathWith(dirfd: number, relPath: string, flags: number, mode: number) {
+		if (!openAt2Available(options) || libcState.kind !== "ok") {
+			throw new AppError(
+				"workspace_fs_unsupported",
+				"This system does not support openat2 constrained opens.",
+				501,
+			);
+		}
+		return syscalls.openBeneath !== undefined
+			? syscalls.openBeneath(dirfd, relPath, flags, mode)
+			: openBeneathRaw(libcState.libc, dirfd, relPath, flags, mode);
+	}
+
+	function renameAt(
+		oldDirfd: number,
+		oldName: string,
+		newDirfd: number,
+		newName: string,
+	): void {
+		if (syscalls.renameat !== undefined) {
+			const result = syscalls.renameat(oldDirfd, oldName, newDirfd, newName);
+			if (result !== 0) {
 				throw new AppError(
-					"workspace_fs_unsupported",
-					"This system does not support openat2 constrained opens.",
-					501,
+					"workspace_fs_error",
+					"The workspace replacement was refused.",
+					400,
 				);
 			}
-			const libc = libcState.libc;
-			const project = options.resolveProject(permit.projectId);
-			if (project === null) {
-				throw new AppError("permit_mismatch", "The permit has no matching project.", 403);
+			return;
+		}
+		if (libcState.kind !== "ok") {
+			throw new AppError(
+				"workspace_fs_unsupported",
+				"This system does not support openat2 constrained opens.",
+				501,
+			);
+		}
+		const result = libcState.libc.symbols.renameat(
+			oldDirfd,
+			Buffer.from(`${oldName}\0`, "utf8"),
+			newDirfd,
+			Buffer.from(`${newName}\0`, "utf8"),
+		);
+		if (result !== 0) {
+			throw new AppError(
+				"workspace_fs_error",
+				"The workspace replacement was refused.",
+				400,
+			);
+		}
+	}
+
+	function probeTarget(parentFd: number, baseName: string): TargetProbe {
+		const opened = openBeneathWith(
+			parentFd,
+			baseName,
+			fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC | fsConstants.O_NOFOLLOW,
+			0,
+		);
+		if (opened.fd < 0) {
+			if (opened.errno === 2) {
+				return { kind: "absent" };
 			}
-			const rootFd = openVerifiedRoot(project);
-			try {
-				const opened = openBeneath(
-					libc,
-					rootFd,
-					relPath,
-					fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC,
-					0,
-				);
-				if (opened.fd < 0) {
-					throw mapOpenErrno(opened.errno);
-				}
-				try {
-					assertRegularFile(opened.fd);
-					return readFileSync(opened.fd, "utf8");
-				} finally {
-					closeSync(opened.fd);
-				}
-			} finally {
-				closeSync(rootFd);
-			}
-		},
-		write(permit, relPath, content) {
-			assertPermitFor(permit, "repo.write", relPath);
-			validateRelPath(relPath);
-			if (!openAt2Available(options) || libcState.kind !== "ok") {
+			throw mapOpenErrno(opened.errno);
+		}
+		try {
+			const stats = fstatSync(opened.fd);
+			if (!stats.isFile()) {
 				throw new AppError(
-					"workspace_fs_unsupported",
-					"This system does not support openat2 constrained opens.",
-					501,
+					"workspace_fs_error",
+					"The workspace path is not a regular file.",
+					400,
 				);
 			}
-			const libc = libcState.libc;
-			const project = options.resolveProject(permit.projectId);
-			if (project === null) {
-				throw new AppError("permit_mismatch", "The permit has no matching project.", 403);
+			if (stats.nlink > 1) {
+				throw new AppError(
+					"workspace_target_hardlinked",
+					"The workspace target is hard-linked and cannot be replaced.",
+					400,
+				);
 			}
-			const rootFd = openVerifiedRoot(project);
+			const bytes = readFileSync(opened.fd);
+			return {
+				kind: "present",
+				bytes,
+				revision: sha256Hex(bytes),
+				mode: stats.mode & 0o777,
+			};
+		} finally {
+			closeSync(opened.fd);
+		}
+	}
+
+	function withProjectRoot<T>(
+		permit: EffectPermit,
+		relPath: string,
+		action: "repo.read" | "repo.write",
+		fn: (rootFd: number) => T,
+	): T {
+		assertPermitFor(permit, action, relPath);
+		validateRelPath(relPath);
+		const project = options.resolveProject(permit.projectId);
+		if (project === null) {
+			throw new AppError("permit_mismatch", "The permit has no matching project.", 403);
+		}
+		const rootFd = openVerifiedRoot(project);
+		try {
+			return fn(rootFd);
+		} finally {
+			closeSync(rootFd);
+		}
+	}
+
+	function replace(
+		permit: EffectPermit,
+		relPath: string,
+		content: string,
+		replaceOptions: WorkspaceReplaceOptions = {},
+	): WorkspaceWriteResult {
+		return withProjectRoot(permit, relPath, "repo.write", (rootFd) => {
+			const segments = relPath.split("/");
+			const baseName = segments[segments.length - 1] ?? "";
+			const parentRel = segments.slice(0, -1).join("/") || ".";
+			const parent = openBeneathWith(
+				rootFd,
+				parentRel,
+				fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | O_CLOEXEC,
+				0,
+			);
+			if (parent.fd < 0) {
+				throw mapOpenErrno(parent.errno);
+			}
+			const parentFd = parent.fd;
+			let tempCreated = false;
+			let tempName = "";
 			try {
-				const opened = openBeneath(
-					libc,
-					rootFd,
-					relPath,
+				const initial = probeTarget(parentFd, baseName);
+				assertRevision(initial, replaceOptions.expectedRevision);
+				const beforeRevision =
+					initial.kind === "absent" ? "absent" : initial.revision;
+				const mode = initial.kind === "present" ? initial.mode : 0o600;
+				tempName = `.aurora-tmp-${randomBytes(8).toString("hex")}`;
+				const temp = openBeneathWith(
+					parentFd,
+					tempName,
 					fsConstants.O_WRONLY |
 						fsConstants.O_CREAT |
-						fsConstants.O_TRUNC |
+						fsConstants.O_EXCL |
 						fsConstants.O_NONBLOCK |
 						O_CLOEXEC,
-					0o644,
+					mode,
 				);
-				if (opened.fd < 0) {
-					throw mapOpenErrno(opened.errno);
+				if (temp.fd < 0) {
+					throw mapOpenErrno(temp.errno);
 				}
+				tempCreated = true;
+				const buffer = Buffer.from(content, "utf8");
 				try {
-					assertRegularFile(opened.fd);
-					const buffer = Buffer.from(content, "utf8");
 					let offset = 0;
 					while (offset < buffer.byteLength) {
-						const written = writeSync(
-							opened.fd,
+						const written = writeBytes(
+							temp.fd,
 							buffer,
 							offset,
 							buffer.byteLength - offset,
@@ -314,14 +499,69 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 						}
 						offset += written;
 					}
-					return { path: relPath, bytes: buffer.byteLength };
+					fsyncFd(temp.fd);
+				} finally {
+					closeSync(temp.fd);
+				}
+				const recheck = probeTarget(parentFd, baseName);
+				assertRevision(recheck, replaceOptions.expectedRevision);
+				const recheckRevision =
+					recheck.kind === "absent" ? "absent" : recheck.revision;
+				if (
+					replaceOptions.expectedRevision === undefined &&
+					recheckRevision !== beforeRevision
+				) {
+					throw new AppError(
+						"workspace_revision_conflict",
+						"The workspace file changed since it was read.",
+						409,
+					);
+				}
+				renameAt(parentFd, tempName, parentFd, baseName);
+				tempCreated = false;
+				fsyncFd(parentFd);
+				return {
+					path: relPath,
+					bytes: buffer.byteLength,
+					revision: sha256Hex(buffer),
+				};
+			} catch (error) {
+				if (tempCreated) {
+					unlinkAt(parentFd, tempName);
+				}
+				throw error;
+			} finally {
+				closeSync(parentFd);
+			}
+		});
+	}
+
+	return {
+		read(permit, relPath) {
+			return withProjectRoot(permit, relPath, "repo.read", (rootFd) => {
+				const opened = openBeneathWith(
+					rootFd,
+					relPath,
+					fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC,
+					0,
+				);
+				if (opened.fd < 0) {
+					throw mapOpenErrno(opened.errno);
+				}
+				try {
+					assertRegularFile(opened.fd);
+					const bytes = readFileSync(opened.fd);
+					return { content: bytes.toString("utf8"), revision: sha256Hex(bytes) };
 				} finally {
 					closeSync(opened.fd);
 				}
-			} finally {
-				closeSync(rootFd);
-			}
+			});
 		},
+		write(permit, relPath, content, replaceOptions) {
+			const result = replace(permit, relPath, content, replaceOptions);
+			return { path: result.path, bytes: result.bytes };
+		},
+		replace,
 	};
 }
 

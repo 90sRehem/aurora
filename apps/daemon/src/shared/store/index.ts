@@ -40,6 +40,7 @@ export type Migration = {
 	readonly version: number;
 	readonly name: string;
 	readonly statements: readonly string[];
+	readonly foreignKeys?: "off";
 };
 
 export type MigrationOutcome = {
@@ -57,10 +58,12 @@ export type RunMigrationsOptions = {
 	readonly now?: () => Date;
 };
 
+export type TxHook = () => void | Promise<void>;
+
 export type TxScope = {
 	readonly db: DrizzleDb;
-	afterCommit(fn: () => void): void;
-	afterRollback(fn: () => void): void;
+	afterCommit(fn: TxHook): void;
+	afterRollback(fn: TxHook): void;
 };
 
 export type UnitOfWorkOptions = {
@@ -276,6 +279,33 @@ export function runMigrations(options: RunMigrationsOptions): MigrationOutcome {
 
 	for (const migration of pending) {
 		try {
+			if (migration.foreignKeys === "off") {
+				store.sqlite.exec("PRAGMA foreign_keys = OFF;");
+				try {
+					store.sqlite.exec("BEGIN IMMEDIATE;");
+					try {
+						for (const statement of migration.statements) {
+							store.sqlite.exec(statement);
+						}
+						const violations = store.sqlite.query("PRAGMA foreign_key_check;").all();
+						if (violations.length > 0) {
+							throw new Error("foreign_key_check failed");
+						}
+						store.sqlite.exec(`PRAGMA user_version = ${migration.version};`);
+						store.sqlite.exec("COMMIT;");
+					} catch (error) {
+						try {
+							store.sqlite.exec("ROLLBACK;");
+						} catch {
+							// Nothing to roll back when the transaction never opened.
+						}
+						throw error;
+					}
+				} finally {
+					store.sqlite.exec("PRAGMA foreign_keys = ON;");
+				}
+				continue;
+			}
 			const apply = store.sqlite.transaction(() => {
 				for (const statement of migration.statements) {
 					store.sqlite.exec(statement);
@@ -309,8 +339,112 @@ export function runMigrations(options: RunMigrationsOptions): MigrationOutcome {
 	};
 }
 
-export function runInSavepoint<T>(store: Store, fn: () => T): T {
-	return store.sqlite.transaction(fn)();
+type ScopeState = {
+	readonly afterCommit: TxHook[];
+	readonly afterRollback: TxHook[];
+	readonly pendingRollback: TxHook[];
+};
+
+const scopeStates = new WeakMap<TxScope, ScopeState>();
+
+function isThenable(value: unknown): boolean {
+	return (
+		value !== null &&
+		(typeof value === "object" || typeof value === "function") &&
+		typeof (value as { then?: unknown }).then === "function"
+	);
+}
+
+function reportHookFailure(
+	options: UnitOfWorkOptions | undefined,
+	error: unknown,
+	kind: "commit" | "rollback",
+): void {
+	if (options?.onHookError === undefined) {
+		return;
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	const reported =
+		kind === "commit" ? new Error(`after_commit_hook_failed: ${message}`) : error;
+	try {
+		options.onHookError(reported);
+	} catch {
+		// A failing reporter must not escape or replace the original outcome.
+	}
+}
+
+function invokeHook(
+	hook: TxHook,
+	options: UnitOfWorkOptions | undefined,
+	kind: "commit" | "rollback",
+): void {
+	try {
+		const value = hook();
+		if (isThenable(value)) {
+			void Promise.resolve(value).catch((error: unknown) => {
+				reportHookFailure(options, error, kind);
+			});
+		}
+	} catch (error) {
+		reportHookFailure(options, error, kind);
+	}
+}
+
+function createScope(): { scope: TxScope; state: ScopeState } {
+	const state: ScopeState = {
+		afterCommit: [],
+		afterRollback: [],
+		pendingRollback: [],
+	};
+	const scope: TxScope = {
+		db: null as unknown as DrizzleDb,
+		afterCommit(callback) {
+			state.afterCommit.push(callback);
+		},
+		afterRollback(callback) {
+			state.afterRollback.push(callback);
+		},
+	};
+	scopeStates.set(scope, state);
+	return { scope, state };
+}
+
+export function runInSavepoint<T>(
+	store: Store,
+	fn: (tx: TxScope) => T,
+	parent?: TxScope,
+): T {
+	const parentState = parent === undefined ? null : (scopeStates.get(parent) ?? null);
+	const { scope, state } = createScope();
+	Object.defineProperty(scope, "db", { value: store.db, enumerable: true });
+	let result: T;
+	try {
+		const savepoint = store.sqlite.transaction(() => {
+			const value = fn(scope);
+			if (isThenable(value)) {
+				throw new StoreStartupError(
+					"tx_async",
+					"tx_async: savepoint callback must be synchronous",
+				);
+			}
+			return value;
+		});
+		result = savepoint();
+	} catch (error) {
+		state.afterCommit.length = 0;
+		if (parentState !== null) {
+			parentState.pendingRollback.push(...state.pendingRollback, ...state.afterRollback);
+		}
+		state.afterRollback.length = 0;
+		state.pendingRollback.length = 0;
+		throw error;
+	}
+	if (parentState !== null) {
+		parentState.afterCommit.push(...state.afterCommit);
+		parentState.afterRollback.push(...state.afterRollback);
+		parentState.pendingRollback.push(...state.pendingRollback);
+	}
+	return result;
 }
 
 export function unitOfWork<T>(
@@ -318,26 +452,13 @@ export function unitOfWork<T>(
 	fn: (tx: TxScope) => T,
 	options?: UnitOfWorkOptions,
 ): T {
-	const afterCommit: Array<() => void> = [];
-	const afterRollback: Array<() => void> = [];
+	const { scope, state } = createScope();
+	Object.defineProperty(scope, "db", { value: store.db, enumerable: true });
 	let result: T;
 	try {
 		const transaction = store.sqlite.transaction(() => {
-			const scope: TxScope = {
-				db: store.db,
-				afterCommit(callback) {
-					afterCommit.push(callback);
-				},
-				afterRollback(callback) {
-					afterRollback.push(callback);
-				},
-			};
 			const value = fn(scope);
-			if (
-				value !== null &&
-				(typeof value === "object" || typeof value === "function") &&
-				typeof (value as { then?: unknown }).then === "function"
-			) {
+			if (isThenable(value)) {
 				throw new StoreStartupError(
 					"tx_async",
 					"tx_async: unitOfWork callback must be synchronous",
@@ -347,26 +468,25 @@ export function unitOfWork<T>(
 		});
 		result = transaction();
 	} catch (error) {
-		afterCommit.length = 0;
-		const rollbacks = afterRollback.splice(0);
+		state.afterCommit.length = 0;
+		const rollbacks = [...state.pendingRollback.splice(0), ...state.afterRollback.splice(0)];
+		state.pendingRollback.length = 0;
+		state.afterRollback.length = 0;
 		for (const callback of rollbacks) {
-			try {
-				callback();
-			} catch (hookError) {
-				// A rollback hook must not hide the error that caused the rollback.
-				if (options?.onHookError !== undefined) {
-					try {
-						options.onHookError(hookError);
-					} catch {
-						// A failing reporter must not replace the original error either.
-					}
-				}
-			}
+			invokeHook(callback, options, "rollback");
 		}
+		scopeStates.delete(scope);
 		throw error;
 	}
-	for (const callback of afterCommit) {
-		callback();
+	const commits = state.afterCommit.splice(0);
+	state.afterRollback.length = 0;
+	const pendingRollbacks = state.pendingRollback.splice(0);
+	scopeStates.delete(scope);
+	for (const callback of commits) {
+		invokeHook(callback, options, "commit");
+	}
+	for (const callback of pendingRollbacks) {
+		invokeHook(callback, options, "rollback");
 	}
 	return result;
 }

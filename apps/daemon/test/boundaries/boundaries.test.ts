@@ -293,6 +293,50 @@ describe("effect boundary source checks", () => {
 		expect(checkFixture("raw-fs-allowed")).toEqual([]);
 	});
 
+	test("fails named and destructured value imports from bun with raw_mutator", () => {
+		for (const name of [
+			"bun-import-spawn",
+			"bun-import-write",
+			"bun-import-dollar",
+			"bun-destructure-spawn",
+		]) {
+			const violations = checkFixture(name);
+			expect(
+				violations.some(
+					(violation) =>
+						violation.file.startsWith("features/x/") &&
+						violation.rule === "raw-mutator",
+				),
+			).toBe(true);
+		}
+	});
+
+	test("passes a type-only import from bun", () => {
+		const violations = checkEffectBoundary({
+			files: [
+				{
+					path: "features/x/types.ts",
+					text: 'import type { Server } from "bun";\nexport type Holder = Server;',
+				},
+			],
+			claims: factClaims,
+			adapterPaths,
+			infraPaths,
+		});
+		expect(violations).toEqual([]);
+	});
+
+	test("fails a raw mutator next to an exempt file", () => {
+		const violations = checkFixture("exempt-dir-sibling");
+		expect(
+			violations.some(
+				(violation) =>
+					violation.file === "shared/adapters/evil.ts" &&
+					violation.rule === "raw-mutator",
+			),
+		).toBe(true);
+	});
+
 	test("every effect boundary fixture produces its expected rule", () => {
 		expect(checkFixture("raw-handle-import").length).toBeGreaterThan(0);
 		expect(checkFixture("dynamic-sql").length).toBeGreaterThan(0);
@@ -304,5 +348,10 @@ describe("effect boundary source checks", () => {
 		expect(checkFixture("aliased-fs-write").length).toBeGreaterThan(0);
 		expect(checkFixture("bun-spawn").length).toBeGreaterThan(0);
 		expect(checkFixture("aliased-permit-mint").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-import-spawn").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-import-write").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-import-dollar").length).toBeGreaterThan(0);
+		expect(checkFixture("bun-destructure-spawn").length).toBeGreaterThan(0);
+		expect(checkFixture("exempt-dir-sibling").length).toBeGreaterThan(0);
 	});
 });

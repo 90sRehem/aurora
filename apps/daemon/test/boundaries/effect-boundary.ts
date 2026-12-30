@@ -31,7 +31,7 @@ export type EffectBoundaryInput = {
 };
 
 function pathMatches(entry: string, file: string): boolean {
-	return file === entry || file.startsWith(`${entry}/`) || file === `${entry}.ts`;
+	return file === entry || file === `${entry}.ts`;
 }
 
 function anyPathMatches(entries: readonly string[], file: string): boolean {
@@ -46,7 +46,7 @@ function isAllowedRawHandle(file: string, input: EffectBoundaryInput): boolean {
 	if (layerOf(file) === "app") {
 		return true;
 	}
-	if (anyPathMatches(["shared/store"], file)) {
+	if (anyPathMatches(["shared/store/index.ts"], file)) {
 		return true;
 	}
 	return input.claims.some((claim) => claim.writerPaths.some((entry) => pathMatches(entry, file)));
@@ -128,6 +128,7 @@ type ModuleImport = {
 	readonly names: readonly string[];
 	readonly locals: readonly string[];
 	readonly unsafe: boolean;
+	readonly typeOnly: boolean;
 };
 
 function parseImportClause(clause: string): {
@@ -179,25 +180,41 @@ function parseImportClause(clause: string): {
 
 function readModuleImports(text: string): readonly ModuleImport[] {
 	const imports: ModuleImport[] = [];
-	const fromPattern = /\b(import|export)\s+(?:type\s+)?([^;]*?)\s+from\s*["']([^"']+)["']/g;
+	const fromPattern = /\b(import|export)\s+(type\s+)?([^;]*?)\s+from\s*["']([^"']+)["']/g;
 	for (const match of text.matchAll(fromPattern)) {
-		const specifier = match[3] ?? "";
+		const specifier = match[4] ?? "";
 		if (specifier === "") {
 			continue;
 		}
-		const parsed = parseImportClause(match[2] ?? "");
+		const typeOnly = (match[2] ?? "") !== "";
+		const parsed = parseImportClause(match[3] ?? "");
+		// Inline `import { type X }` members are also type-only, but a value member in the
+		// same clause still requires the source scan.
 		imports.push({
 			specifier,
 			names: parsed.names,
 			locals: parsed.locals,
 			unsafe: parsed.unsafe,
+			typeOnly,
 		});
 	}
 	for (const match of text.matchAll(/\bimport\s*["']([^"']+)["']/g)) {
-		imports.push({ specifier: match[1] ?? "", names: [], locals: [], unsafe: true });
+		imports.push({
+			specifier: match[1] ?? "",
+			names: [],
+			locals: [],
+			unsafe: true,
+			typeOnly: false,
+		});
 	}
 	for (const match of text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']/g)) {
-		imports.push({ specifier: match[1] ?? "", names: [], locals: [], unsafe: true });
+		imports.push({
+			specifier: match[1] ?? "",
+			names: [],
+			locals: [],
+			unsafe: true,
+			typeOnly: false,
+		});
 	}
 	return imports;
 }
@@ -391,7 +408,7 @@ function dynamicSqlViolations(
 	file: SourceFile,
 	input: EffectBoundaryInput,
 ): readonly EffectBoundaryViolation[] {
-	if (anyPathMatches(["shared/store"], file.path)) {
+	if (anyPathMatches(["shared/store/index.ts"], file.path)) {
 		return [];
 	}
 	const masked = stripCommentsAndStrings(file.text);
@@ -428,7 +445,8 @@ export function checkEffectBoundary(
 		for (const specifier of readImportSpecifiers(file.text)) {
 			if (
 				(specifier === "bun:sqlite" || specifier.startsWith("drizzle-orm/bun-sqlite")) &&
-				!anyPathMatches(["shared/store"], file.path)
+				!anyPathMatches(["shared/store/index.ts"], file.path) &&
+				!/\bimport\s+type\b[^;]*\bfrom\s*["']bun:sqlite["']/.test(file.text)
 			) {
 				violations.push({
 					file: file.path,
@@ -491,6 +509,17 @@ export function checkEffectBoundary(
 		if (!isAllowedRawMutator(file.path, input)) {
 			const openLocals: Array<{ local: string; imported: string }> = [];
 			for (const entry of moduleImports) {
+				if (entry.typeOnly) {
+					continue;
+				}
+				if (entry.specifier === "bun") {
+					violations.push({
+						file: file.path,
+						rule: "raw-mutator",
+						detail: `"${file.path}" value-imports from "bun" outside adapterPaths and infraPaths.`,
+					});
+					continue;
+				}
 				if (UNCONDITIONAL_MUTATOR_MODULES.has(entry.specifier)) {
 					violations.push({
 						file: file.path,
@@ -552,6 +581,13 @@ export function checkEffectBoundary(
 						detail: `"${file.path}" calls ${openLocal.imported} with non-read-only flags outside adapterPaths and infraPaths.`,
 					});
 				}
+			}
+			if (/\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*Bun\b/.test(masked)) {
+				violations.push({
+					file: file.path,
+					rule: "raw-mutator",
+					detail: `"${file.path}" destructures a binding from Bun outside adapterPaths and infraPaths.`,
+				});
 			}
 			if (/\bBun\s*\.\s*(?:spawn|spawnSync)\s*\(/.test(masked)) {
 				violations.push({

@@ -472,17 +472,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 					reportHookError(error);
 				}
 			});
-			if (outerTx !== undefined) {
-				outerTx.afterCommit(() => {
-					if (failure !== null) {
-						try {
-							writeFailedRow();
-						} catch (error) {
-							reportHookError(error);
-						}
-					}
-				});
-			}
+			void failure;
 
 			try {
 				insertAuditRow(contextState.context, scope, {
@@ -514,7 +504,7 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 
 		try {
 			if (outerTx !== undefined) {
-				return runInSavepoint(store, () => execute(outerTx));
+				return runInSavepoint(store, (scope) => execute(scope), outerTx);
 			}
 			return unitOfWork(store, execute, hookOptions);
 		} finally {

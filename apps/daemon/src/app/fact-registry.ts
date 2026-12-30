@@ -44,12 +44,15 @@ export const factClaims: readonly FactClaim[] = [
 	},
 ];
 
-export const adapterPaths: readonly string[] = ["shared/adapters"];
+export const adapterPaths: readonly string[] = [
+	"shared/adapters/index.ts",
+	"shared/adapters/shell-runner.ts",
+];
 
 export const infraPaths: readonly string[] = [
-	"shared/store",
-	"app/discovery",
-	"app/daemon-lifecycle",
-	"app/cli",
-	"shared/git",
+	"shared/store/index.ts",
+	"app/discovery.ts",
+	"app/daemon-lifecycle.ts",
+	"app/cli.ts",
+	"shared/git/index.ts",
 ];

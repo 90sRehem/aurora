@@ -1,5 +1,6 @@
 export * from "./project/index";
 export * from "./session/index";
+export * from "./approval/index";
 export {
 	authorityMigrations,
 	authoritySessionMigrations,

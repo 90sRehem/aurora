@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineSignal, defineExtension, GenerationTask, hook, ToolTask } from "@earendil-works/pi-durable";
+import { defineSignal, defineExtension, defineTool, GenerationTask, hook, ToolTask } from "@earendil-works/pi-durable";
 import type {
 	Extension,
 	HookApi,
@@ -13,6 +13,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Redactor } from "../../redaction";
+import type { AuroraToolRuntime } from "../index";
 
 export const AuroraApprovalDecision = defineSignal({
 	name: "aurora.approval.decision",
@@ -44,6 +45,7 @@ export type AuroraToolHooks = {
 export type AuroraExtensionOptions = {
 	readonly redactor: Redactor;
 	readonly tools?: readonly ToolRegistration[];
+	readonly toolRuntime?: AuroraToolRuntime | null;
 	readonly toolHooks?: AuroraToolHooks;
 	readonly onRunEnd?: (
 		conversationId: number,
@@ -52,6 +54,85 @@ export type AuroraExtensionOptions = {
 		context: Context,
 	) => void | Promise<void>;
 };
+
+const TOOL_OUTPUT_LIMITS = { maxBytes: 262144, maxLines: 1000000, retain: "head" as const };
+
+function asArguments(record: Record<string, unknown>): Record<string, unknown> {
+	return { ...record };
+}
+
+export function createAuroraTools(runtime: AuroraToolRuntime): readonly ToolRegistration[] {
+	const readTool = defineTool({
+		name: "read",
+		description: "Read a file from the project workspace.",
+		parameters: obj({ path: str() }),
+		outputLimits: TOOL_OUTPUT_LIMITS,
+		execute: async (args, api, context) => {
+			const approvalId = await api.memo<string>("aurora.approval", context);
+			const expectedRevision = await api.memo<string>("aurora.expectedRevision", context);
+			const result = await runtime.execute({
+				conversationRef: String(api.conversationId),
+				callId: api.callId,
+				taskRef: String(api.taskId),
+				toolName: "read",
+				arguments: { path: args.path },
+				...(approvalId === undefined ? {} : { approvalId }),
+				...(expectedRevision === undefined ? {} : { expectedRevision }),
+			});
+			return {
+				output: [{ type: "text", text: result.output }],
+				isError: result.isError === true,
+			};
+		},
+	});
+	const writeTool = defineTool({
+		name: "write",
+		description: "Write a file in the project workspace.",
+		parameters: obj({ path: str(), content: str() }),
+		outputLimits: TOOL_OUTPUT_LIMITS,
+		execute: async (args, api, context) => {
+			const approvalId = await api.memo<string>("aurora.approval", context);
+			const expectedRevision = await api.memo<string>("aurora.expectedRevision", context);
+			const result = await runtime.execute({
+				conversationRef: String(api.conversationId),
+				callId: api.callId,
+				taskRef: String(api.taskId),
+				toolName: "write",
+				arguments: { path: args.path, content: args.content },
+				...(approvalId === undefined ? {} : { approvalId }),
+				...(expectedRevision === undefined ? {} : { expectedRevision }),
+			});
+			return {
+				output: [{ type: "text", text: result.output }],
+				isError: result.isError === true,
+			};
+		},
+	});
+	const editTool = defineTool({
+		name: "edit",
+		description: "Edit a file in the project workspace.",
+		parameters: obj({ path: str(), oldText: str(), newText: str() }),
+		outputLimits: TOOL_OUTPUT_LIMITS,
+		execute: async (args, api, context) => {
+			const approvalId = await api.memo<string>("aurora.approval", context);
+			const expectedRevision = await api.memo<string>("aurora.expectedRevision", context);
+			const result = await runtime.execute({
+				conversationRef: String(api.conversationId),
+				callId: api.callId,
+				taskRef: String(api.taskId),
+				toolName: "edit",
+				arguments: { path: args.path, oldText: args.oldText, newText: args.newText },
+				...(approvalId === undefined ? {} : { approvalId }),
+				...(expectedRevision === undefined ? {} : { expectedRevision }),
+			});
+			return {
+				output: [{ type: "text", text: result.output }],
+				isError: result.isError === true,
+			};
+		},
+	});
+	return [readTool, writeTool, editTool];
+}
 
 function redactContent(redactor: Redactor, output: readonly unknown[]): unknown[] {
 	return output.map((block) => {
@@ -99,8 +180,73 @@ export function redactToolResult(
 	};
 }
 
+async function runtimeGate(
+	runtime: AuroraToolRuntime | null | undefined,
+	call: ToolHookCall,
+	api: HookApi,
+	context: Context,
+): Promise<AuroraBeforeToolResult> {
+	if (runtime === null || runtime === undefined) {
+		return undefined;
+	}
+	const existing = await api.memo<string>("aurora.approval", context);
+	if (existing !== undefined) {
+		const state = await api.readSignal(AuroraApprovalDecision, existing, context);
+		if (state !== undefined) {
+			if (state.kind === "expired") {
+				return { block: "Approval expired" };
+			}
+			if (state.value.allow) {
+				return undefined;
+			}
+			return { block: state.value.note ?? "Denied by operator" };
+		}
+		const gate = await runtime.gate({
+			conversationRef: String(api.conversationId),
+			taskRef: String(api.taskId),
+			callId: call.id,
+			toolName: call.name,
+			arguments: asArguments(call.arguments),
+			existingApprovalId: existing,
+		});
+		if (gate.kind === "allow") {
+			if (gate.expectedRevision !== undefined) {
+				await api.memo("aurora.expectedRevision", gate.expectedRevision, context);
+			}
+			return undefined;
+		}
+		if (gate.kind === "block") {
+			return { block: gate.reason };
+		}
+		return { sleep: { signals: [AuroraApprovalDecision.key(gate.approvalId)] } };
+	}
+	const gate = await runtime.gate({
+		conversationRef: String(api.conversationId),
+		taskRef: String(api.taskId),
+		callId: call.id,
+		toolName: call.name,
+		arguments: asArguments(call.arguments),
+	});
+	if (gate.kind === "allow") {
+		if (gate.expectedRevision !== undefined) {
+			await api.memo("aurora.expectedRevision", gate.expectedRevision, context);
+		}
+		return undefined;
+	}
+	if (gate.kind === "block") {
+		return { block: gate.reason };
+	}
+	const approvalId = await api.memo("aurora.approval", gate.approvalId, context);
+	if (gate.expectedRevision !== undefined) {
+		await api.memo("aurora.expectedRevision", gate.expectedRevision, context);
+	}
+	return { sleep: { signals: [AuroraApprovalDecision.key(approvalId)] } };
+}
+
 export function createAuroraExtension(options: AuroraExtensionOptions): Extension {
 	const redactor = options.redactor;
+	const runtime = options.toolRuntime ?? null;
+	const tools = options.tools ?? (runtime === null ? [] : createAuroraTools(runtime));
 	const hooks = [
 		hook(GenerationTask, {
 			onRunEnd(end, api, context) {
@@ -109,7 +255,10 @@ export function createAuroraExtension(options: AuroraExtensionOptions): Extensio
 		}),
 		hook(ToolTask, {
 			beforeTool(call, api, context) {
-				return options.toolHooks?.beforeTool?.(call, api, context);
+				if (options.toolHooks?.beforeTool !== undefined) {
+					return options.toolHooks.beforeTool(call, api, context);
+				}
+				return runtimeGate(runtime, call, api, context);
 			},
 			afterTool(call, result) {
 				return redactToolResult(redactor, result);
@@ -118,7 +267,7 @@ export function createAuroraExtension(options: AuroraExtensionOptions): Extensio
 	];
 	return defineExtension({
 		name: "aurora",
-		tools: options.tools ?? [],
+		tools,
 		hooks,
 	});
 }

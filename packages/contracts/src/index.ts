@@ -556,3 +556,80 @@ export const SessionResyncSchema = z.strictObject({
 	entries: z.array(EntrySchema),
 });
 export type SessionResync = z.infer<typeof SessionResyncSchema>;
+
+export const ApprovalKindSchema = z.enum([
+	"tool_permission",
+	"factory_gate",
+	"merge_authorization",
+]);
+export type ApprovalKind = z.infer<typeof ApprovalKindSchema>;
+
+export const ApprovalSourceTypeSchema = z.enum(["session", "factory_run"]);
+export type ApprovalSourceType = z.infer<typeof ApprovalSourceTypeSchema>;
+
+export const ApprovalStatusSchema = z.enum([
+	"pending",
+	"approved",
+	"denied",
+	"replied",
+	"expired",
+]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export const ApprovalResolutionActionSchema = z.enum(["approve", "deny", "reply"]);
+export type ApprovalResolutionAction = z.infer<typeof ApprovalResolutionActionSchema>;
+
+export const ApprovalSchema = z.strictObject({
+	id: z.string(),
+	kind: ApprovalKindSchema,
+	sourceType: ApprovalSourceTypeSchema,
+	sourceId: z.string(),
+	sourceTurnId: z.string().nullable(),
+	title: z.string(),
+	prompt: z.string(),
+	options: z.array(z.unknown()).nullable(),
+	preview: z.string(),
+	inspectable: z.boolean(),
+	isolation: z.string(),
+	status: ApprovalStatusSchema,
+	resolutionAction: ApprovalResolutionActionSchema.nullable(),
+	resolutionNote: z.string().nullable(),
+	resolvedAt: z.string().nullable(),
+	createdAt: z.string(),
+	rev: z.number().int().nonnegative(),
+});
+export type Approval = z.infer<typeof ApprovalSchema>;
+
+export const ApprovalListResponseSchema = z.strictObject({
+	approvals: z.array(ApprovalSchema),
+	pendingCount: z.number().int().nonnegative(),
+	rev: z.number().int().nonnegative(),
+});
+export type ApprovalListResponse = z.infer<typeof ApprovalListResponseSchema>;
+
+export const ResolveApprovalRequestSchema = z
+	.strictObject({
+		action: ApprovalResolutionActionSchema,
+		optionId: z.string().min(1).optional(),
+		note: z.string().min(1).max(2000).optional(),
+		grantScope: GrantScopeSchema.optional(),
+	})
+	.superRefine((value, context) => {
+		if (value.grantScope !== undefined && value.action !== "approve") {
+			context.addIssue({
+				code: "custom",
+				path: ["grantScope"],
+				message: "grantScope is only accepted with approve.",
+			});
+		}
+	});
+export type ResolveApprovalRequest = z.infer<typeof ResolveApprovalRequestSchema>;
+
+export const ResolveApprovalResponseSchema = z.strictObject({ approval: ApprovalSchema });
+
+export const ApprovalSnapshotSchema = z.strictObject({
+	approvals: z.array(ApprovalSchema),
+	pendingCount: z.number().int().nonnegative(),
+	rev: z.number().int().nonnegative(),
+});
+export type ApprovalSnapshot = z.infer<typeof ApprovalSnapshotSchema>;

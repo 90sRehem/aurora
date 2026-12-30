@@ -87,6 +87,7 @@ describe("fact ownership", () => {
 	test("passes on the real source tree and its migrated store", () => {
 		const storeTables = migratedStoreTables();
 		expect(storeTables).toEqual([
+			"approval_request",
 			"auth_grant",
 			"effect_audit",
 			"grant_request",

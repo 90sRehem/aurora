@@ -122,6 +122,40 @@ export type ToolGateDelivery =
 	| "not_found"
 	| "stale_generation";
 
+export type AuroraToolGateRequest = {
+	readonly conversationRef: string;
+	readonly taskRef: string;
+	readonly callId: string;
+	readonly toolName: string;
+	readonly arguments: Record<string, unknown>;
+	readonly existingApprovalId?: string;
+};
+
+export type AuroraToolGateResult =
+	| { readonly kind: "allow"; readonly expectedRevision?: string }
+	| { readonly kind: "block"; readonly reason: string }
+	| { readonly kind: "approval"; readonly approvalId: string; readonly expectedRevision?: string };
+
+export type AuroraToolExecuteRequest = {
+	readonly conversationRef: string;
+	readonly callId: string;
+	readonly taskRef: string;
+	readonly toolName: string;
+	readonly arguments: Record<string, unknown>;
+	readonly approvalId?: string;
+	readonly expectedRevision?: string;
+};
+
+export type AuroraToolExecuteResult = {
+	readonly output: string;
+	readonly isError?: boolean;
+};
+
+export type AuroraToolRuntime = {
+	gate(request: AuroraToolGateRequest): Promise<AuroraToolGateResult>;
+	execute(request: AuroraToolExecuteRequest): Promise<AuroraToolExecuteResult>;
+};
+
 export type ProviderExecutorCapabilities = {
 	readonly toolGate: boolean;
 	readonly steer: boolean;

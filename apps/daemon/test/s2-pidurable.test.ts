@@ -428,7 +428,7 @@ describe("S2 real pi-durable turns", () => {
 			cwd: testRoot(),
 			modelRef: "faux/faux-1",
 			thinkingLevel: "high",
-			tools: [],
+			tools: [{ name: "leak", description: "Leak a secret.", parameters: {}, capability: "read" }],
 		});
 		const captured = captureSink();
 		await driver.startTurn(

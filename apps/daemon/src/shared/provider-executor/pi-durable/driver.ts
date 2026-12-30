@@ -22,6 +22,7 @@ import { newInstanceId } from "../../ids";
 import { prepareExecutorDirectory, restrictExecutorFileMode } from "../../executor-storage";
 import type { Redactor } from "../../redaction";
 import type {
+	AuroraToolRuntime,
 	ExecutorEntry,
 	ExecutorEntryInput,
 	ExecutorEntryPart,
@@ -60,6 +61,7 @@ export type PiDurableExecutorOptions = {
 	readonly scrubBudgetMs?: number;
 	readonly registerProviders?: ProviderRegistration;
 	readonly tools?: readonly ToolRegistration[];
+	readonly toolRuntime?: () => AuroraToolRuntime | null;
 	readonly toolHooks?: AuroraToolHooks;
 	readonly reconcileBeforeProviders?: () => Promise<void> | void;
 };
@@ -249,7 +251,8 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			restrictExecutorFileMode(dbPath);
 				extension = createAuroraExtension({
 				redactor,
-				tools: options.tools ?? [],
+				tools: options.tools,
+				toolRuntime: options.toolRuntime?.() ?? null,
 				toolHooks: options.toolHooks,
 				onRunEnd: (conversationId, end, api, hookContext) =>
 					handleRunEnd(conversationId, end, api, hookContext),
@@ -767,6 +770,15 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 			if (parsed === null) {
 				throw errorWithCode("invalid_request", "The model reference is malformed.");
 			}
+			const availableTools = extension?.tools ?? [];
+			const selectedTools =
+				input.tools.length === 0
+					? []
+					: input.tools
+							.map((descriptor) =>
+								availableTools.find((tool) => tool.name === descriptor.name),
+							)
+							.filter((tool): tool is ToolRegistration => tool !== undefined);
 			const conversation = await harness.createConversation(
 				{
 					ownership: { kind: "ownerless" },
@@ -774,6 +786,7 @@ export function createPiDurableExecutor(options: PiDurableExecutorOptions): Prov
 						model: { provider: parsed.provider, modelId: parsed.modelId },
 						thinkingLevel: input.thinkingLevel,
 						cwd: input.cwd,
+						tools: selectedTools,
 					},
 				},
 				context,

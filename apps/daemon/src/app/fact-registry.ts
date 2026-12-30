@@ -25,6 +25,15 @@ export const factClaims: readonly FactClaim[] = [
 		],
 	},
 	{
+		id: "approval-request",
+		ownerSlice: "entities/approval",
+		tables: ["approval_request"],
+		writerPaths: [
+			"entities/approval/migrations.ts",
+			"entities/approval/repository.ts",
+		],
+	},
+	{
 		id: "authority-audit",
 		ownerSlice: "entities/authority",
 		tables: ["effect_audit"],

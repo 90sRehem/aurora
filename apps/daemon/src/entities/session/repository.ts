@@ -414,6 +414,20 @@ export function findSessionById(tx: TxScope, id: string): SessionRecord | null {
 	return row === undefined ? null : toSession(row);
 }
 
+export function findSessionByExecutorRef(
+	tx: TxScope,
+	executorRef: string,
+): SessionRecord | null {
+	const row = tx.db
+		.select()
+		.from(session)
+		.where(eq(session.executorRef, executorRef))
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
+		.limit(1)
+		.get();
+	return row === undefined ? null : toSession(row);
+}
+
 export function listSessions(tx: TxScope): readonly SessionRecord[] {
 	const rows = tx.db
 		.select()

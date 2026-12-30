@@ -49,6 +49,7 @@ export {
 	closeSessionRoute,
 	createPiSessionService,
 	forkSessionRoute,
+	recoverApprovalsBeforeBind,
 	recoverSessionsBeforeBind,
 	createSessionRoute,
 	listSessionsRoute,

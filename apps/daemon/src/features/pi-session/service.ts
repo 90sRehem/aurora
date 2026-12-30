@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import {
@@ -26,6 +27,20 @@ import {
 	type UpdateSessionRequest,
 } from "@aurora/contracts";
 import type { Authority } from "../../entities/authority";
+import {
+	approvalToDto,
+	findApprovalById,
+	insertApproval,
+	listPendingApprovals,
+	listApprovalsBySource,
+	listApprovalsByTurn,
+	listApprovedPendingDeliveryApprovals,
+	nextApprovalRev,
+	resolveApprovalConditional,
+	updateApproval,
+	type ApprovalDecision,
+	type ApprovalRecord,
+} from "../../entities/approval";
 import type { ProjectRepository } from "../../entities/project";
 import {
 	appendSessionEntry,
@@ -40,6 +55,7 @@ import {
 	findFirstUserEntryForTurn,
 	findLatestEntryForTurn,
 	findSessionById,
+	findSessionByExecutorRef,
 	findTurnById,
 	insertEntryAtSeq,
 	insertSession,
@@ -62,7 +78,17 @@ import {
 import { AppError, sanitizeMessage } from "../../shared/errors";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
 import { newPrefixedId } from "../../shared/ids";
-import type { ProviderExecutor, ExecutorEntryInput, ExecutorEntryPart, ExecutorSettle, TurnSink } from "../../shared/provider-executor";
+import type {
+	AuroraToolExecuteRequest,
+	AuroraToolExecuteResult,
+	AuroraToolGateRequest,
+	AuroraToolGateResult,
+	ProviderExecutor,
+	ExecutorEntryInput,
+	ExecutorEntryPart,
+	ExecutorSettle,
+	TurnSink,
+} from "../../shared/provider-executor";
 import type { Redactor } from "../../shared/redaction";
 import {
 	createSseHub,
@@ -73,7 +99,8 @@ import {
 	type SseInitialSource,
 	type SsePublishedEvent,
 } from "../../shared/sse";
-import type { EffectContext } from "../../shared/effect-context";
+import { shellTarget, workspaceTarget, type EffectContext } from "../../shared/effect-context";
+import { createWorkspaceFs, type WorkspaceFs } from "../../shared/adapters";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 
 export type PiSessionLogger = (line: string) => void;
@@ -86,6 +113,7 @@ export type PiSessionServiceDeps = {
 	readonly redaction: Redactor;
 	readonly heartbeatMs?: number;
 	readonly shutdownSignal?: AbortSignal;
+	readonly workspaceFs?: WorkspaceFs;
 	readonly now?: () => Date;
 	readonly logger?: PiSessionLogger;
 };
@@ -158,6 +186,10 @@ export type PiSessionService = {
 	forkSession(id: string, input?: ForkRequest): Promise<SessionDto>;
 	reconcileRecovering(executorToUse: ProviderExecutor): Promise<void>;
 	handleExecutorUnavailable(): void;
+	toolGate(request: AuroraToolGateRequest): Promise<AuroraToolGateResult>;
+	toolExecute(request: AuroraToolExecuteRequest): Promise<AuroraToolExecuteResult>;
+	deliverApproval(approval: ApprovalRecord, decision: ApprovalDecision): Promise<"delivered" | "failed">;
+	markApprovalDeliveryFailed(approval: ApprovalRecord, outerTx?: TxScope): void;
 	fence(): void;
 	closeStreams(): void;
 	countActiveSessions(): number;
@@ -262,6 +294,22 @@ function titleFromContent(redactedContent: string): string {
 	const trimmed = firstLine.trim();
 	const characters = Array.from(trimmed);
 	return characters.slice(0, 80).join("");
+}
+
+function toolDescriptorsForProject(projectId: string | null): readonly {
+	readonly name: string;
+	readonly description: string;
+	readonly parameters: unknown;
+	readonly capability: "read" | "edit" | "shell";
+}[] {
+	if (projectId === null) {
+		return [];
+	}
+	return [
+		{ name: "read", description: "Read a workspace file.", parameters: {}, capability: "read" },
+		{ name: "write", description: "Write a workspace file.", parameters: {}, capability: "edit" },
+		{ name: "edit", description: "Edit a workspace file.", parameters: {}, capability: "edit" },
+	];
 }
 
 function providerOf(modelRef: string): string {
@@ -398,6 +446,158 @@ function appendProjectedPartsInTx(
 	return appended;
 }
 
+
+function sha256Hex(value: string): string {
+	return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function approvalActionDigest(input: {
+	readonly tool: string;
+	readonly op: string;
+	readonly projectId: string | null;
+	readonly path: string | null;
+	readonly expectedRevision: string | null;
+	readonly argv: readonly string[];
+	readonly contentSha256: string;
+}): string {
+	const canonical = JSON.stringify({
+		tool: input.tool,
+		op: input.op,
+		projectId: input.projectId,
+		path: input.path,
+		expectedRevision: input.expectedRevision,
+		argv: [...input.argv],
+		contentSha256: input.contentSha256,
+	});
+	return sha256Hex(canonical);
+}
+
+function unifiedDiff(oldText: string, newText: string, path: string): string {
+	if (oldText === newText) {
+		return `--- a/${path}\n+++ b/${path}\n`;
+	}
+	const oldLines = oldText.split("\n");
+	const newLines = newText.split("\n");
+	let prefix = 0;
+	while (
+		prefix < oldLines.length &&
+		prefix < newLines.length &&
+		oldLines[prefix] === newLines[prefix]
+	) {
+		prefix += 1;
+	}
+	let oldSuffix = oldLines.length - 1;
+	let newSuffix = newLines.length - 1;
+	while (
+		oldSuffix >= prefix &&
+		newSuffix >= prefix &&
+		oldLines[oldSuffix] === newLines[newSuffix]
+	) {
+		oldSuffix -= 1;
+		newSuffix -= 1;
+	}
+	const removed = oldLines.slice(prefix, oldSuffix + 1);
+	const added = newLines.slice(prefix, newSuffix + 1);
+	const oldStart = prefix + 1;
+	const newStart = prefix + 1;
+	const lines: string[] = [
+		`--- a/${path}`,
+		`+++ b/${path}`,
+		`@@ -${oldStart},${removed.length} +${newStart},${added.length} @@`,
+		...removed.map((line) => `-${line}`),
+		...added.map((line) => `+${line}`),
+	];
+	return lines.join("\n");
+}
+
+const MAX_TOOL_OUTPUT_BYTES = 262144;
+const TOOL_OUTPUT_TRUNCATION_MARKER = "\n[truncated]";
+
+function capRedactedToolOutput(redactor: Redactor, text: string): string {
+	const redacted = redactor.redact(text);
+	if (Buffer.byteLength(redacted, "utf8") <= MAX_TOOL_OUTPUT_BYTES) {
+		return redacted;
+	}
+	const markerBytes = Buffer.byteLength(TOOL_OUTPUT_TRUNCATION_MARKER, "utf8");
+	const budget = MAX_TOOL_OUTPUT_BYTES - markerBytes;
+	let low = 0;
+	let high = redacted.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (Buffer.byteLength(redacted.slice(0, mid), "utf8") <= budget) {
+			low = mid;
+		} else {
+			high = mid - 1;
+		}
+	}
+	return `${redacted.slice(0, low)}${TOOL_OUTPUT_TRUNCATION_MARKER}`;
+}
+
+type ParsedToolArguments = {
+	readonly path: string;
+	readonly content?: string;
+	readonly oldText?: string;
+	readonly newText?: string;
+	readonly command?: string;
+};
+
+function parseToolArguments(
+	toolName: string,
+	args: Record<string, unknown>,
+): ParsedToolArguments | null {
+	if (typeof args.path !== "string" || args.path === "") {
+		return null;
+	}
+	if (toolName === "read") {
+		return { path: args.path };
+	}
+	if (toolName === "write") {
+		if (typeof args.content !== "string") {
+			return null;
+		}
+		return { path: args.path, content: args.content };
+	}
+	if (toolName === "edit") {
+		if (typeof args.oldText !== "string" || typeof args.newText !== "string") {
+			return null;
+		}
+		return { path: args.path, oldText: args.oldText, newText: args.newText };
+	}
+	if (toolName === "bash") {
+		if (typeof args.command !== "string") {
+			return null;
+		}
+		return { path: ".", command: args.command };
+	}
+	return null;
+}
+
+function toolCapabilityOf(toolName: string): "read" | "edit" | "shell" | null {
+	if (toolName === "read") return "read";
+	if (toolName === "write" || toolName === "edit") return "edit";
+	if (toolName === "bash") return "shell";
+	return null;
+}
+
+function toolOpOf(toolName: string): string {
+	if (toolName === "write") return "write";
+	if (toolName === "edit") return "edit";
+	if (toolName === "bash") return "shell";
+	return "read";
+}
+
+function toolContentSha(toolName: string, parsed: ParsedToolArguments): string {
+	if (toolName === "write") {
+		return sha256Hex(parsed.content ?? "");
+	}
+	if (toolName === "edit") {
+		return sha256Hex(
+			JSON.stringify({ oldText: parsed.oldText ?? "", newText: parsed.newText ?? "" }),
+		);
+	}
+	return sha256Hex("");
+}
+
 export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionService {
 	const { store, authority, projectRepository, executor, redaction } = deps;
 	const now = deps.now ?? (() => new Date());
@@ -414,6 +614,21 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		{ readonly sessionId: string; readonly turnId: string; readonly content: string; readonly requestId: string }
 	>();
 	let fenced = false;
+	const workspaceFs =
+		deps.workspaceFs ??
+		createWorkspaceFs({
+			resolveProject(projectId) {
+				if (projectId === null) {
+					return null;
+				}
+				const project = unitOfWork(store, (tx) =>
+					projectRepository.findById(tx, projectId),
+				);
+				return project === null
+					? null
+					: { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
+			},
+		});
 
 	function shutdownRequested(): boolean {
 		return fenced || deps.shutdownSignal?.aborted === true;
@@ -927,6 +1142,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							finishedAt: createdAt,
 							rev: turnRev,
 						});
+						expireApprovalsForTurn(tx, turnId, "turn_ended");
 						const updated = findTurnById(tx, turnId);
 						return { turn: updated, turnRev, entries, sessionRev: turnRev };
 					}
@@ -941,6 +1157,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						usageJson,
 						rev: turnRev,
 					});
+					expireApprovalsForTurn(tx, turnId, "turn_ended");
 					const updated = findTurnById(tx, turnId);
 					return { turn: updated, turnRev, entries, sessionRev: turnRev };
 				},
@@ -1037,6 +1254,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							extraTurns.push(updatedQueued);
 						}
 					}
+					expireApprovalsForTurn(tx, turnId, "turn_ended");
 					return {
 						turn: updated,
 						turnRev,
@@ -1182,7 +1400,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					cwd: session.cwd,
 					modelRef: turn.modelRef,
 					thinkingLevel: turn.thinkingLevel,
-					tools: [],
+					tools: toolDescriptorsForProject(session.projectId),
 				});
 				executorRef = opened.executorRef;
 				authority.run(
@@ -1193,6 +1411,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					},
 					undefined,
 				);
+				ensureSessionDefaultGrant(args.sessionId);
 				session = unitOfWork(store, (tx) => findSessionById(tx, args.sessionId));
 				if (session === null) {
 					return;
@@ -2336,6 +2555,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							turns.push(updatedQueued);
 						}
 					}
+					expireApprovalsForSession(tx, id, "session_aborted");
 					return {
 						turn: null,
 						turnRev: minRev,
@@ -2504,6 +2724,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						finishedAt: createdAt,
 						rev,
 					});
+					expireApprovalsForTurn(tx, turn.id, "daemon_restart");
 					return { entries, turn: findTurnById(tx, turn.id) };
 				},
 				undefined,
@@ -2661,6 +2882,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 								finishedAt: createdAt,
 								rev,
 							});
+							expireApprovalsForTurn(tx, turn.id, "turn_ended");
 							return findTurnById(tx, turn.id);
 						},
 						undefined,
@@ -2829,6 +3051,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							turns.push(updatedQueued);
 						}
 					}
+					expireApprovalsForSession(tx, id, "session_closed");
 					authority.endSessionIn(tx, id);
 					const finalRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
 					minRev = Math.max(minRev, finalRev);
@@ -3012,7 +3235,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						cwd: child.cwd,
 						modelRef: child.modelRef,
 						thinkingLevel: child.thinkingLevel,
-						tools: [],
+						tools: toolDescriptorsForProject(child.projectId),
 					});
 					executorRef = opened.executorRef;
 				}
@@ -3037,6 +3260,9 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				},
 				undefined,
 			);
+			if (executorRef !== null) {
+				ensureSessionDefaultGrant(childId);
+			}
 			const head = unitOfWork(store, (tx) => maxEntrySeq(tx, childId));
 			return toSessionDto(finalChild, head, null);
 		});
@@ -3075,7 +3301,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						cwd: child.cwd,
 						modelRef: child.modelRef,
 						thinkingLevel: child.thinkingLevel,
-						tools: [],
+						tools: toolDescriptorsForProject(child.projectId),
 					});
 					executorRef = opened.executorRef;
 				}
@@ -3095,6 +3321,843 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				},
 				undefined,
 			);
+			if (executorRef !== null) {
+				ensureSessionDefaultGrant(child.id);
+			}
+		}
+	}
+
+	function publishApprovalResolvedEvent(record: ApprovalRecord): void {
+		hub.publish("approvals", {
+			event: "approval_resolved",
+			data: approvalToDto(record),
+			rev: record.rev,
+		});
+	}
+
+	function publishApprovalCreatedEvent(record: ApprovalRecord): void {
+		hub.publish("approvals", {
+			event: "approval_created",
+			data: approvalToDto(record),
+			rev: record.rev,
+		});
+	}
+
+	function expireApprovalInTx(
+		tx: TxScope,
+		approval: ApprovalRecord,
+		reason: string,
+	): void {
+		if (approval.status === "pending") {
+			const updated = authority.run(
+				"approval.expire",
+				{
+					origin: "system",
+					approvalId: approval.id,
+					sessionId: approval.sourceType === "session" ? approval.sourceId : null,
+				},
+				(ctx, atx): ApprovalRecord | null => {
+					const current = findApprovalById(atx, approval.id);
+					if (current === null || current.status !== "pending") {
+						return null;
+					}
+					const rev = nextApprovalRev(atx);
+					resolveApprovalConditional(ctx, atx, approval.id, {
+						status: "expired",
+						resolutionAction: null,
+						resolutionNote: reason,
+						rev,
+						resolvedAt: isoNow(now),
+					});
+					return findApprovalById(atx, approval.id);
+				},
+				tx,
+			);
+			if (updated !== null) {
+				tx.afterCommit(() => {
+					publishApprovalResolvedEvent(updated);
+				});
+			}
+		}
+		if (approval.resolutionGrantId !== null) {
+			const grantId = approval.resolutionGrantId;
+			const grant = authority.grants.findById(tx, grantId);
+			if (grant !== null && (grant.scope === "once" || grant.boundApprovalId !== null)) {
+				authority.run(
+					"grant.revoke.system",
+					{ origin: "system", grantId },
+					(ctx, gtx) => {
+						authority.grants.revokeLive(ctx, gtx, grantId, isoNow(now));
+					},
+					tx,
+				);
+			}
+		}
+	}
+
+	function expireApprovalsForTurn(
+		tx: TxScope,
+		_turnId: string,
+		reason: string,
+	): void {
+		for (const approval of listApprovalsByTurn(tx, _turnId)) {
+			expireApprovalInTx(tx, approval, reason);
+		}
+	}
+
+	function expireApprovalsForSession(
+		tx: TxScope,
+		sessionId: string,
+		reason: string,
+	): void {
+		for (const approval of listApprovalsBySource(tx, "session", sessionId)) {
+			expireApprovalInTx(tx, approval, reason);
+		}
+	}
+
+	function ensureSessionDefaultGrant(sessionId: string): void {
+		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (session === null || session.projectId === null) {
+			return;
+		}
+		const projectId = session.projectId;
+		unitOfWork(store, (tx) => {
+			const current = findSessionById(tx, sessionId);
+			if (current === null || current.status !== "open" || current.projectId === null) {
+				return;
+			}
+			if (authority.findSessionDefaultReadGrant(tx, sessionId, projectId) !== null) {
+				return;
+			}
+			authority.mintSessionGrant(tx, {
+				projectId,
+				sessionId,
+				capability: "read",
+				scope: "session",
+				provenance: "session_default",
+			});
+		});
+	}
+
+	async function deliverApproval(
+		approval: ApprovalRecord,
+		decision: ApprovalDecision,
+	): Promise<"delivered" | "failed"> {
+		if (shutdownRequested() || approval.sourceTurnId === null) {
+			return "failed";
+		}
+		if (approval.sourceType !== "session") {
+			return "failed";
+		}
+		const session = unitOfWork(store, (tx) => findSessionById(tx, approval.sourceId));
+		const turn = unitOfWork(store, (tx) => findTurnById(tx, approval.sourceTurnId ?? ""));
+		if (
+			session === null ||
+			turn === null ||
+			turn.status !== "running" ||
+			approval.executorGeneration === null ||
+			approval.executorGeneration !== executor.generation()
+		) {
+			return "failed";
+		}
+		const payload =
+			decision.action === "approve"
+				? {
+						allow: true,
+						...(decision.note === undefined ? {} : { note: decision.note }),
+					}
+				: decision.action === "deny"
+					? {
+							allow: false,
+							note:
+								decision.note === undefined || decision.note === ""
+									? "Denied by operator"
+									: `Denied by operator: ${decision.note}`,
+						}
+					: {
+							allow: false,
+							note: `Operator replied: ${decision.note ?? ""}`,
+						};
+		const result = await executor.resolveToolGate(
+			{
+				generation: approval.executorGeneration,
+				conversationRef: approval.executorConversationRef ?? "",
+				taskRef: approval.executorTaskRef ?? "",
+				gateKey: approval.gateKey ?? approval.id,
+			},
+			payload,
+		);
+		return result === "delivered" || result === "duplicate" ? "delivered" : "failed";
+	}
+
+	function abortExecutorForSession(sessionId: string): void {
+		const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (session?.executorRef === null || session === null) {
+			return;
+		}
+		void executor.abort(session.executorRef).catch((error: unknown) => {
+			logLine(`executor_abort_failed: ${error instanceof Error ? error.message : String(error)}`);
+		});
+	}
+
+	function markApprovalDeliveryFailed(
+		approval: ApprovalRecord,
+		outerTx?: TxScope,
+	): void {
+		if (approval.sourceType !== "session" || approval.sourceTurnId === null) {
+			return;
+		}
+		const sessionId = approval.sourceId;
+		const turnId = approval.sourceTurnId;
+		const createdAt = isoNow(now);
+		const apply = (
+			ctx: EffectContext,
+			tx: TxScope,
+		): { readonly entries: readonly SessionEntryRecord[]; readonly turns: readonly SessionTurnRecord[] } => {
+			const turn = findTurnById(tx, turnId);
+			if (
+				turn === null ||
+				(turn.status !== "running" && turn.status !== "recovering")
+			) {
+				expireApprovalsForTurn(tx, turnId, "turn_ended");
+				return { entries: [], turns: [] };
+			}
+			const entries: SessionEntryRecord[] = [];
+			const turns: SessionTurnRecord[] = [];
+			let minRev = runtimeFor(sessionId).transientRev;
+			const noticeEntries = appendProjectedPartsInTx(
+				ctx,
+				tx,
+				sessionId,
+				turnId,
+				`approval-delivery-failed:${turnId}`,
+				[
+					noticePart(
+						"approval_delivery_failed",
+						"The approval decision could not be delivered; the turn was interrupted and nothing was resent.",
+					),
+				],
+				0,
+				createdAt,
+				minRev,
+			);
+			entries.push(...noticeEntries);
+			minRev = Math.max(minRev, noticeEntries[noticeEntries.length - 1]?.rev ?? minRev);
+			const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+			minRev = Math.max(minRev, turnRev);
+			updateTurn(ctx, tx, turnId, {
+				status: "interrupted",
+				errorReason: "approval_delivery_failed",
+				finishedAt: createdAt,
+				rev: turnRev,
+			});
+			const updated = findTurnById(tx, turnId);
+			if (updated !== null) {
+				turns.push(updated);
+			}
+			const queued = listQueuedTurns(tx, sessionId);
+			for (const queuedTurn of queued) {
+				const queuedNotice = appendProjectedPartsInTx(
+					ctx,
+					tx,
+					sessionId,
+					queuedTurn.id,
+					`approval-delivery-queued:${queuedTurn.id}`,
+					[
+						noticePart(
+							"approval_delivery_failed",
+							"The earlier turn ended interrupted; this message was not sent.",
+						),
+					],
+					0,
+					createdAt,
+					minRev,
+				);
+				entries.push(...queuedNotice);
+				minRev = Math.max(minRev, queuedNotice[queuedNotice.length - 1]?.rev ?? minRev);
+				const queuedRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+				minRev = Math.max(minRev, queuedRev);
+				updateTurn(ctx, tx, queuedTurn.id, {
+					status: "interrupted",
+					errorReason: "approval_delivery_failed",
+					finishedAt: createdAt,
+					rev: queuedRev,
+				});
+				const updatedQueued = findTurnById(tx, queuedTurn.id);
+				if (updatedQueued !== null) {
+					turns.push(updatedQueued);
+				}
+			}
+			expireApprovalsForTurn(tx, turnId, "turn_ended");
+			return { entries, turns };
+		};
+		const publishOutcome = (outcome: { entries: readonly SessionEntryRecord[]; turns: readonly SessionTurnRecord[] }): void => {
+			const events: Array<{ rev: number; apply: () => void }> = [];
+			for (const entry of outcome.entries) {
+				events.push({ rev: entry.rev, apply: () => publishEntry(sessionId, entry) });
+			}
+			for (const turn of outcome.turns) {
+				events.push({ rev: turn.rev, apply: () => publishTurn(sessionId, turn) });
+				clearTurnRuntime(sessionId, turn.id);
+			}
+			events.sort((left, right) => left.rev - right.rev);
+			for (const event of events) {
+				event.apply();
+			}
+		};
+		if (outerTx !== undefined) {
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId },
+				apply,
+				outerTx,
+			);
+			outerTx.afterCommit(() => {
+				publishOutcome(outcome);
+				abortExecutorForSession(sessionId);
+			});
+		} else {
+			const outcome = authority.run(
+				"session.record",
+				{ origin: "system", sessionId },
+				apply,
+				undefined,
+			);
+			publishOutcome(outcome);
+			abortExecutorForSession(sessionId);
+		}
+	}
+
+	function resolveToolContext(
+		tx: TxScope,
+		conversationRef: string,
+	): { readonly ok: true; readonly session: SessionRecord; readonly turn: SessionTurnRecord; readonly project: ReturnType<ProjectRepository["findById"]> & object } | { readonly ok: false; readonly reason: string } {
+		const session = findSessionByExecutorRef(tx, conversationRef);
+		if (session === null) {
+			return { ok: false, reason: "session_not_found" };
+		}
+		if (session.status !== "open" || session.projectId === null) {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		const project = projectRepository.findById(tx, session.projectId);
+		if (project === null || project.status !== "active") {
+			return { ok: false, reason: "project_not_active" };
+		}
+		const active = findActiveTurn(tx, session.id);
+		if (active === null || active.status !== "running") {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		if (
+			active.executorGeneration === null ||
+			active.executorGeneration !== executor.generation()
+		) {
+			return { ok: false, reason: "session_not_eligible" };
+		}
+		return { ok: true, session, turn: active, project };
+	}
+
+	async function readWorkspaceForTool(
+		session: SessionRecord,
+		turn: SessionTurnRecord,
+		path: string,
+	): Promise<{ readonly content: string; readonly revision: string } | { readonly error: string }> {
+		if (session.projectId === null) {
+			return { error: "project_required" };
+		}
+		try {
+			return await authority.runExternal(
+				"repo.read",
+				{
+					origin: "session",
+					projectId: session.projectId,
+					sessionId: session.id,
+					turnId: turn.id,
+					generation: executor.generation(),
+					target: path,
+					path,
+				},
+				async (permit) => workspaceFs.read(permit, path),
+			);
+		} catch (error) {
+			if (error instanceof AppError) {
+				if (error.code === "not_found") {
+					return { content: "", revision: "absent" };
+				}
+				return { error: error.code };
+			}
+			return { error: "workspace_fs_error" };
+		}
+	}
+
+
+
+	async function revokeApprovalOnConflict(
+		session: SessionRecord,
+		turn: SessionTurnRecord,
+		approval: ApprovalRecord,
+		callId: string,
+		toolName: string,
+	): Promise<void> {
+		if (approval.resolutionGrantId !== null) {
+			const grantId = approval.resolutionGrantId;
+			authority.run(
+				"grant.revoke.system",
+				{ origin: "system", grantId, projectId: session.projectId, sessionId: session.id },
+				(ctx, tx) => {
+					authority.grants.revokeLive(ctx, tx, grantId, isoNow(now));
+				},
+				undefined,
+			);
+		}
+		recordTool(turn.id, {
+			callId,
+			name: toolName,
+			status: "conflict",
+			gateRef: approval.id,
+		});
+	}
+
+	async function toolGate(request: AuroraToolGateRequest): Promise<AuroraToolGateResult> {
+		if (shutdownRequested()) {
+			return { kind: "block", reason: "daemon_stopping" };
+		}
+		const context = unitOfWork(store, (tx) => resolveToolContext(tx, request.conversationRef));
+		if (!context.ok) {
+			return { kind: "block", reason: context.reason };
+		}
+		const { session, turn, project } = context;
+		const capability = toolCapabilityOf(request.toolName);
+		if (capability === null) {
+			return { kind: "block", reason: "invalid_arguments" };
+		}
+		const parsed = parseToolArguments(request.toolName, request.arguments);
+		if (parsed === null) {
+			return { kind: "block", reason: "invalid_arguments" };
+		}
+		if (request.existingApprovalId !== undefined) {
+			const approval = unitOfWork(store, (tx) => findApprovalById(tx, request.existingApprovalId ?? ""));
+			if (approval === null) {
+				return { kind: "block", reason: "approval_not_found" };
+			}
+			if (
+				approval.sourceType !== "session" ||
+				approval.sourceId !== session.id ||
+				approval.sourceTurnId !== turn.id ||
+				approval.executorConversationRef !== request.conversationRef ||
+				approval.executorTaskRef !== request.taskRef
+			) {
+				return { kind: "block", reason: "approval_not_found" };
+			}
+			if (approval.status === "pending") {
+				return { kind: "approval", approvalId: approval.id };
+			}
+			if (approval.status === "denied") {
+				return {
+					kind: "block",
+					reason:
+						approval.resolutionNote === null || approval.resolutionNote === ""
+							? "Denied by operator"
+							: `Denied by operator: ${approval.resolutionNote}`,
+				};
+			}
+			if (approval.status === "replied") {
+				return {
+					kind: "block",
+					reason: `Operator replied: ${approval.resolutionNote ?? ""}`,
+				};
+			}
+			if (approval.status === "expired") {
+				return { kind: "block", reason: "Approval expired" };
+			}
+			if (approval.status === "approved") {
+				if (approval.deliveryState === "failed") {
+					return { kind: "block", reason: "approval_delivery_failed" };
+				}
+				return { kind: "approval", approvalId: approval.id };
+			}
+			return { kind: "block", reason: "approval_not_found" };
+		}
+		let expectedRevision: string | undefined;
+		let targetRead: { content: string; revision: string } | { error: string } = {
+			content: "",
+			revision: "absent",
+		};
+		const needsFileRevision = request.toolName === "write" || request.toolName === "edit";
+		if (request.toolName !== "bash") {
+			const directGrant = unitOfWork(store, (tx) =>
+				authority.findEffectiveGrant(tx, {
+					capability,
+					projectId: project.id,
+					sessionId: session.id,
+				}),
+			);
+			if (directGrant !== null) {
+				return { kind: "allow" };
+			}
+		}
+		const rechecked = unitOfWork(store, (tx) => resolveToolContext(tx, request.conversationRef));
+		if (!rechecked.ok) {
+			return { kind: "block", reason: rechecked.reason };
+		}
+		if (needsFileRevision) {
+			targetRead = await readWorkspaceForTool(session, turn, parsed.path);
+			if ("error" in targetRead) {
+				return { kind: "block", reason: targetRead.error };
+			}
+			expectedRevision = targetRead.revision;
+		}
+		const approvalId = newPrefixedId("apr");
+		let previewRaw: string;
+		let boundTarget: string;
+		let contentSha256: string;
+		let argv: readonly string[] = [];
+		let pathForDigest: string | null = parsed.path;
+		let isolation = "workspace";
+		let title = `${request.toolName} ${parsed.path}`;
+		let prompt = `Allow ${request.toolName} on ${parsed.path}?`;
+		if (request.toolName === "read") {
+			previewRaw = `Read ${parsed.path}`;
+			boundTarget = workspaceTarget(project.id, parsed.path);
+			contentSha256 = toolContentSha(request.toolName, parsed);
+		} else if (request.toolName === "write") {
+			const newContent = parsed.content ?? "";
+			previewRaw = unifiedDiff(targetRead.content, newContent, parsed.path);
+			boundTarget = workspaceTarget(project.id, parsed.path);
+			contentSha256 = toolContentSha(request.toolName, parsed);
+		} else if (request.toolName === "edit") {
+			const oldText = parsed.oldText ?? "";
+			const newText = parsed.newText ?? "";
+			const index = targetRead.content.indexOf(oldText);
+			const newContent =
+				index === -1
+					? targetRead.content
+					: `${targetRead.content.slice(0, index)}${newText}${targetRead.content.slice(index + oldText.length)}`;
+			previewRaw = unifiedDiff(targetRead.content, newContent, parsed.path);
+			boundTarget = workspaceTarget(project.id, parsed.path);
+			contentSha256 = toolContentSha(request.toolName, parsed);
+		} else {
+			const command = parsed.command ?? "";
+			argv = ["bash", "-lc", command];
+			previewRaw = argv.join(" ");
+			boundTarget = shellTarget(project.id, argv);
+			contentSha256 = sha256Hex("");
+			pathForDigest = null;
+			isolation = "none";
+			title = "bash command";
+			prompt = "Allow this shell command?";
+		}
+		const redactedPreview = redaction.redact(previewRaw);
+		const previewChanged = redactedPreview !== previewRaw;
+		const tooLarge = Buffer.byteLength(redactedPreview, "utf8") > 65536;
+		let inspectable = true;
+		let preview = redactedPreview;
+		if (previewChanged) {
+			inspectable = false;
+			preview = "Preview hidden because redaction changed the content.";
+		} else if (tooLarge) {
+			inspectable = false;
+			preview = "Preview hidden because it exceeds 64 KiB.";
+		}
+		const digest = approvalActionDigest({
+			tool: request.toolName,
+			op: toolOpOf(request.toolName),
+			projectId: project.id,
+			path: pathForDigest,
+			expectedRevision: expectedRevision ?? null,
+			argv,
+			contentSha256,
+		});
+		const createdAt = isoNow(now);
+		const redactedTitle = redaction.redact(title);
+		const redactedPrompt = redaction.redact(prompt);
+		const contextJson = JSON.stringify(
+			redaction.redactValue({
+				turnId: turn.id,
+				callId: request.callId,
+				tool: request.toolName,
+				capability,
+				target: boundTarget,
+				preview,
+				isolation,
+			}),
+		);
+		const record = authority.run(
+			"approval.create",
+			{
+				origin: "system",
+				approvalId,
+				sessionId: session.id,
+				projectId: project.id,
+			},
+			(ctx, tx): ApprovalRecord => {
+				const checked = resolveToolContext(tx, request.conversationRef);
+				if (!checked.ok) {
+					throw new AppError(
+						"session_not_eligible",
+						"The session turn is no longer eligible for effects.",
+						409,
+					);
+				}
+				const rev = nextApprovalRev(tx);
+				const created: ApprovalRecord = {
+					id: approvalId,
+					kind: "tool_permission",
+					sourceType: "session",
+					sourceId: session.id,
+					sourceTurnId: turn.id,
+					title: redactedTitle,
+					prompt: redactedPrompt,
+					optionsJson: null,
+					contextJson,
+					actionDigest: digest,
+					inspectable,
+					executorGeneration: turn.executorGeneration ?? executor.generation(),
+					executorConversationRef: request.conversationRef,
+					executorTaskRef: request.taskRef,
+					gateKey: approvalId,
+					status: "pending",
+					resolutionAction: null,
+					resolutionNote: null,
+					resolutionGrantId: null,
+					deliveryState: "none",
+					deliveryAttempts: 0,
+					rev,
+					resolvedAt: null,
+					createdAt,
+				};
+				insertApproval(ctx, tx, created);
+				return created;
+			},
+			undefined,
+		);
+		publishApprovalCreatedEvent(record);
+		recordTool(turn.id, {
+			callId: request.callId,
+			name: request.toolName,
+			status: "awaiting_approval",
+			gateRef: approvalId,
+		});
+		return {
+			kind: "approval",
+			approvalId,
+			...(expectedRevision === undefined ? {} : { expectedRevision }),
+		};
+	}
+
+	async function toolExecute(
+		request: AuroraToolExecuteRequest,
+	): Promise<AuroraToolExecuteResult> {
+		if (shutdownRequested()) {
+			return { output: "daemon_stopping", isError: true };
+		}
+		const context = unitOfWork(store, (tx) => resolveToolContext(tx, request.conversationRef));
+		if (!context.ok) {
+			return { output: context.reason, isError: true };
+		}
+		const { session, turn, project } = context;
+		const capability = toolCapabilityOf(request.toolName);
+		if (capability === null) {
+			return { output: "invalid_arguments", isError: true };
+		}
+		const parsed = parseToolArguments(request.toolName, request.arguments);
+		if (parsed === null) {
+			return { output: "invalid_arguments", isError: true };
+		}
+		if (
+			request.toolName === "write" &&
+			(parsed.content ?? "").includes("[redacted:aurora]")
+		) {
+			return { output: "redacted_content_write", isError: true };
+		}
+		if (
+			request.toolName === "edit" &&
+			(parsed.newText ?? "").includes("[redacted:aurora]")
+		) {
+			return { output: "redacted_content_write", isError: true };
+		}
+		let approval: ApprovalRecord | null = null;
+		if (request.approvalId !== undefined) {
+			approval = unitOfWork(store, (tx) => findApprovalById(tx, request.approvalId ?? ""));
+			if (
+				approval === null ||
+				approval.status !== "approved" ||
+				approval.sourceType !== "session" ||
+				approval.sourceId !== session.id ||
+				approval.sourceTurnId !== turn.id
+			) {
+				return { output: "bound_grant_missing", isError: true };
+			}
+			const expectedForDigest =
+				request.toolName === "bash" ? null : (request.expectedRevision ?? null);
+			const actualDigest = approvalActionDigest({
+				tool: request.toolName,
+				op: toolOpOf(request.toolName),
+				projectId: project.id,
+				path: request.toolName === "bash" ? null : parsed.path,
+				expectedRevision: expectedForDigest,
+				argv: request.toolName === "bash" ? ["bash", "-lc", parsed.command ?? ""] : [],
+				contentSha256: toolContentSha(request.toolName, parsed),
+			});
+			if (actualDigest !== approval.actionDigest) {
+				await revokeApprovalOnConflict(
+					session,
+					turn,
+					approval,
+					request.callId,
+					request.toolName,
+				);
+				return { output: "approval_action_mismatch", isError: true };
+			}
+			if (request.toolName === "write" || request.toolName === "edit") {
+				const current = await readWorkspaceForTool(session, turn, parsed.path);
+				if ("error" in current) {
+					return { output: current.error, isError: true };
+				}
+				if (current.revision !== (request.expectedRevision ?? null)) {
+					await revokeApprovalOnConflict(
+						session,
+						turn,
+						approval,
+						request.callId,
+						request.toolName,
+					);
+					return { output: "workspace_revision_conflict", isError: true };
+				}
+			}
+		}
+		if (request.toolName === "bash") {
+			return { output: "unavailable", isError: true };
+		}
+		let expectedRevision = request.expectedRevision;
+		let currentContent = "";
+		if (request.toolName === "write" || request.toolName === "edit") {
+			const current = await readWorkspaceForTool(session, turn, parsed.path);
+			if ("error" in current) {
+				return { output: current.error, isError: true };
+			}
+			if (expectedRevision !== undefined && expectedRevision !== current.revision) {
+				if (approval !== null) {
+					await revokeApprovalOnConflict(
+						session,
+						turn,
+						approval,
+						request.callId,
+						request.toolName,
+					);
+				} else {
+					recordTool(turn.id, {
+						callId: request.callId,
+						name: request.toolName,
+						status: "conflict",
+					});
+				}
+				return { output: "workspace_revision_conflict", isError: true };
+			}
+			if (expectedRevision === undefined) {
+				expectedRevision = current.revision;
+			}
+			currentContent = current.content;
+		}
+		let newContent = "";
+		if (request.toolName === "write") {
+			newContent = parsed.content ?? "";
+		} else if (request.toolName === "edit") {
+			const oldText = parsed.oldText ?? "";
+			const newText = parsed.newText ?? "";
+			const index = currentContent.indexOf(oldText);
+			if (index === -1) {
+				return { output: "workspace_revision_conflict", isError: true };
+			}
+			newContent = `${currentContent.slice(0, index)}${newText}${currentContent.slice(index + oldText.length)}`;
+		}
+		recordTool(turn.id, {
+			callId: request.callId,
+			name: request.toolName,
+			status: "running",
+			gateRef: request.approvalId ?? null,
+		});
+		try {
+			if (request.toolName === "read") {
+				const result = await authority.runExternal(
+					"repo.read",
+					{
+						origin: "session",
+						projectId: project.id,
+						sessionId: session.id,
+						turnId: turn.id,
+						generation: executor.generation(),
+						target: parsed.path,
+						path: parsed.path,
+						...(request.approvalId === undefined
+							? {}
+							: { approvalId: request.approvalId }),
+					},
+					async (permit) => workspaceFs.read(permit, parsed.path),
+				);
+				recordTool(turn.id, {
+					callId: request.callId,
+					name: request.toolName,
+					status: "completed",
+					gateRef: request.approvalId ?? null,
+				});
+				return { output: capRedactedToolOutput(redaction, result.content) };
+			}
+			const result = await authority.runExternal(
+				"repo.write",
+				{
+					origin: "session",
+					projectId: project.id,
+					sessionId: session.id,
+					turnId: turn.id,
+					generation: executor.generation(),
+					target: parsed.path,
+					path: parsed.path,
+					...(request.approvalId === undefined ? {} : { approvalId: request.approvalId }),
+				},
+				async (permit) =>
+					workspaceFs.replace(permit, parsed.path, newContent, {
+						expectedRevision,
+					}),
+			);
+			recordTool(turn.id, {
+				callId: request.callId,
+				name: request.toolName,
+				status: "completed",
+				gateRef: request.approvalId ?? null,
+			});
+			return {
+				output:
+					request.toolName === "write"
+						? `Wrote ${result.bytes} bytes to ${parsed.path}.`
+						: `Edited ${parsed.path}.`,
+			};
+		} catch (error) {
+			if (error instanceof AppError) {
+				if (error.code === "workspace_revision_conflict" && approval !== null) {
+					await revokeApprovalOnConflict(
+						session,
+						turn,
+						approval,
+						request.callId,
+						request.toolName,
+					);
+					return { output: "workspace_revision_conflict", isError: true };
+				}
+				recordTool(turn.id, {
+					callId: request.callId,
+					name: request.toolName,
+					status: "failed",
+					gateRef: request.approvalId ?? null,
+				});
+				return { output: error.code, isError: true };
+			}
+			recordTool(turn.id, {
+				callId: request.callId,
+				name: request.toolName,
+				status: "failed",
+				gateRef: request.approvalId ?? null,
+			});
+			return { output: "workspace_fs_error", isError: true };
 		}
 	}
 
@@ -3111,6 +4174,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		abortSession,
 		closeSession,
 		forkSession,
+		toolGate,
+		toolExecute,
+		deliverApproval,
+		markApprovalDeliveryFailed,
 		reconcileRecovering,
 		handleExecutorUnavailable,
 		fence,
@@ -3302,6 +4369,88 @@ export function recoverSessionsBeforeBind(store: Store, authority: Authority): v
 							finishedAt: createdAt,
 							rev,
 						});
+					}
+				}
+			},
+			undefined,
+		);
+	}
+}
+
+export function recoverApprovalsBeforeBind(store: Store, authority: Authority): void {
+	const createdAt = new Date().toISOString();
+	const pending = unitOfWork(store, (tx) => listPendingApprovals(tx));
+	for (const approval of pending) {
+		authority.run(
+			"approval.expire",
+			{
+				origin: "system",
+				approvalId: approval.id,
+				sessionId: approval.sourceType === "session" ? approval.sourceId : null,
+			},
+			(ctx, tx) => {
+				const current = findApprovalById(tx, approval.id);
+				if (current === null || current.status !== "pending") {
+					return;
+				}
+				const rev = nextApprovalRev(tx);
+				resolveApprovalConditional(ctx, tx, approval.id, {
+					status: "expired",
+					resolutionAction: null,
+					resolutionNote: "daemon_restart",
+					rev,
+					resolvedAt: createdAt,
+				});
+				if (current.resolutionGrantId !== null) {
+					const grantId = current.resolutionGrantId;
+					const grant = authority.grants.findById(tx, grantId);
+					if (grant !== null && (grant.scope === "once" || grant.boundApprovalId !== null)) {
+						authority.run(
+							"grant.revoke.system",
+							{ origin: "system", grantId },
+							(gctx, gtx) => {
+								authority.grants.revokeLive(gctx, gtx, grantId, createdAt);
+							},
+							tx,
+						);
+					}
+				}
+			},
+			undefined,
+		);
+	}
+	const pendingDelivery = unitOfWork(store, (tx) => listApprovedPendingDeliveryApprovals(tx));
+	for (const approval of pendingDelivery) {
+		authority.run(
+			"approval.deliver",
+			{
+				origin: "system",
+				approvalId: approval.id,
+				sessionId: approval.sourceType === "session" ? approval.sourceId : null,
+			},
+			(ctx, tx) => {
+				const current = findApprovalById(tx, approval.id);
+				if (current === null || current.status !== "approved") {
+					return;
+				}
+				const rev = nextApprovalRev(tx);
+				updateApproval(ctx, tx, approval.id, {
+					deliveryState: "failed",
+					deliveryAttempts: current.deliveryAttempts,
+					rev,
+				});
+				if (current.resolutionGrantId !== null) {
+					const grantId = current.resolutionGrantId;
+					const grant = authority.grants.findById(tx, grantId);
+					if (grant !== null && (grant.scope === "once" || grant.boundApprovalId !== null)) {
+						authority.run(
+							"grant.revoke.system",
+							{ origin: "system", grantId },
+							(gctx, gtx) => {
+								authority.grants.revokeLive(gctx, gtx, grantId, createdAt);
+							},
+							tx,
+						);
 					}
 				}
 			},

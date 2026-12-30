@@ -13,6 +13,7 @@ export {
 	findFirstUserEntryForTurn,
 	findLatestEntryForTurn,
 	findSessionById,
+	findSessionByExecutorRef,
 	findTurnById,
 	insertEntryAtSeq,
 	insertSession,

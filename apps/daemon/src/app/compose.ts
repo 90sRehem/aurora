@@ -1,3 +1,4 @@
+import { approvalMigrations, createApprovalOwners } from "../entities/approval";
 import {
 	authorityMigrations,
 	authoritySessionMigrations,
@@ -19,12 +20,19 @@ import {
 } from "../features/config";
 import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
+	approvalEventsRoute,
+	createApprovalQueueService,
+	listApprovalsRoute,
+	resolveApprovalRoute,
+} from "../features/approval-queue";
+import {
 	abortSessionRoute,
 	closeSessionRoute,
 	createPiSessionService,
 	createSessionRoute,
 	forkSessionRoute,
 	listSessionsRoute,
+	recoverApprovalsBeforeBind,
 	recoverSessionsBeforeBind,
 	sendMessageRoute,
 	sessionEventsRoute,
@@ -39,6 +47,7 @@ import {
 import {
 	createPiAuthFileStore,
 	createPiDurableExecutor,
+	type AuroraToolRuntime,
 	type ProviderExecutor,
 	type ProviderRegistration,
 } from "../shared/provider-executor";
@@ -53,6 +62,7 @@ export function composedMigrations(): readonly Migration[] {
 		...themeOverrideMigrations,
 		...sessionMigrations,
 		...authoritySessionMigrations,
+		...approvalMigrations,
 	];
 }
 
@@ -62,6 +72,7 @@ export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
 			const authority = createAuthority({ store });
 			authority.recoverReserved();
 			recoverSessionsBeforeBind(store, authority);
+			recoverApprovalsBeforeBind(store, authority);
 		},
 	];
 }
@@ -100,6 +111,20 @@ export function createComposedPrepare(
 		authStore.preload();
 		let sessionServiceRef: PiSessionService | null = null;
 		let executorRef: ProviderExecutor | null = null;
+		const toolRuntime: AuroraToolRuntime = {
+			async gate(request) {
+				if (sessionServiceRef === null) {
+					return { kind: "block", reason: "executor_unavailable" };
+				}
+				return sessionServiceRef.toolGate(request);
+			},
+			async execute(request) {
+				if (sessionServiceRef === null) {
+					return { output: "executor_unavailable", isError: true };
+				}
+				return sessionServiceRef.toolExecute(request);
+			},
+		};
 		const executor =
 			composeOptions.executor ??
 			createPiDurableExecutor({
@@ -107,6 +132,7 @@ export function createComposedPrepare(
 				redactor,
 				credentials: authStore,
 				registerProviders: composeOptions.registerProviders,
+				toolRuntime: () => toolRuntime,
 				reconcileBeforeProviders: async () => {
 					if (sessionServiceRef !== null && executorRef !== null) {
 						await sessionServiceRef.reconcileRecovering(executorRef);
@@ -116,38 +142,43 @@ export function createComposedPrepare(
 				logger,
 			});
 		executorRef = executor;
+		const effectEligibility = {
+			isEligible(query: {
+				readonly sessionId: string | null;
+				readonly turnId: string | null;
+				readonly generation: string | null;
+			}) {
+				if (
+					query.sessionId === null ||
+					query.turnId === null ||
+					query.generation === null
+				) {
+					return false;
+				}
+				if (query.generation !== executor.generation()) {
+					return false;
+				}
+				const sessionId = query.sessionId;
+				const turnId = query.turnId;
+				return unitOfWork(context.store, (tx) => {
+					const session = findSessionById(tx, sessionId);
+					if (session === null || session.status !== "open") {
+						return false;
+					}
+					const active = findActiveTurn(tx, sessionId);
+					if (active === null || active.id !== turnId || active.status !== "running") {
+						return false;
+					}
+					const turn = findTurnById(tx, turnId);
+					return turn !== null && turn.status === "running";
+				});
+			},
+		};
 		const authority = createAuthority({
 			store: context.store,
 			now: context.now,
 			logger,
-			effectEligibility: {
-				isEligible(query) {
-					if (
-						query.sessionId === null ||
-						query.turnId === null ||
-						query.generation === null
-					) {
-						return false;
-					}
-					if (query.generation !== executor.generation()) {
-						return false;
-					}
-					const sessionId = query.sessionId;
-					const turnId = query.turnId;
-					return unitOfWork(context.store, (tx) => {
-						const session = findSessionById(tx, sessionId);
-						if (session === null || session.status !== "open") {
-							return false;
-						}
-						const active = findActiveTurn(tx, sessionId);
-						if (active === null || active.id !== turnId || active.status !== "running") {
-							return false;
-						}
-						const turn = findTurnById(tx, turnId);
-						return turn !== null && turn.status === "running";
-					});
-				},
-			},
+			effectEligibility,
 			isStopping: () => !context.admission.isOpen(),
 		});
 		const projectRepository = createProjectRepository();
@@ -183,7 +214,33 @@ export function createComposedPrepare(
 			logger,
 		});
 		sessionServiceRef = piSessionService;
+		const approvalOwners = createApprovalOwners();
+		approvalOwners.register("session", {
+			async deliver(approval, decision) {
+				return sessionServiceRef === null
+					? "failed"
+					: sessionServiceRef.deliverApproval(approval, decision);
+			},
+			onDeliveryFailed(approval, outerTx) {
+				sessionServiceRef?.markApprovalDeliveryFailed(approval, outerTx);
+			},
+		});
+		const approvalQueueService = createApprovalQueueService({
+			store: context.store,
+			authority,
+			owners: approvalOwners,
+			redaction: redactor,
+			hub: piSessionService.hub,
+			effectEligibility,
+			now: context.now,
+			logger,
+		});
 		context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
+		context.admission.registerProbe(
+			"pendingApprovals",
+			() => approvalQueueService.countPending(),
+			{ blocksStop: false },
+		);
 		configService.loadInitial();
 		configService.startWatching();
 		context.registerShutdownHook(() => {
@@ -191,6 +248,9 @@ export function createComposedPrepare(
 			piSessionService.fence();
 			piSessionService.closeStreams();
 			shutdownController.abort();
+		});
+		context.registerShutdownHook(async (deadlineMs) => {
+			await approvalQueueService.close(deadlineMs);
 		});
 		context.registerShutdownHook(async (deadlineMs) => {
 			shutdownController.abort();
@@ -211,6 +271,9 @@ export function createComposedPrepare(
 				abortSessionRoute(piSessionService),
 				closeSessionRoute(piSessionService),
 				forkSessionRoute(piSessionService),
+				listApprovalsRoute(approvalQueueService),
+				resolveApprovalRoute(approvalQueueService),
+				approvalEventsRoute(approvalQueueService),
 				sendMessageRoute(piSessionService),
 				sessionEventsRoute(piSessionService),
 			],

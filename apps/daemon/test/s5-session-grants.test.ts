@@ -126,7 +126,7 @@ describe("S5 migration v7", () => {
 		const profileDir = join(testRoot(), "s5-v7-profile");
 		mkdirSync(profileDir, { recursive: true });
 		const path = join(profileDir, "aurora.sqlite");
-		const all = composedMigrations();
+		const all = composedMigrations().filter((migration) => migration.version <= 7);
 		const v6 = all.filter((migration) => migration.version <= 6);
 		const store = openStore(path, 6);
 		runMigrations({

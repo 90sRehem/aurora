@@ -205,6 +205,23 @@ export function listLiveSessionAutoGrants(tx: TxScope, sessionId: string): reado
 	return rows.map(toGrant);
 }
 
+export function findLiveSessionDefaultReadGrant(
+	tx: TxScope,
+	sessionId: string,
+	projectId: string,
+): AuthGrant | null {
+	const row = tx.db
+		.select()
+		.from(authGrant)
+		.where(
+			sql`capability = 'read' AND scope = 'session' AND provenance = 'session_default' AND project_id = ${projectId} AND session_id = ${sessionId} AND revoked_at IS NULL AND spent_at IS NULL AND orphan_session_ref IS NULL`,
+		)
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
+		.limit(1)
+		.get();
+	return row === undefined ? null : toGrant(row);
+}
+
 export function findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null {
 	const row = tx.db
 		.select()

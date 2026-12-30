@@ -17,6 +17,7 @@ import {
 import {
 	findEffectiveGrant,
 	findGrantById,
+	findLiveSessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
@@ -49,6 +50,7 @@ export {
 export {
 	findEffectiveGrant,
 	findGrantById,
+	findLiveSessionDefaultReadGrant,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
@@ -87,7 +89,7 @@ export type { ExecutorIsolation } from "../../shared/effect-context";
 
 export type MintSessionGrantInput = {
 	readonly projectId?: string | null;
-	readonly sessionId: string;
+	readonly sessionId: string | null;
 	readonly capability: GrantCapability;
 	readonly scope?: GrantScope;
 	readonly provenance?: GrantProvenance;
@@ -123,6 +125,7 @@ export type Authority = {
 	endSessionIn(tx: TxScope, sessionId: string): number;
 	revokeSessionAutoGrants(tx: TxScope, sessionId: string): number;
 	findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null;
+	findSessionDefaultReadGrant(tx: TxScope, sessionId: string, projectId: string): AuthGrant | null;
 	mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant;
 	grants: AuthorityGrantsFacade;
 };
@@ -197,7 +200,7 @@ export function createAuthority(options: AuthorityOptions): Authority {
 	function mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant {
 		const scope = input.scope ?? "session";
 		const projectId = input.projectId ?? null;
-		if (projectId === null && input.sessionId === "") {
+		if (projectId === null && (input.sessionId === null || input.sessionId === "")) {
 			throw new AppError(
 				"invalid_request",
 				"A grant requires a project id or a session id.",
@@ -223,7 +226,7 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		};
 		return boundary.run(
 			"grant.mint",
-			{ origin: "system", grantId: grant.id, projectId, sessionId: input.sessionId },
+			{ origin: "system", grantId: grant.id, projectId, sessionId: input.sessionId ?? null },
 			(ctx, ctxTx) => {
 				insertGrant(ctx, ctxTx, grant);
 				return grant;
@@ -251,6 +254,8 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		endSessionIn,
 		revokeSessionAutoGrants,
 		findEffectiveGrant: (tx, query) => findEffectiveGrant(tx, query),
+		findSessionDefaultReadGrant: (tx, sessionId, projectId) =>
+			findLiveSessionDefaultReadGrant(tx, sessionId, projectId),
 		mintSessionGrant,
 		grants,
 	};

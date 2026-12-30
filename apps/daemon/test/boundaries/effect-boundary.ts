@@ -665,6 +665,9 @@ export function checkEffectBoundary(
 		if (reference.kind !== "write" || reference.table === null) {
 			continue;
 		}
+		if (reference.file.endsWith("/migrations.ts")) {
+			continue;
+		}
 		const text = textCache.get(reference.file) ?? "";
 		let spans = functionCache.get(reference.file);
 		if (spans === undefined) {

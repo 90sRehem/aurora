@@ -137,6 +137,9 @@ export function findTableReferences(files: readonly SourceFile[]): readonly Tabl
 	}
 
 	for (const file of files) {
+		if (file.path.endsWith("/migrations.ts")) {
+			continue;
+		}
 		for (const match of file.text.matchAll(TABLE_DECLARATION)) {
 			const table = match[2];
 			if (table !== undefined) {

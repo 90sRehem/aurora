@@ -1,5 +1,4 @@
 import {
-	createEffectContext,
 	type EffectContext,
 	type EffectEligibility,
 	type EffectPermit,
@@ -16,23 +15,27 @@ import {
 	type MergeAuthority,
 } from "./effect-boundary";
 import {
+	findEffectiveGrant,
 	findGrantById,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
 	insertGrantRequest,
+	listLiveSessionAutoGrants,
+	listLiveSessionGrants,
 	revokeGrantLive,
-	revokeSessionGrants,
 	type AuthGrant,
 	type GrantCapability,
+	type GrantMatchQuery,
+	type GrantProvenance,
 	type GrantRequestRecord,
 	type GrantScope,
 	type LiveAlwaysQuery,
 } from "./grants";
-import { authorityMigrations } from "./migrations";
+import { authorityMigrations, authoritySessionMigrations } from "./migrations";
 import type { EffectInput } from "./operations";
 
-export { authorityMigrations };
+export { authorityMigrations, authoritySessionMigrations };
 export {
 	createEffectBoundary,
 	defaultNewOperationId,
@@ -44,16 +47,20 @@ export {
 	type MergeAuthority,
 } from "./effect-boundary";
 export {
+	findEffectiveGrant,
 	findGrantById,
 	findGrantRequest,
 	findLiveAlwaysGrant,
 	insertGrant,
 	insertGrantRequest,
+	listGrantsForApproval,
+	listLiveSessionAutoGrants,
+	listLiveSessionGrants,
 	revokeGrantLive,
-	revokeSessionGrants,
 	type AuthGrant,
 	type GrantCapability,
 	type GrantMatchQuery,
+	type GrantProvenance,
 	type GrantRequestRecord,
 	type GrantScope,
 	type LiveAlwaysQuery,
@@ -83,6 +90,9 @@ export type MintSessionGrantInput = {
 	readonly sessionId: string;
 	readonly capability: GrantCapability;
 	readonly scope?: GrantScope;
+	readonly provenance?: GrantProvenance;
+	readonly boundApprovalId?: string | null;
+	readonly boundTarget?: string | null;
 };
 
 export type AuthorityGrantsFacade = {
@@ -110,6 +120,9 @@ export type Authority = {
 	listUncertain(): readonly EffectAuditRecord[];
 	recoverReserved(): number;
 	endSession(sessionId: string): number;
+	endSessionIn(tx: TxScope, sessionId: string): number;
+	revokeSessionAutoGrants(tx: TxScope, sessionId: string): number;
+	findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null;
 	mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant;
 	grants: AuthorityGrantsFacade;
 };
@@ -141,23 +154,44 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		logger: options.logger,
 	});
 
-	function endSession(sessionId: string): number {
-		const state = createEffectContext({
-			operationId: newOperationId(),
-			action: "grant.revoke",
-			capability: "none",
-			origin: "system",
-			canonicalTarget: `session:${sessionId}`,
-			projectId: null,
-			sessionId,
-		});
-		try {
-			return unitOfWork(options.store, (tx) =>
-				revokeSessionGrants(state.context, tx, sessionId, now().toISOString()),
+	function endSessionIn(tx: TxScope, sessionId: string): number {
+		let revoked = 0;
+		const at = now().toISOString();
+		for (const grant of listLiveSessionGrants(tx, sessionId)) {
+			boundary.run(
+				"grant.revoke.system",
+				{ origin: "system", grantId: grant.id, projectId: grant.projectId, sessionId },
+				(ctx, ctxTx) => {
+					if (revokeGrantLive(ctx, ctxTx, grant.id, at)) {
+						revoked += 1;
+					}
+				},
+				tx,
 			);
-		} finally {
-			state.close();
 		}
+		return revoked;
+	}
+
+	function endSession(sessionId: string): number {
+		return unitOfWork(options.store, (tx) => endSessionIn(tx, sessionId));
+	}
+
+	function revokeSessionAutoGrants(tx: TxScope, sessionId: string): number {
+		let revoked = 0;
+		const at = now().toISOString();
+		for (const grant of listLiveSessionAutoGrants(tx, sessionId)) {
+			boundary.run(
+				"grant.revoke.system",
+				{ origin: "system", grantId: grant.id, projectId: grant.projectId, sessionId },
+				(ctx, ctxTx) => {
+					if (revokeGrantLive(ctx, ctxTx, grant.id, at)) {
+						revoked += 1;
+					}
+				},
+				tx,
+			);
+		}
+		return revoked;
 	}
 
 	function mintSessionGrant(tx: TxScope, input: MintSessionGrantInput): AuthGrant {
@@ -170,6 +204,9 @@ export function createAuthority(options: AuthorityOptions): Authority {
 				400,
 			);
 		}
+		const provenance = input.provenance ?? "session_default";
+		const boundApprovalId = input.boundApprovalId ?? null;
+		const boundTarget = input.boundTarget ?? null;
 		const grant: AuthGrant = {
 			id: newPrefixedId("grt"),
 			scope,
@@ -179,22 +216,20 @@ export function createAuthority(options: AuthorityOptions): Authority {
 			spentAt: null,
 			revokedAt: null,
 			createdAt: now().toISOString(),
+			provenance,
+			orphanSessionRef: null,
+			boundTarget,
+			boundApprovalId,
 		};
-		const state = createEffectContext({
-			operationId: newOperationId(),
-			action: "grant.create",
-			capability: "none",
-			origin: "system",
-			canonicalTarget: `project:${projectId ?? "unknown"}`,
-			projectId,
-			sessionId: input.sessionId,
-		});
-		try {
-			insertGrant(state.context, tx, grant);
-		} finally {
-			state.close();
-		}
-		return grant;
+		return boundary.run(
+			"grant.mint",
+			{ origin: "system", grantId: grant.id, projectId, sessionId: input.sessionId },
+			(ctx, ctxTx) => {
+				insertGrant(ctx, ctxTx, grant);
+				return grant;
+			},
+			tx,
+		);
 	}
 
 	const grants: AuthorityGrantsFacade = {
@@ -213,6 +248,9 @@ export function createAuthority(options: AuthorityOptions): Authority {
 		listUncertain: boundary.listUncertain,
 		recoverReserved: boundary.recoverReserved,
 		endSession,
+		endSessionIn,
+		revokeSessionAutoGrants,
+		findEffectiveGrant: (tx, query) => findEffectiveGrant(tx, query),
 		mintSessionGrant,
 		grants,
 	};

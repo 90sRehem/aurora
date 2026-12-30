@@ -11,6 +11,12 @@ export const authGrant = sqliteTable("auth_grant", {
 	spentAt: text("spent_at"),
 	revokedAt: text("revoked_at"),
 	createdAt: text("created_at").notNull(),
+	provenance: text("provenance")
+		.$type<"manual" | "session_default" | "approval" | "auto_mode">()
+		.notNull(),
+	orphanSessionRef: text("orphan_session_ref"),
+	boundTarget: text("bound_target"),
+	boundApprovalId: text("bound_approval_id"),
 });
 
 export const grantRequest = sqliteTable("grant_request", {

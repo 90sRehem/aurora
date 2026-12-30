@@ -23,6 +23,7 @@ import {
 } from "./audit";
 import {
 	listCandidateGrants,
+	listGrantsForApproval,
 	markGrantSpent,
 	type AuthGrant,
 } from "./grants";
@@ -212,10 +213,16 @@ function matchAndSpendGrant(
 	}
 	const projectId = input.projectId ?? null;
 	const sessionId = input.sessionId ?? null;
+	const approvalId =
+		typeof input.approvalId === "string" && input.approvalId !== "" ? input.approvalId : null;
+	const requiresBound = approvalId !== null;
 	const candidates = listCandidateGrants(scope, {
 		capability,
 		projectId,
 		sessionId,
+		approvalId,
+		target,
+		requireApproval: requiresBound,
 	});
 	const scoped =
 		capability === "merge"
@@ -225,6 +232,41 @@ function matchAndSpendGrant(
 		(candidate) => candidate.scope !== "once" || candidate.spentAt === null,
 	);
 	if (live.length === 0) {
+		if (requiresBound) {
+			const boundRows = approvalId === null
+				? []
+				: listGrantsForApproval(scope, approvalId, target).filter(
+						(candidate) => candidate.capability === capability,
+					);
+			const revoked = boundRows.find((candidate) => candidate.revokedAt !== null);
+			if (revoked !== undefined) {
+				throw new BoundaryRefusal(
+					"bound_grant_missing",
+					"The approval-bound grant is no longer live.",
+					403,
+					{ requiredScope: capability, target },
+					revoked.id,
+				);
+			}
+			const spentBound = boundRows.find(
+				(candidate) => candidate.scope === "once" && candidate.spentAt !== null,
+			);
+			if (spentBound !== undefined) {
+				throw new BoundaryRefusal(
+					"grant_spent",
+					"The matching once grant has already been spent.",
+					403,
+					{ requiredScope: capability, target },
+					spentBound.id,
+				);
+			}
+			throw new BoundaryRefusal(
+				"bound_grant_missing",
+				"The approval-bound grant is missing.",
+				403,
+				{ requiredScope: capability, target },
+			);
+		}
 		const spentOnce = scoped.find(
 			(candidate) => candidate.scope === "once" && candidate.spentAt !== null,
 		);

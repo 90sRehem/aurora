@@ -154,6 +154,7 @@ export type PiSessionService = {
 	}): Promise<SendMessageResult>;
 	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
 	abortSession(id: string): Promise<{ readonly aborted: true }>;
+	closeSession(id: string): Promise<SessionDto>;
 	forkSession(id: string, input?: ForkRequest): Promise<SessionDto>;
 	reconcileRecovering(executorToUse: ProviderExecutor): Promise<void>;
 	handleExecutorUnavailable(): void;
@@ -2701,6 +2702,176 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	}
 
 
+	async function closeSession(id: string): Promise<SessionDto> {
+		return withSessionLock(id, async () => {
+			const existing = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (existing === null) {
+				throw sessionNotFound();
+			}
+			if (existing.status === "closed") {
+				const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
+				return toSessionDto(existing, headSeq, null);
+			}
+			let active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			if (active?.status === "recovering") {
+				await awaitExecutorReady();
+				const refreshed = unitOfWork(store, (tx) => findSessionById(tx, id));
+				if (refreshed === null) {
+					throw sessionNotFound();
+				}
+				if (refreshed.status === "closed") {
+					const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
+					return toSessionDto(refreshed, headSeq, null);
+				}
+				active = unitOfWork(store, (tx) => findActiveTurn(tx, id));
+			}
+			const runtime = runtimeFor(id);
+			const createdAt = isoNow(now);
+			const hadActive = active !== null;
+			const outcome = authority.run(
+				"session.close",
+				{ origin: "operator", projectId: existing.projectId, sessionId: id },
+				(ctx, tx): SessionWriteResult => {
+					const entries: SessionEntryRecord[] = [];
+					const turns: SessionTurnRecord[] = [];
+					let minRev = runtime.transientRev;
+					const currentActive = findActiveTurn(tx, id);
+					if (
+						currentActive !== null &&
+						(currentActive.status === "running" || currentActive.status === "recovering")
+					) {
+						const partial = partialEntryProject(id, currentActive.id);
+						if (partial !== null) {
+							const partialEntries = appendProjectedPartsInTx(
+								ctx,
+								tx,
+								id,
+								currentActive.id,
+								`close:${currentActive.id}`,
+								[partial],
+								0,
+								createdAt,
+								minRev,
+							);
+							entries.push(...partialEntries);
+							minRev = Math.max(
+								minRev,
+								partialEntries[partialEntries.length - 1]?.rev ?? minRev,
+							);
+						}
+						const noticeEntries = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							id,
+							currentActive.id,
+							`close-notice:${currentActive.id}`,
+							[
+								noticePart(
+									"session_closed",
+									"The session was closed while this turn was running; nothing was resent.",
+								),
+							],
+							0,
+							createdAt,
+							minRev,
+						);
+						entries.push(...noticeEntries);
+						minRev = Math.max(
+							minRev,
+							noticeEntries[noticeEntries.length - 1]?.rev ?? minRev,
+						);
+						const turnRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
+						minRev = Math.max(minRev, turnRev);
+						updateTurn(ctx, tx, currentActive.id, {
+							status: "interrupted",
+							errorReason: "session_closed",
+							finishedAt: createdAt,
+							rev: turnRev,
+						});
+						const updated = findTurnById(tx, currentActive.id);
+						if (updated !== null) {
+							turns.push(updated);
+						}
+					}
+					const queued = listQueuedTurns(tx, id);
+					for (const queuedTurn of queued) {
+						const queuedNotice = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							id,
+							queuedTurn.id,
+							`close-queued:${queuedTurn.id}`,
+							[
+								noticePart(
+									"session_closed",
+									"This message was not sent because the session was closed.",
+								),
+							],
+							0,
+							createdAt,
+							minRev,
+						);
+						entries.push(...queuedNotice);
+						minRev = Math.max(
+							minRev,
+							queuedNotice[queuedNotice.length - 1]?.rev ?? minRev,
+						);
+						const queuedRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
+						minRev = Math.max(minRev, queuedRev);
+						updateTurn(ctx, tx, queuedTurn.id, {
+							status: "interrupted",
+							errorReason: "session_closed",
+							finishedAt: createdAt,
+							rev: queuedRev,
+						});
+						const updatedQueued = findTurnById(tx, queuedTurn.id);
+						if (updatedQueued !== null) {
+							turns.push(updatedQueued);
+						}
+					}
+					authority.endSessionIn(tx, id);
+					const finalRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
+					minRev = Math.max(minRev, finalRev);
+					updateSession(ctx, tx, id, {
+						status: "closed",
+						closedAt: createdAt,
+					});
+					return {
+						turn: null,
+						turnRev: minRev,
+						entries,
+						sessionRev: minRev,
+						extraTurns: turns,
+					};
+				},
+				undefined,
+			);
+			const events: Array<{ readonly rev: number; readonly apply: () => void }> = [];
+			for (const entry of outcome.entries) {
+				events.push({ rev: entry.rev, apply: () => publishEntry(id, entry) });
+			}
+			for (const turn of outcome.extraTurns ?? []) {
+				events.push({ rev: turn.rev, apply: () => publishTurn(id, turn) });
+				runtime.acceptedStatus.delete(turn.id);
+				clearTurnRuntime(id, turn.id);
+			}
+			events.sort((left, right) => left.rev - right.rev);
+			for (const event of events) {
+				event.apply();
+			}
+			if (hadActive && existing.executorRef !== null) {
+				void executor.abort(existing.executorRef).catch((error: unknown) => {
+					logLine(
+						`executor_abort_failed: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			}
+			const closed = unitOfWork(store, (tx) => findSessionById(tx, id));
+			const headSeq = unitOfWork(store, (tx) => maxEntrySeq(tx, id));
+			return toSessionDto(closed ?? existing, headSeq, null);
+		});
+	}
+
 	async function forkSession(id: string, input?: ForkRequest): Promise<SessionDto> {
 		await awaitExecutorReady();
 		return withSessionLock(id, async () => {
@@ -2938,6 +3109,7 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		sendMessage,
 		openSessionEvents,
 		abortSession,
+		closeSession,
 		forkSession,
 		reconcileRecovering,
 		handleExecutorUnavailable,
@@ -3042,6 +3214,24 @@ export function abortSessionRoute(service: PiSessionService): RouteDefinition {
 		handler: async ({ params }) => {
 			const result = await service.abortSession(params.id ?? "");
 			return jsonResponse(200, result);
+		},
+	};
+}
+
+export function closeSessionRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/close",
+		optionalBody: true,
+		bodySchema: {
+			safeParse(input: unknown) {
+				return abortRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: ["issues"],
+		handler: async ({ params }) => {
+			const session = await service.closeSession(params.id ?? "");
+			return jsonResponse(200, { session });
 		},
 	};
 }

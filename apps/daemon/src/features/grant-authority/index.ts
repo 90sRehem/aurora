@@ -6,6 +6,7 @@ import {
 } from "@aurora/contracts";
 import type { AuthGrant, Authority } from "../../entities/authority";
 import type { ProjectRepository } from "../../entities/project";
+import { findSessionById } from "../../entities/session";
 import { AppError, sanitizeMessage } from "../../shared/errors";
 import { newPrefixedId } from "../../shared/ids";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
@@ -44,6 +45,7 @@ function toDto(grant: AuthGrant): GrantDto {
 		spentAt: grant.spentAt,
 		revokedAt: grant.revokedAt,
 		createdAt: grant.createdAt,
+		provenance: grant.provenance,
 	};
 }
 
@@ -61,13 +63,6 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 				};
 
 	function create(input: CreateGrantRequest): GrantDto {
-		if (input.scope === "session") {
-			throw new AppError(
-				"session_scope_unavailable",
-				"Session-scoped grants are unavailable until sessions exist.",
-				422,
-			);
-		}
 		if (input.capability === "merge" && input.scope !== "once") {
 			throw new AppError(
 				"merge_grant_scope",
@@ -103,9 +98,32 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 		if (project === null) {
 			throw new AppError("project_not_found", "The project was not found.", 404);
 		}
+		const sessionId = input.sessionId ?? null;
+		if (input.scope === "session" && sessionId === null) {
+			throw new AppError(
+				"session_id_required",
+				"A session-scoped grant requires a sessionId.",
+				422,
+			);
+		}
+		if (sessionId !== null) {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+			if (session === null) {
+				throw new AppError("session_not_found", "The session was not found.", 404);
+			}
+			if (session.status === "closed") {
+				throw new AppError("session_closed", "The session is closed.", 409);
+			}
+			if (session.projectId !== input.projectId) {
+				throw new AppError(
+					"session_project_mismatch",
+					"The session belongs to a different project.",
+					422,
+				);
+			}
+		}
 
 		const createdAt = now().toISOString();
-		const sessionId = input.sessionId ?? null;
 		const grant = unitOfWork(
 			store,
 			(tx) =>
@@ -113,6 +131,15 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 					"grant.create",
 					{ origin: "operator", projectId: input.projectId },
 					(ctx, ctxTx) => {
+						if (sessionId !== null) {
+							const session = findSessionById(ctxTx, sessionId);
+							if (session === null) {
+								throw new AppError("session_not_found", "The session was not found.", 404);
+							}
+							if (session.status === "closed") {
+								throw new AppError("session_closed", "The session is closed.", 409);
+							}
+						}
 						if (input.scope === "always") {
 							const existing = authority.grants.findLiveAlways(ctxTx, {
 								capability: input.capability,
@@ -138,6 +165,10 @@ export function createGrantAuthority(deps: GrantAuthorityDeps): GrantAuthoritySe
 							spentAt: null,
 							revokedAt: null,
 							createdAt,
+							provenance: "manual",
+							orphanSessionRef: null,
+							boundTarget: null,
+							boundApprovalId: null,
 						};
 						authority.grants.insert(ctx, ctxTx, created);
 						authority.grants.insertRequest(ctx, ctxTx, {

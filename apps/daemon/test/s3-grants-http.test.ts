@@ -283,9 +283,9 @@ describe("POST /api/grants", () => {
 				projectId,
 				sessionId: "ses_1",
 			});
-			expect(session.status).toBe(422);
+			expect(session.status).toBe(404);
 			expect(((await session.json()) as { error: string }).error).toBe(
-				"session_scope_unavailable",
+				"session_not_found",
 			);
 
 			const mergeAlways = await postGrant(daemon, {
@@ -308,7 +308,7 @@ describe("POST /api/grants", () => {
 			});
 			expect(mergeSession.status).toBe(422);
 			expect(((await mergeSession.json()) as { error: string }).error).toBe(
-				"session_scope_unavailable",
+				"merge_grant_scope",
 			);
 
 			const unknownProject = await postGrant(daemon, {

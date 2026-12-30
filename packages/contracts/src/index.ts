@@ -72,6 +72,14 @@ export type GrantScope = z.infer<typeof GrantScopeSchema>;
 export const GrantCapabilitySchema = z.enum(["read", "edit", "shell", "delivery", "merge"]);
 export type GrantCapability = z.infer<typeof GrantCapabilitySchema>;
 
+export const GrantProvenanceSchema = z.enum([
+	"manual",
+	"session_default",
+	"approval",
+	"auto_mode",
+]);
+export type GrantProvenance = z.infer<typeof GrantProvenanceSchema>;
+
 export const GrantSchema = z.strictObject({
 	id: z.string(),
 	scope: GrantScopeSchema,
@@ -81,6 +89,7 @@ export const GrantSchema = z.strictObject({
 	spentAt: z.string().nullable(),
 	revokedAt: z.string().nullable(),
 	createdAt: z.string(),
+	provenance: GrantProvenanceSchema,
 });
 export type GrantDto = z.infer<typeof GrantSchema>;
 

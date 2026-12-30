@@ -1,4 +1,8 @@
-import { authorityMigrations, createAuthority } from "../entities/authority";
+import {
+	authorityMigrations,
+	authoritySessionMigrations,
+	createAuthority,
+} from "../entities/authority";
 import { createProjectRepository, projectMigrations } from "../entities/project";
 import {
 	findActiveTurn,
@@ -16,6 +20,7 @@ import {
 import { createGrantAuthority, grantCreateRoute, grantRevokeRoute } from "../features/grant-authority";
 import {
 	abortSessionRoute,
+	closeSessionRoute,
 	createPiSessionService,
 	createSessionRoute,
 	forkSessionRoute,
@@ -47,6 +52,7 @@ export function composedMigrations(): readonly Migration[] {
 		...authorityMigrations,
 		...themeOverrideMigrations,
 		...sessionMigrations,
+		...authoritySessionMigrations,
 	];
 }
 
@@ -203,6 +209,7 @@ export function createComposedPrepare(
 				createSessionRoute(piSessionService),
 				updateSessionRoute(piSessionService),
 				abortSessionRoute(piSessionService),
+				closeSessionRoute(piSessionService),
 				forkSessionRoute(piSessionService),
 				sendMessageRoute(piSessionService),
 				sessionEventsRoute(piSessionService),

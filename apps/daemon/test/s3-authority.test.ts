@@ -123,6 +123,22 @@ function createWorld(options: WorldOptions = {}): World {
 	const repoB = makeRepo("repo-b");
 	const projectA = projectService.register({ name: "proj-a", rootPath: repoA });
 	const projectB = projectService.register({ name: "proj-b", rootPath: repoB });
+	const nowIso = now().toISOString();
+	for (const [sessionId, projectId] of [
+		["ses_1", projectA.id],
+		["ses_2", projectA.id],
+		["ses_x", projectA.id],
+		["ses_y", projectA.id],
+		["ses_rollback", projectA.id],
+		["ses_only", null],
+	] as const) {
+		store.sqlite
+			.query(
+				`INSERT OR IGNORE INTO session (id, project_id, cwd, title, model_ref, thinking_level, permission_mode, status, executor_ref, executor_state, forked_from_session_id, forked_at_seq, rev, last_active_at, created_at, closed_at)
+				 VALUES (?, ?, ?, '', 'faux/faux-1', 'high', 'ask', 'open', NULL, 'ready', NULL, NULL, 0, ?, ?, NULL);`,
+			)
+			.run(sessionId, projectId, repoA, nowIso, nowIso);
+	}
 	return {
 		store,
 		authority,

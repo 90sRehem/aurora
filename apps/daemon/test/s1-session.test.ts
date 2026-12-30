@@ -786,7 +786,7 @@ describe("S1 recording, redaction and stream replay", () => {
 		const profileDir = join(testRoot(), "s1-migrate");
 		mkdirSync(profileDir, { recursive: true });
 		const path = join(profileDir, "aurora.sqlite");
-		const all = composedMigrations();
+		const all = composedMigrations().filter((migration) => migration.version <= 6);
 		const v4 = all.filter((migration) => migration.version <= 4);
 		expect(v4.map((migration) => migration.version)).toEqual([1, 2, 3, 4]);
 		const store = openStore(path, 4);

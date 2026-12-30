@@ -13,6 +13,7 @@ export function changesOf(result: unknown): number {
 
 export type GrantScope = "once" | "session" | "always";
 export type GrantCapability = "read" | "edit" | "shell" | "delivery" | "merge";
+export type GrantProvenance = "manual" | "session_default" | "approval" | "auto_mode";
 
 export type AuthGrant = {
 	readonly id: string;
@@ -23,6 +24,10 @@ export type AuthGrant = {
 	readonly spentAt: string | null;
 	readonly revokedAt: string | null;
 	readonly createdAt: string;
+	readonly provenance: GrantProvenance;
+	readonly orphanSessionRef: string | null;
+	readonly boundTarget: string | null;
+	readonly boundApprovalId: string | null;
 };
 
 export type GrantRequestRecord = {
@@ -36,6 +41,9 @@ export type GrantMatchQuery = {
 	readonly capability: GrantCapability;
 	readonly projectId: string | null;
 	readonly sessionId: string | null;
+	readonly approvalId?: string | null;
+	readonly target?: string;
+	readonly requireApproval?: boolean;
 };
 
 export type LiveAlwaysQuery = {
@@ -54,6 +62,10 @@ function toGrant(row: AuthGrantRow): AuthGrant {
 		spentAt: row.spentAt,
 		revokedAt: row.revokedAt,
 		createdAt: row.createdAt,
+		provenance: row.provenance,
+		orphanSessionRef: row.orphanSessionRef,
+		boundTarget: row.boundTarget,
+		boundApprovalId: row.boundApprovalId,
 	};
 }
 
@@ -79,6 +91,10 @@ export function insertGrant(ctx: EffectContext, tx: TxScope, grant: AuthGrant): 
 			spentAt: grant.spentAt,
 			revokedAt: grant.revokedAt,
 			createdAt: grant.createdAt,
+			provenance: grant.provenance,
+			orphanSessionRef: grant.orphanSessionRef,
+			boundTarget: grant.boundTarget,
+			boundApprovalId: grant.boundApprovalId,
 		})
 		.run();
 }
@@ -119,7 +135,7 @@ export function findLiveAlwaysGrant(tx: TxScope, query: LiveAlwaysQuery): AuthGr
 		.select()
 		.from(authGrant)
 		.where(
-			sql`scope = 'always' AND capability = ${query.capability} AND project_id = ${query.projectId} AND session_id IS ${query.sessionId} AND revoked_at IS NULL AND spent_at IS NULL`,
+			sql`scope = 'always' AND capability = ${query.capability} AND project_id = ${query.projectId} AND session_id IS ${query.sessionId} AND revoked_at IS NULL AND spent_at IS NULL AND orphan_session_ref IS NULL AND bound_approval_id IS NULL`,
 		)
 		.orderBy(sql`created_at ASC, id ASC`)
 		.get();
@@ -127,14 +143,83 @@ export function findLiveAlwaysGrant(tx: TxScope, query: LiveAlwaysQuery): AuthGr
 }
 
 export function listCandidateGrants(tx: TxScope, query: GrantMatchQuery): readonly AuthGrant[] {
+	const requiresBound =
+		query.requireApproval === true ||
+		(query.approvalId !== undefined && query.approvalId !== null);
+	const approvalId = query.approvalId ?? null;
+	if (requiresBound && (approvalId === null || query.target === undefined)) {
+		return [];
+	}
+	const rows = requiresBound
+		? tx.db
+				.select()
+				.from(authGrant)
+				.where(
+					sql`capability = ${query.capability} AND project_id IS ${query.projectId} AND (session_id IS NULL OR session_id = ${query.sessionId}) AND revoked_at IS NULL AND orphan_session_ref IS NULL AND bound_approval_id = ${approvalId} AND bound_target = ${query.target ?? ""}`,
+				)
+				.all()
+		: tx.db
+				.select()
+				.from(authGrant)
+				.where(
+					sql`capability = ${query.capability} AND project_id IS ${query.projectId} AND (session_id IS NULL OR session_id = ${query.sessionId}) AND revoked_at IS NULL AND orphan_session_ref IS NULL AND bound_approval_id IS NULL AND bound_target IS NULL`,
+				)
+				.all();
+	return rows.map(toGrant);
+}
+
+export function listGrantsForApproval(
+	tx: TxScope,
+	approvalId: string,
+	target: string,
+): readonly AuthGrant[] {
+	const rows = tx.db
+		.select()
+		.from(authGrant)
+		.where(sql`bound_approval_id = ${approvalId} AND bound_target = ${target}`)
+		.all();
+	return rows.map(toGrant);
+}
+
+export function listLiveSessionGrants(tx: TxScope, sessionId: string): readonly AuthGrant[] {
 	const rows = tx.db
 		.select()
 		.from(authGrant)
 		.where(
-			sql`capability = ${query.capability} AND project_id IS ${query.projectId} AND (session_id IS NULL OR session_id = ${query.sessionId}) AND revoked_at IS NULL`,
+			sql`session_id = ${sessionId} AND revoked_at IS NULL AND spent_at IS NULL`,
 		)
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
 		.all();
 	return rows.map(toGrant);
+}
+
+export function listLiveSessionAutoGrants(tx: TxScope, sessionId: string): readonly AuthGrant[] {
+	const rows = tx.db
+		.select()
+		.from(authGrant)
+		.where(
+			sql`session_id = ${sessionId} AND provenance = 'auto_mode' AND revoked_at IS NULL AND spent_at IS NULL`,
+		)
+		.orderBy(sql`created_at ASC`, sql`id ASC`)
+		.all();
+	return rows.map(toGrant);
+}
+
+export function findEffectiveGrant(tx: TxScope, query: GrantMatchQuery): AuthGrant | null {
+	const row = tx.db
+		.select()
+		.from(authGrant)
+		.where(
+			sql`capability = ${query.capability} AND (project_id IS ${query.projectId}) AND (session_id IS NULL OR session_id = ${query.sessionId}) AND revoked_at IS NULL AND spent_at IS NULL AND orphan_session_ref IS NULL AND bound_approval_id IS NULL AND bound_target IS NULL`,
+		)
+		.orderBy(
+			sql`CASE scope WHEN 'once' THEN 1 WHEN 'session' THEN 2 ELSE 3 END`,
+			sql`created_at ASC`,
+			sql`id ASC`,
+		)
+		.limit(1)
+		.get();
+	return row === undefined ? null : toGrant(row);
 }
 
 export function markGrantSpent(

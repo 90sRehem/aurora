@@ -46,6 +46,7 @@ export {
 } from "./config/index";
 export {
 	abortSessionRoute,
+	closeSessionRoute,
 	createPiSessionService,
 	forkSessionRoute,
 	recoverSessionsBeforeBind,

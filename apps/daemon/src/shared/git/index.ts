@@ -30,6 +30,7 @@ export type GitRunOptions = {
 	readonly maxBytes?: number;
 	readonly cwd?: string;
 	readonly ownerExcludes?: string | null;
+	readonly env?: Record<string, string | undefined>;
 };
 
 export type GitRunResult = {
@@ -210,7 +211,7 @@ export function gitRunAsync(
 			],
 			{
 				cwd: options.cwd ?? "/",
-				env: sanitizedGitEnv(process.env),
+				env: { ...sanitizedGitEnv(process.env), ...options.env },
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
 			},

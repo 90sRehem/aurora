@@ -35,6 +35,7 @@ export type TuiAppProps = {
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly env?: Record<string, string | undefined>;
 	readonly stdin?: { readonly resume: () => void; readonly pause: () => void };
+	readonly now?: () => number;
 };
 
 export function TuiApp(props: TuiAppProps) {
@@ -53,6 +54,7 @@ export function TuiApp(props: TuiAppProps) {
 		...(props.sleep === undefined ? {} : { sleep: props.sleep }),
 		...(props.env === undefined ? {} : { env: props.env }),
 		...(props.stdin === undefined ? {} : { stdin: props.stdin }),
+		...(props.now === undefined ? {} : { now: props.now }),
 	});
 	return <ShellFrame controller={controller} />;
 }

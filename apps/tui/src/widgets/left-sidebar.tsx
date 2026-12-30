@@ -37,6 +37,28 @@ function fleetGlyph(state: string): string {
 	}
 }
 
+function preservedWorktreeOf(session: Session): { readonly reason: string; readonly path: string } | null {
+	if (session.worktree === null || session.worktree.state !== "preserved") return null;
+	return {
+		reason: session.worktree.reason ?? "preserved",
+		path: session.worktree.path,
+	};
+}
+
+function preservedLines(session: Session): readonly string[] {
+	const preserved = preservedWorktreeOf(session);
+	if (preserved === null) return [];
+	const keys =
+		preserved.reason === "ignored_files"
+			? ["[R] liberar  [D] descartar", "[I] liberar descartando ignorados"]
+			: ["[R] liberar  [D] descartar"];
+	return [
+		`⚑ preservada (${preserved.reason})`,
+		`  ${preserved.path}`,
+		...keys.map((line) => `  ${line}`),
+	];
+}
+
 function sessionWorktreeLabel(session: Session, approvals: readonly Approval[]): string {
 	if (session.worktree !== null) {
 		return sanitizeDisplay(session.worktree.label);
@@ -112,15 +134,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
 				</text>
 				{props.sessionsOpen
 					? standalone.map((session) => (
-							<text
-								key={session.id}
-								fg={session.id === props.activeSessionId ? palette.accent : palette.fg}
-								bg={bg}
-								wrapMode="none"
-								truncate
-							>
-								{`${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
-							</text>
+							<box key={session.id} flexDirection="column" backgroundColor={bg} flexShrink={0}>
+								<text
+									fg={session.id === props.activeSessionId ? palette.accent : palette.fg}
+									bg={bg}
+									wrapMode="none"
+									truncate
+								>
+									{`${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
+								</text>
+								{preservedLines(session).map((line, index) => (
+									<text
+										key={`${session.id}-preserved-${index}`}
+										fg={palette.warning}
+										bg={bg}
+										wrapMode="word"
+									>
+										{sanitizeDisplay(line)}
+									</text>
+								))}
+							</box>
 						))
 					: null}
 				<text fg={props.headerColor} bg={bg} wrapMode="none" truncate>
@@ -143,15 +176,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
 								</text>
 							);
 							const rows = projectSessions.map((session) => (
-								<text
-									key={session.id}
-									fg={session.id === props.activeSessionId ? palette.accent : palette.fg}
-									bg={bg}
-									wrapMode="none"
-									truncate
-								>
-									{`  ${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
-								</text>
+								<box key={session.id} flexDirection="column" backgroundColor={bg} flexShrink={0}>
+									<text
+										fg={session.id === props.activeSessionId ? palette.accent : palette.fg}
+										bg={bg}
+										wrapMode="none"
+										truncate
+									>
+										{`  ${fleetGlyph(session.agentState)} ${sanitizeDisplay(session.title === "" ? "Nova sessão" : session.title)} ${sessionWorktreeLabel(session, props.approvals)}`}
+									</text>
+									{preservedLines(session).map((line, index) => (
+										<text
+											key={`${session.id}-preserved-${index}`}
+											fg={palette.warning}
+											bg={bg}
+											wrapMode="word"
+										>
+											{sanitizeDisplay(line)}
+										</text>
+									))}
+								</box>
 							));
 							const board = (
 								<text

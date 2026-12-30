@@ -270,3 +270,57 @@ export function FormOverlay(props: FormOverlayProps) {
 		</box>
 	);
 }
+
+export type ConfirmOverlayProps = {
+	readonly controller: CockpitController;
+	readonly palette: ThemePalette;
+	readonly width: number;
+	readonly height: number;
+};
+
+export function ConfirmOverlay(props: ConfirmOverlayProps) {
+	const { controller, palette } = props;
+	const confirm = controller.state.confirm;
+	if (confirm.kind === "none") return null;
+	const bg = palette.surfaceAlt;
+	const visibleLines = confirm.lines.slice(0, 12);
+	return (
+		<box
+			position="absolute"
+			left={Math.max(2, Math.floor(props.width / 2) - 30)}
+			top={5}
+			width={Math.min(72, Math.max(44, props.width - 16))}
+			height={Math.min(20, 5 + visibleLines.length + (confirm.error === null ? 0 : 1))}
+			zIndex={75}
+			border
+			borderStyle="single"
+			borderColor={palette.warning}
+			backgroundColor={bg}
+			flexDirection="column"
+			overflow="hidden"
+		>
+			<text fg={palette.warning} bg={bg} wrapMode="none" truncate>
+				{sanitizeDisplay(confirm.title)}
+			</text>
+			{visibleLines.map((line, index) => (
+				<text
+					key={`${index}-${line}`}
+					fg={palette.fg}
+					bg={bg}
+					wrapMode="none"
+					truncate
+				>
+					{sanitizeDisplay(line)}
+				</text>
+			))}
+			<text fg={palette.fgDim} bg={bg} wrapMode="none" truncate>
+				{"[y] confirmar · [n/Esc] cancelar"}
+			</text>
+			{confirm.error !== null ? (
+				<text fg={palette.error} bg={bg} wrapMode="none" truncate>
+					{sanitizeDisplay(confirm.error)}
+				</text>
+			) : null}
+		</box>
+	);
+}

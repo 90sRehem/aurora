@@ -45,6 +45,8 @@ import {
 	sendMessageRoute,
 	sessionEventsRoute,
 	updateSessionRoute,
+	worktreeDiscardRoute,
+	worktreeReleaseRoute,
 	type PiSessionService,
 } from "../features/pi-session";
 import {
@@ -225,6 +227,9 @@ export function createComposedPrepare(
 			executor,
 			redaction: redactor,
 			shutdownSignal: shutdownController.signal,
+			profileDir: context.paths.profileDir,
+			isStopping: () => !context.admission.isOpen(),
+			getWorktreeSettings: () => configService.getWorktreeSettings(),
 			now: context.now,
 			logger,
 		});
@@ -261,6 +266,8 @@ export function createComposedPrepare(
 			redactor,
 			paths: context.paths,
 			getProjectsRoot: () => configService.getProjectsRoot(),
+			probeLease: (session) => piSessionService.probeSessionLease(session),
+			onWorktreeLost: (sessionId) => piSessionService.markSessionWorktreeLost(sessionId),
 			logger,
 		});
 		const unsubscribeConfig = configService.onSnapshot((snapshot) => {
@@ -312,6 +319,8 @@ export function createComposedPrepare(
 				abortSessionRoute(piSessionService),
 				closeSessionRoute(piSessionService),
 				forkSessionRoute(piSessionService),
+				worktreeReleaseRoute(piSessionService),
+				worktreeDiscardRoute(piSessionService),
 				listApprovalsRoute(approvalQueueService),
 				resolveApprovalRoute(approvalQueueService),
 				approvalEventsRoute(approvalQueueService),
@@ -333,6 +342,14 @@ export function createComposedPrepare(
 				redactValue: (value) => redactor.redactValue(value),
 			},
 			onListening: () => {
+				void piSessionService
+					.recoverWorktrees()
+					.then(() => piSessionService.reconcileWorktrees())
+					.catch((error: unknown) => {
+						logger(
+							`worktree_reconcile_failed: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					});
 				void executor.ready(shutdownController.signal).catch((error: unknown) => {
 					const code =
 						typeof error === "object" && error !== null && "code" in error

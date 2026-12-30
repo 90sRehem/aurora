@@ -56,52 +56,8 @@ type ResolvedRoot = {
 	readonly session: SessionRecord | null;
 };
 
-const SENSITIVE_DIRS = new Set([".ssh", ".aws", ".gnupg", ".kube", ".docker", "secrets"]);
-const SENSITIVE_EXACT = new Set([
-	".npmrc",
-	".netrc",
-	".git-credentials",
-	".pgpass",
-	".pypirc",
-	".htpasswd",
-	".dockercfg",
-	"auth.json",
-	"daemon.json",
-	"kubeconfig",
-]);
-const SENSITIVE_SUFFIXES = [
-	".pem",
-	".key",
-	".p12",
-	".pfx",
-	".jks",
-	".keystore",
-	".kdbx",
-	".tfvars",
-];
-const SENSITIVE_PREFIXES = [
-	".env",
-	"id_rsa",
-	"id_dsa",
-	"id_ecdsa",
-	"id_ed25519",
-	"terraform.tfstate",
-	"credentials",
-];
-
-export function isSensitivePath(relPath: string): boolean {
-	const segments = relPath.split("/").filter((segment) => segment !== "");
-	for (const segment of segments) {
-		if (SENSITIVE_DIRS.has(segment.toLowerCase())) {
-			return true;
-		}
-	}
-	const name = (segments[segments.length - 1] ?? "").toLowerCase();
-	if (SENSITIVE_EXACT.has(name)) return true;
-	if (SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
-	if (SENSITIVE_SUFFIXES.some((suffix) => name.endsWith(suffix))) return true;
-	return /^service-account.*\.json$/.test(name);
-}
+export { isSensitivePath } from "../../shared/sensitive";
+import { isSensitivePath } from "../../shared/sensitive";
 
 function realpathOrNull(path: string): string | null {
 	try {
@@ -307,12 +263,10 @@ export function createWorkspaceFilesService(deps: WorkspaceFilesDeps) {
 				throw new AppError("root_unavailable", "The session root is unavailable.", 409);
 			}
 			const rawPath = session.worktreePath ?? "";
-			const real = validateRootDirectory(rawPath);
 			if (state === "leased") {
 				if (session.status !== "open") {
 					throw new AppError("root_unavailable", "The session root is unavailable.", 409);
 				}
-				verifyWorktreeRoot(session, real);
 				if (deps.probeLease !== undefined) {
 					const liveness = await deps.probeLease(session);
 					if (liveness === "gone") {
@@ -323,6 +277,10 @@ export function createWorkspaceFilesService(deps: WorkspaceFilesDeps) {
 						throw new AppError("root_unavailable", "The session root is unavailable.", 409);
 					}
 				}
+			}
+			const real = validateRootDirectory(rawPath);
+			if (state === "leased") {
+				verifyWorktreeRoot(session, real);
 			}
 			return {
 				scope,

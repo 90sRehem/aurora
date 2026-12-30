@@ -220,6 +220,38 @@ export const operationCatalog: Readonly<Record<string, OperationDefinition>> = {
 		mode: "external",
 		deriveTarget: (input) => shellTarget(input.projectId ?? null, shellArgv(input)),
 	},
+	"worktree.acquire": {
+		action: "worktree.acquire",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "external",
+		deriveTarget: (input) =>
+			`worktree:${input.projectId ?? "unknown"}:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "unknown"}`,
+	},
+	"worktree.release": {
+		action: "worktree.release",
+		capability: "none",
+		allowedOrigins: ["operator", "system"],
+		mode: "external",
+		deriveTarget: (input) =>
+			`worktree:${input.projectId ?? "unknown"}:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "unknown"}`,
+	},
+	"worktree.discard": {
+		action: "worktree.discard",
+		capability: "none",
+		allowedOrigins: ["operator"],
+		mode: "external",
+		deriveTarget: (input) =>
+			`worktree:${input.projectId ?? "unknown"}:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "unknown"}`,
+	},
+	"worktree.reconcile": {
+		action: "worktree.reconcile",
+		capability: "none",
+		allowedOrigins: ["system"],
+		mode: "external",
+		deriveTarget: (input) =>
+			`worktree:${input.projectId ?? "unknown"}:${typeof input.sessionId === "string" && input.sessionId !== "" ? input.sessionId : "system"}`,
+	},
 	"pr.merge": {
 		action: "pr.merge",
 		capability: "merge",

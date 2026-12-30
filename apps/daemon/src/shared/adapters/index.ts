@@ -9,9 +9,10 @@ import {
 	openSync,
 	readFileSync,
 	readdirSync,
+	statSync,
 	writeSync,
 } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 import {
 	assertEffectPermitOpen,
 	shellTarget,
@@ -23,12 +24,23 @@ import { AppError } from "../errors";
 export type ProjectRoot = {
 	readonly rootPath: string;
 	readonly rootIdentity: string;
+	readonly gitDir?: string | null;
+	readonly commonDir?: string | null;
+	readonly worktree?: {
+		readonly provider: string;
+		readonly leaseId: string;
+		readonly leaseHolder: string;
+	} | null;
 };
 
-export type ProjectRootResolver = (projectId: string | null) => ProjectRoot | null;
+export type ProjectRootResolver = (
+	projectId: string | null,
+	sessionId?: string | null,
+) => ProjectRoot | null;
 
 export type WorkspaceFsOptions = {
 	readonly resolveProject: ProjectRootResolver;
+	readonly getDisposableBlocked?: () => readonly string[];
 	readonly disableOpenAt2?: boolean;
 	readonly logger?: (line: string) => void;
 	readonly syscalls?: {
@@ -310,6 +322,21 @@ export function openBeneathConstrained(
 	return openBeneathRaw(libcState.libc, rootFd, relPath, flags, mode, resolveFlags);
 }
 
+function gitPointerOf(rootPath: string): string | null {
+	try {
+		const gitPath = `${rootPath}/.git`;
+		const info = statSync(gitPath);
+		if (info.isDirectory()) return gitPath;
+		const text = readFileSync(gitPath, "utf8");
+		const match = text.match(/^gitdir:\s*(.+)$/m);
+		const target = match?.[1]?.trim() ?? "";
+		if (target === "") return null;
+		return isAbsolute(target) ? resolvePath(target) : resolvePath(rootPath, target);
+	} catch {
+		return null;
+	}
+}
+
 function rootIdentityOf(stats: { readonly ino: bigint; readonly birthtimeNs: bigint }): string {
 	return stats.birthtimeNs === 0n
 		? String(stats.ino)
@@ -338,6 +365,16 @@ function openVerifiedRoot(root: ProjectRoot): number {
 				"The project root is no longer the registered repository.",
 				409,
 			);
+		}
+		if (root.gitDir !== undefined && root.gitDir !== null) {
+			const pointer = gitPointerOf(root.rootPath);
+			if (pointer === null || pointer !== root.gitDir) {
+				throw new AppError(
+					"project_root_changed",
+					"The project root is no longer the registered repository.",
+					409,
+				);
+			}
 		}
 		return rootFd;
 	} catch (error) {
@@ -531,7 +568,21 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 	): T {
 		assertPermitFor(permit, action, relPath);
 		validateRelPath(relPath);
-		const project = options.resolveProject(permit.projectId);
+		if (action === "repo.write") {
+			const blocked = options.getDisposableBlocked?.() ?? [];
+			if (blocked.length > 0) {
+				const segments = relPath.split("/");
+				if (segments.some((segment) => blocked.includes(segment))) {
+					throw new AppError(
+						"path_denied",
+						"Writing into a disposable cache directory is denied.",
+						403,
+						{ reason: "disposable_dir" },
+					);
+				}
+			}
+		}
+		const project = options.resolveProject(permit.projectId, permit.sessionId);
 		if (project === null) {
 			throw new AppError("permit_mismatch", "The permit has no matching project.", 403);
 		}
@@ -710,7 +761,7 @@ export function createShellAdapter(options: ShellAdapterOptions = {}): ShellAdap
 					403,
 				);
 			}
-			const project = options.resolveProject?.(permit.projectId) ?? null;
+			const project = options.resolveProject?.(permit.projectId, permit.sessionId) ?? null;
 			if (project === null) {
 				throw new AppError(
 					"permit_mismatch",
@@ -800,3 +851,26 @@ export {
 	type ShellRunner,
 	type ShellRunnerOptions,
 } from "./shell-runner";
+
+export {
+	createWorktreePool,
+	ignoredManifestSensitivePaths,
+	parseIgnoredManifest,
+	readManifestFromJson,
+	resetWorktreePoolCachesForTests,
+	serializeIgnoredManifest,
+	type AcquireInput,
+	type ConfirmDiscardBody,
+	type ConfirmIgnoredBody,
+	type IgnoredManifest,
+	type IgnoredManifestEntry,
+	type LeaseLiveness,
+	type OrphanLease,
+	type ProbeInput,
+	type ReconcileInput,
+	type ReleaseOptions,
+	type ReleaseOutcome,
+	type WorktreeLease,
+	type WorktreePool,
+	type WorktreeSettings,
+} from "./worktree-pool";

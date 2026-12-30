@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { constants as fsConstants, closeSync, fstatSync, openSync } from "node:fs";
+import { constants as fsConstants, closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 import {
 	claimEffectPermit,
 	EffectIndeterminate,
@@ -41,7 +42,11 @@ function rootIdentityOf(stats: { readonly ino: bigint; readonly birthtimeNs: big
 	return stats.birthtimeNs === 0n ? String(stats.ino) : `${stats.ino}:${stats.birthtimeNs}`;
 }
 
-function verifyRoot(root: { readonly rootPath: string; readonly rootIdentity: string }): void {
+function verifyRoot(root: {
+	readonly rootPath: string;
+	readonly rootIdentity: string;
+	readonly gitDir?: string | null;
+}): void {
 	let fd: number;
 	try {
 		fd = openSync(
@@ -63,6 +68,32 @@ function verifyRoot(root: { readonly rootPath: string; readonly rootIdentity: st
 				"The project root is no longer the registered repository.",
 				409,
 			);
+		}
+		if (root.gitDir !== undefined && root.gitDir !== null) {
+			try {
+				const gitPath = `${root.rootPath}/.git`;
+				const info = statSync(gitPath);
+				let pointer: string | null = null;
+				if (info.isDirectory()) {
+					pointer = gitPath;
+				} else if (info.isFile()) {
+					const text = readFileSync(gitPath, "utf8");
+					const match = text.match(/^gitdir:\s*(.+)$/m);
+					const target = match?.[1]?.trim() ?? "";
+					if (target !== "") {
+						pointer = isAbsolute(target) ? resolvePath(target) : resolvePath(root.rootPath, target);
+					}
+				}
+				if (pointer === null || pointer !== root.gitDir) {
+					throw new Error("git pointer changed");
+				}
+			} catch {
+				throw new AppError(
+					"project_root_changed",
+					"The project root is no longer the registered repository.",
+					409,
+				);
+			}
 		}
 	} finally {
 		closeSync(fd);
@@ -294,7 +325,7 @@ export function createShellRunner(options: ShellRunnerOptions): ShellRunner {
 			if (signal?.aborted === true) {
 				throw new AppError("aborted", "The shell command was aborted.", 409);
 			}
-			const project = options.resolveProject(permit.projectId);
+			const project = options.resolveProject(permit.projectId, permit.sessionId);
 			if (project === null) {
 				throw new AppError(
 					"permit_mismatch",

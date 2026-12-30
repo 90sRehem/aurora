@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import {
 	contextFromUsage,
@@ -8,12 +8,16 @@ import {
 	type UsageLike,
 } from "@aurora/domain";
 import {
+	DEFAULT_DISPOSABLE_IGNORED,
+	DEFAULT_DISPOSABLE_POLICY,
 	DEFAULT_SESSION_MODEL,
 	DEFAULT_SESSION_THINKING_LEVEL,
 	AbortRequestSchema as abortRequestSchema,
 	CreateSessionRequestSchema as createSessionSchema,
 	ForkRequestSchema as forkRequestSchema,
 	UpdateSessionRequestSchema as updateSessionSchema,
+	WorktreeReleaseRequestSchema as worktreeReleaseRequestSchema,
+	WorktreeDiscardRequestSchema as worktreeDiscardRequestSchema,
 	SendMessageRequestSchema as sendMessageSchema,
 	EntryPayloadSchemaByKind,
 	RESERVED_ENTRY_KINDS,
@@ -32,6 +36,8 @@ import {
 	type Turn as TurnDto,
 	type TurnErrorReason,
 	type UpdateSessionRequest,
+	type WorktreeDiscardRequest,
+	type WorktreeReleaseRequest,
 } from "@aurora/contracts";
 import type { Authority } from "../../entities/authority";
 import {
@@ -54,6 +60,7 @@ import {
 	appendSessionEntry,
 	bumpSessionRev,
 	bumpSessionRevQuiet,
+	compareAndSetWorktreeState,
 	countActiveSessionRows,
 	countUserEntriesInTurnBefore,
 	findActiveTurn,
@@ -115,7 +122,19 @@ import {
 	workspaceTarget,
 	type EffectContext,
 } from "../../shared/effect-context";
-import { createShellRunner, createWorkspaceFs, type WorkspaceFs } from "../../shared/adapters";
+import {
+	createShellRunner,
+	createWorktreePool,
+	createWorkspaceFs,
+	ignoredManifestSensitivePaths,
+	parseIgnoredManifest,
+	serializeIgnoredManifest,
+	type ReleaseOutcome,
+	type WorktreeLease,
+	type WorktreePool,
+	type WorktreeSettings,
+	type WorkspaceFs,
+} from "../../shared/adapters";
 import { unitOfWork, type Store, type TxScope } from "../../shared/store";
 
 export type PiSessionLogger = (line: string) => void;
@@ -131,6 +150,10 @@ export type PiSessionServiceDeps = {
 	readonly getSilentAfterSeconds?: () => number;
 	readonly shutdownSignal?: AbortSignal;
 	readonly workspaceFs?: WorkspaceFs;
+	readonly worktreePool?: WorktreePool;
+	readonly getWorktreeSettings?: () => WorktreeSettings;
+	readonly profileDir?: string;
+	readonly isStopping?: () => boolean;
 	readonly now?: () => Date;
 	readonly logger?: PiSessionLogger;
 };
@@ -189,6 +212,7 @@ type SessionWriteResult = {
 };
 
 export type PiSessionService = {
+	createSession(input: CreateSessionRequest & { readonly worktree: "isolated" }): Promise<SessionDto>;
 	createSession(input: CreateSessionRequest): SessionDto;
 	listSessions(): readonly SessionDto[];
 	updateSession(id: string, input: UpdateSessionRequest): SessionDto;
@@ -201,6 +225,15 @@ export type PiSessionService = {
 	openSessionEvents(sessionId: string, url: URL, requestSignal?: AbortSignal): Response;
 	abortSession(id: string): Promise<{ readonly aborted: true }>;
 	closeSession(id: string): Promise<SessionDto>;
+	grantWorktreeRelease(id: string, input: WorktreeReleaseRequest): Promise<SessionDto>;
+	grantWorktreeDiscard(
+		id: string,
+		input: WorktreeDiscardRequest,
+	): Promise<{ readonly session: SessionDto; readonly recoveryRef: string }>;
+	probeSessionLease(session: SessionRecord): Promise<"live" | "gone" | "error">;
+	markSessionWorktreeLost(sessionId: string): void;
+	recoverWorktrees(): Promise<void>;
+	reconcileWorktrees(): Promise<void>;
 	forkSession(id: string, input?: ForkRequest): Promise<SessionDto>;
 	reconcileRecovering(executorToUse: ProviderExecutor): Promise<void>;
 	handleExecutorUnavailable(): void;
@@ -709,6 +742,148 @@ function toolContentSha(toolName: string, parsed: ParsedToolArguments): string {
 	return sha256Hex("");
 }
 
+
+function sessionGitPointer(worktreePath: string): string | null {
+	try {
+		const gitPath = `${worktreePath}/.git`;
+		const info = lstatSync(gitPath);
+		if (info.isDirectory()) return gitPath;
+		if (!info.isFile() && !info.isSymbolicLink()) return null;
+		const text = readFileSync(gitPath, "utf8");
+		const match = text.match(/^gitdir:\s*(.+)$/m);
+		const target = match?.[1]?.trim() ?? "";
+		if (target === "") return null;
+		return target.startsWith("/") ? target : `${worktreePath}/${target}`;
+	} catch {
+		return null;
+	}
+}
+
+function verifySessionWorktreeIdentity(session: SessionRecord): void {
+	if (
+		session.worktreePath === null ||
+		session.worktreeRootIdentity === null ||
+		session.worktreeGitDir === null
+	) {
+		throw new AppError(
+			"project_root_changed",
+			"The session worktree is no longer the leased repository.",
+			409,
+		);
+	}
+	let stats: ReturnType<typeof statSync>;
+	try {
+		stats = statSync(session.worktreePath, { bigint: true });
+	} catch {
+		throw new AppError(
+			"project_root_changed",
+			"The session worktree is no longer the leased repository.",
+			409,
+		);
+	}
+	if (!stats.isDirectory()) {
+		throw new AppError(
+			"project_root_changed",
+			"The session worktree is no longer the leased repository.",
+			409,
+		);
+	}
+	const identity =
+		stats.birthtimeNs === 0n
+			? String(stats.ino)
+			: `${stats.ino}:${stats.birthtimeNs}`;
+	if (identity !== session.worktreeRootIdentity) {
+		throw new AppError(
+			"project_root_changed",
+			"The session worktree is no longer the leased repository.",
+			409,
+		);
+	}
+	const pointer = sessionGitPointer(session.worktreePath);
+	if (pointer === null || pointer !== session.worktreeGitDir) {
+		throw new AppError(
+			"project_root_changed",
+			"The session worktree is no longer the leased repository.",
+			409,
+		);
+	}
+}
+
+
+function sessionWorktreeLease(session: SessionRecord): WorktreeLease {
+if (
+	session.worktreeProvider === null ||
+	session.worktreePath === null ||
+	session.worktreeLeaseId === null ||
+	session.worktreeLeaseHolder === null ||
+	session.worktreeRootIdentity === null ||
+	session.worktreeGitDir === null ||
+	session.worktreeCommonDir === null
+) {
+	throw new AppError("worktree_not_preserved", "The session worktree is unavailable.", 409);
+}
+return {
+	provider: session.worktreeProvider,
+	projectId: session.projectId ?? "",
+	sessionId: session.id,
+	path: session.worktreePath,
+	label: session.worktreeLabel ?? "",
+	leaseId: session.worktreeLeaseId,
+	leaseHolder: session.worktreeLeaseHolder,
+	rootIdentity: session.worktreeRootIdentity,
+	gitDir: session.worktreeGitDir,
+	commonDir: session.worktreeCommonDir,
+	baseSha: session.worktreeBaseSha ?? "",
+	ignoredManifest: parseIgnoredManifest(session.worktreeIgnoredManifest),
+};
+}
+
+function throwWorktreeOutcome(outcome: ReleaseOutcome): void {
+	if (outcome.kind === "confirm_required") {
+		throw new AppError("confirm_required", "Confirmation is required.", 409, {
+			...(outcome.body as unknown as Record<string, unknown>),
+			body: outcome.body,
+		});
+	}
+	if (outcome.kind === "state_changed") {
+		throw new AppError("state_changed", "The worktree changed during confirmation.", 409, {
+			...(outcome.body as unknown as Record<string, unknown>),
+			body: outcome.body,
+		});
+	}
+	if (outcome.kind === "nested_repository") {
+		throw new AppError("nested_repository", "A nested repository blocks this operation.", 409, {
+			paths: outcome.paths,
+			nestedRepositories: outcome.paths,
+		});
+	}
+	if (outcome.kind === "too_many_ignored") {
+		throw new AppError("too_many_ignored", "Too many ignored entries to confirm.", 409, {
+			count: outcome.count,
+		});
+	}
+	if (outcome.kind === "worktree_in_use") {
+		throw new AppError("worktree_in_use", "The worktree is in use.", 409);
+	}
+	if (outcome.kind === "confirm_mismatch") {
+		throw new AppError("confirm_mismatch", "The confirmed path does not match.", 400);
+	}
+	if (outcome.kind === "discard_failed") {
+		throw new AppError("worktree_discard_failed", "The worktree discard failed.", 502, {
+			reason: outcome.reason,
+		});
+	}
+	if (outcome.kind === "preserved") {
+		throw new AppError("worktree_not_preserved", "The worktree was not released.", 409, {
+			reason: outcome.reason,
+		});
+	}
+	if (outcome.kind === "ready") {
+		throw new AppError("invalid_request", "The worktree request is incomplete.", 400);
+	}
+}
+
+
 export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionService {
 	const { store, authority, projectRepository, executor, redaction } = deps;
 	const now = deps.now ?? (() => new Date());
@@ -729,14 +904,48 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		{ readonly sessionId: string; readonly turnId: string; readonly content: string; readonly requestId: string }
 	>();
 	let fenced = false;
-	const resolveProjectRoot = (projectId: string | null) => {
+	const profileDir = deps.profileDir ?? process.env.AURORA_DATA_DIR ?? "/tmp/aurora";
+	const profileTag = sha256Hex(profileDir).slice(0, 12);
+	const worktreeSettings = (): WorktreeSettings =>
+		deps.getWorktreeSettings?.() ?? {
+			disposableIgnored: [...DEFAULT_DISPOSABLE_IGNORED],
+			disposablePolicy: DEFAULT_DISPOSABLE_POLICY,
+		};
+	const worktreePool = deps.worktreePool ?? createWorktreePool();
+	const leaseProbeCache = new Map<string, { readonly at: number; readonly leaseId: string }>();
+	const sessionShellWork = new Map<string, Set<Promise<unknown>>>();
+	const resolveProjectRoot = (projectId: string | null, sessionId?: string | null) => {
 		if (projectId === null) {
 			return null;
 		}
 		const project = unitOfWork(store, (tx) => projectRepository.findById(tx, projectId));
-		return project === null
-			? null
-			: { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
+		if (project === null) return null;
+		if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+			if (session !== null && session.projectId === projectId && session.worktreeProvider !== null) {
+				if (
+					session.status !== "open" ||
+					session.worktreeState !== "leased" ||
+					session.worktreePath === null ||
+					session.worktreeRootIdentity === null ||
+					session.worktreeGitDir === null
+				) {
+					return null;
+				}
+				return {
+					rootPath: session.worktreePath,
+					rootIdentity: session.worktreeRootIdentity,
+					gitDir: session.worktreeGitDir,
+					commonDir: session.worktreeCommonDir,
+					worktree: {
+						provider: session.worktreeProvider,
+						leaseId: session.worktreeLeaseId ?? "",
+						leaseHolder: session.worktreeLeaseHolder ?? "",
+					},
+				};
+			}
+		}
+		return { rootPath: project.rootPath, rootIdentity: project.rootIdentity };
 	};
 	function logLine(line: string): void {
 		logger(sanitizeMessage(redaction.redact(line)));
@@ -746,6 +955,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		deps.workspaceFs ??
 		createWorkspaceFs({
 			resolveProject: resolveProjectRoot,
+			getDisposableBlocked: () => {
+				const settings = worktreeSettings();
+				return settings.disposablePolicy === "keep" ? settings.disposableIgnored : [];
+			},
 			logger: (line) => logLine(line),
 		});
 	const shellRunner = createShellRunner({
@@ -1015,6 +1228,499 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		} finally {
 			clearTimeout(timer);
 			deps.shutdownSignal?.removeEventListener("abort", onShutdown);
+		}
+	}
+
+	async function probeSessionLease(session: SessionRecord): Promise<"live" | "gone" | "error"> {
+		if (session.worktreeProvider === null) return "live";
+		if (session.projectId === null || session.worktreePath === null) return "error";
+		const project = unitOfWork(store, (tx) => projectRepository.findById(tx, session.projectId ?? ""));
+		if (project === null) return "error";
+		const leaseId = session.worktreeLeaseId ?? "";
+		const cached = leaseProbeCache.get(session.id);
+		const nowMs = now().getTime();
+		if (
+			cached !== undefined &&
+			cached.leaseId === leaseId &&
+			nowMs - cached.at < 2000
+		) {
+			return "live";
+		}
+		try {
+			const liveness = await worktreePool.probe({
+				provider: session.worktreeProvider,
+				projectRoot: project.rootPath,
+				path: session.worktreePath,
+				leaseId,
+				leaseHolder: session.worktreeLeaseHolder ?? "",
+				env: process.env,
+			});
+			if (liveness === "live") {
+				leaseProbeCache.set(session.id, { at: nowMs, leaseId });
+			} else {
+				leaseProbeCache.delete(session.id);
+			}
+			return liveness;
+		} catch {
+			return "error";
+		}
+	}
+
+	async function preflightSessionRoot(session: SessionRecord): Promise<void> {
+		if (session.worktreeProvider === null) return;
+		if (
+			session.status !== "open" ||
+			session.worktreeState !== "leased" ||
+			session.worktreePath === null
+		) {
+			throw new AppError(
+				"worktree_unavailable",
+				"The session worktree is not available.",
+				409,
+			);
+		}
+		const liveness = await probeSessionLease(session);
+		if (liveness === "gone") {
+			markSessionWorktreeLost(session.id);
+			throw new AppError(
+				"worktree_lost",
+				"The worktree lease is gone.",
+				409,
+			);
+		}
+		if (liveness === "error") {
+			throw new AppError("root_unavailable", "The session root is unavailable.", 409);
+		}
+		verifySessionWorktreeIdentity(session);
+	}
+
+	function appendWorktreeNotice(
+		sessionId: string,
+		code: string,
+		text: string,
+		turnId: string | null = null,
+	): void {
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		const entry = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) =>
+				appendSessionEntry(ctx, tx, {
+					sessionId,
+					turnId,
+					role: "system",
+					kind: "notice",
+					partial: false,
+					payloadJson: JSON.stringify({
+						code: redaction.redact(code),
+						text: redaction.redact(text),
+					}),
+					createdAt,
+					minRev: runtime.transientRev,
+				}).entry,
+			undefined,
+		);
+		touchRuntimeRev(sessionId, entry.rev);
+		publishEntry(sessionId, entry);
+	}
+
+	function markSessionWorktreeLost(sessionId: string): void {
+		leaseProbeCache.delete(sessionId);
+		const existing = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+		if (
+			existing === null ||
+			existing.worktreeProvider === null ||
+			existing.worktreeState === "lost"
+		) {
+			return;
+		}
+		const createdAt = isoNow(now);
+		const runtime = runtimeFor(sessionId);
+		let activeTurnId: string | null = null;
+		const outcome = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(
+				ctx,
+				tx,
+			): {
+				readonly entries: readonly SessionEntryRecord[];
+				readonly turns: readonly SessionTurnRecord[];
+				readonly activeTurnId: string | null;
+			} | null => {
+				const current = findSessionById(tx, sessionId);
+				if (current === null || current.worktreeState === "lost") return null;
+				const entries: SessionEntryRecord[] = [];
+				const turns: SessionTurnRecord[] = [];
+				let minRev = runtime.transientRev;
+				const active = findActiveTurn(tx, sessionId);
+				if (active !== null) {
+					const notice = appendSessionEntry(ctx, tx, {
+						sessionId,
+						turnId: active.id,
+						role: "system",
+						kind: "notice",
+						partial: false,
+						payloadJson: JSON.stringify({
+							code: "worktree_lost",
+							text: "A worktree desta sessão foi devolvida ou reutilizada fora do Aurora; nada foi escrito.",
+						}),
+						createdAt,
+						minRev,
+					});
+					entries.push(notice.entry);
+					minRev = Math.max(minRev, notice.sessionRev);
+					const turnRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+					minRev = Math.max(minRev, turnRev);
+					updateTurn(ctx, tx, active.id, {
+						status: "interrupted",
+						errorReason: "worktree_lost",
+						finishedAt: createdAt,
+						rev: turnRev,
+					});
+					expireApprovalsForTurn(tx, active.id, "turn_ended");
+					const updated = findTurnById(tx, active.id);
+					if (updated !== null) turns.push(updated);
+					activeTurnId = active.id;
+				}
+				for (const queued of listQueuedTurns(tx, sessionId)) {
+					const notice = appendSessionEntry(ctx, tx, {
+						sessionId,
+						turnId: queued.id,
+						role: "system",
+						kind: "notice",
+						partial: false,
+						payloadJson: JSON.stringify({
+							code: "worktree_lost",
+							text: "This message was not sent because the worktree lease is gone.",
+						}),
+						createdAt,
+						minRev,
+					});
+					entries.push(notice.entry);
+					minRev = Math.max(minRev, notice.sessionRev);
+					const queuedRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+					minRev = Math.max(minRev, queuedRev);
+					updateTurn(ctx, tx, queued.id, {
+						status: "interrupted",
+						errorReason: "worktree_lost",
+						finishedAt: createdAt,
+						rev: queuedRev,
+					});
+					const updatedQueued = findTurnById(tx, queued.id);
+					if (updatedQueued !== null) turns.push(updatedQueued);
+				}
+				const changed = compareAndSetWorktreeState(ctx, tx, sessionId, {
+					fromStates: ["leased", "releasing", "discarding", "preserved"],
+					toState: "lost",
+					reason: null,
+				});
+				if (changed === 0) {
+					updateSession(ctx, tx, sessionId, { worktreeState: "lost", worktreeReason: null });
+				}
+				const finalRev = bumpSessionRev(ctx, tx, sessionId, createdAt, minRev);
+				void finalRev;
+				return { entries, turns, activeTurnId };
+			},
+			undefined,
+		);
+		if (outcome === null) return;
+		for (const entry of outcome.entries) publishEntry(sessionId, entry);
+		for (const turn of outcome.turns) {
+			publishTurn(sessionId, turn);
+			clearTurnRuntime(sessionId, turn.id);
+			runtime.acceptedStatus.delete(turn.id);
+		}
+		if (activeTurnId !== null && existing.executorRef !== null) {
+			void executor.abort(existing.executorRef).catch(() => {
+				// The executor may already be gone.
+			});
+		}
+		broadcastSession(sessionId);
+	}
+
+	function sharedOpenCwd(sessionId: string, worktreePath: string): boolean {
+		return unitOfWork(store, (tx) =>
+			listSessionRecords(tx).some(
+				(session) =>
+					session.id !== sessionId &&
+					session.status === "open" &&
+					(session.cwd === worktreePath || session.cwd.startsWith(`${worktreePath}/`)),
+			),
+		);
+	}
+
+	async function waitForSessionShells(sessionId: string, timeoutMs = 5000): Promise<void> {
+		const pending = sessionShellWork.get(sessionId);
+		if (pending === undefined || pending.size === 0) return;
+		await Promise.race([
+			Promise.allSettled(pending),
+			new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, timeoutMs);
+				timer.unref?.();
+			}),
+		]);
+	}
+
+	async function applyReleaseOutcome(
+		sessionId: string,
+		outcome: ReleaseOutcome,
+	): Promise<void> {
+		if (outcome.kind !== "released" && outcome.kind !== "preserved") return;
+		const state = outcome.kind === "released" ? "released" : "preserved";
+		const reason =
+			outcome.kind === "released"
+				? outcome.reason === "released"
+					? null
+					: outcome.reason
+				: outcome.reason;
+			const createdAt = isoNow(now);
+			authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				updateSession(ctx, tx, sessionId, {
+					worktreeState: state,
+					worktreeReason: reason,
+				});
+				bumpSessionRev(ctx, tx, sessionId, createdAt, runtimeFor(sessionId).transientRev);
+			},
+			undefined,
+		);
+		leaseProbeCache.delete(sessionId);
+		const removed =
+			outcome.kind === "released" || outcome.kind === "preserved"
+				? (outcome.removedIgnored ?? [])
+				: [];
+		if (removed.length > 0) {
+			logLine(`worktree_ignored_removed_by_driver: ${removed.join(", ")}`);
+			appendWorktreeNotice(
+				sessionId,
+				"worktree_ignored_removed_by_driver",
+				`The driver removed ignored files: ${removed.join(", ")}`,
+			);
+		}
+		broadcastSession(sessionId);
+	}
+
+	async function releaseWorktreeExternal(
+		session: SessionRecord,
+		projectRoot: string,
+		options: {
+			readonly origin: "operator" | "system";
+			readonly discardIgnored?: boolean;
+			readonly confirmDigest?: string;
+		},
+	): Promise<ReleaseOutcome> {
+		const lease = sessionWorktreeLease(session);
+		const sharedCwd = sharedOpenCwd(session.id, lease.path);
+		return await authority.runExternal(
+			"worktree.release",
+			{
+				origin: options.origin,
+				projectId: session.projectId,
+				sessionId: session.id,
+			},
+			async (permit) =>
+				await worktreePool.release(permit, {
+					projectId: session.projectId ?? "",
+					sessionId: session.id,
+					projectRoot,
+					profileDir,
+					lease,
+					settings: worktreeSettings(),
+					sharedCwd,
+					discardIgnored: options.discardIgnored,
+					confirmDigest: options.confirmDigest,
+					env: process.env,
+					now: () => now().getTime(),
+				}),
+		);
+	}
+
+	function redactAcquireError(error: unknown): AppError {
+		if (error instanceof AppError && error.code === "worktree_acquire_failed") {
+			const diagnostic = typeof error.details.diagnostic === "string"
+				? redaction.redact(error.details.diagnostic).slice(-2048)
+				: "";
+			return new AppError(error.code, error.message, error.httpStatus, {
+				detail: typeof error.details.detail === "string" ? error.details.detail : "driver_failed",
+				diagnostic,
+			});
+		}
+		return error instanceof AppError
+			? error
+			: new AppError("worktree_acquire_failed", "The worktree could not be acquired.", 502, {
+					detail: "driver_failed",
+					diagnostic: redaction.redact(error instanceof Error ? error.message : String(error)),
+				});
+	}
+
+	async function acquireLeaseForSession(
+		project: { readonly id: string; readonly rootPath: string; readonly defaultBranch: string },
+		sessionId: string,
+	): Promise<WorktreeLease> {
+		try {
+			return await authority.runExternal(
+				"worktree.acquire",
+				{ origin: "operator", projectId: project.id, sessionId },
+				async (permit) =>
+					await worktreePool.acquire(permit, {
+						projectId: project.id,
+						sessionId,
+						projectRoot: project.rootPath,
+						defaultBranch: project.defaultBranch,
+						profileDir,
+						profileTag,
+						settings: worktreeSettings(),
+						env: process.env,
+					}),
+			);
+		} catch (error) {
+			throw redactAcquireError(error);
+		}
+	}
+
+	async function releaseLeaseAfterInsertFailure(
+		lease: WorktreeLease,
+		projectId: string,
+		sessionId: string,
+	): Promise<void> {
+		try {
+			const outcome = await authority.runExternal(
+				"worktree.release",
+				{ origin: "operator", projectId, sessionId },
+				async (permit) =>
+					await worktreePool.release(permit, {
+						projectId,
+						sessionId,
+						projectRoot: (() => {
+							const project = unitOfWork(store, (tx) => projectRepository.findById(tx, projectId));
+							return project?.rootPath ?? "";
+						})(),
+						profileDir,
+						lease,
+						settings: worktreeSettings(),
+						sharedCwd: false,
+						env: process.env,
+						now: () => now().getTime(),
+					}),
+			);
+			if (outcome.kind !== "released") {
+				logLine(`worktree_orphan_preserved: ${lease.path}`);
+			}
+		} catch (error) {
+			logLine(`worktree_orphan_preserved: ${lease.path}`);
+			logLine(
+				`worktree_orphan_release_failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	function resolveConflictingWorktrees(
+		ctx: EffectContext,
+		tx: TxScope,
+		lease: WorktreeLease,
+		createdAt: string,
+	): { readonly lostSessionIds: readonly string[]; readonly releasedSessionIds: readonly string[] } {
+		const liveStates = new Set(["leased", "releasing", "discarding", "preserved"]);
+		const lostSessionIds: string[] = [];
+		const releasedSessionIds: string[] = [];
+		for (const other of listSessionRecords(tx)) {
+			if (
+				other.status === "open" &&
+				other.worktreeState === "leased" &&
+				other.worktreeLeaseId === lease.leaseId &&
+				other.id !== lease.sessionId
+			) {
+				// Same lease id on another open session is not expected from the driver;
+				// the unique live-lease index will reject the insert.
+				continue;
+			}
+			if (
+				!liveStates.has(other.worktreeState ?? "") ||
+				(other.worktreePath !== lease.path && other.worktreeLeaseId !== lease.leaseId)
+			) {
+				continue;
+			}
+			if (other.status === "open") {
+				updateSession(ctx, tx, other.id, {
+					worktreeState: "lost",
+					worktreeReason: null,
+				});
+				const active = findActiveTurn(tx, other.id);
+				if (active !== null) {
+					const rev = bumpSessionRev(ctx, tx, other.id, createdAt, 0);
+					updateTurn(ctx, tx, active.id, {
+						status: "interrupted",
+						errorReason: "worktree_lost",
+						finishedAt: createdAt,
+						rev,
+					});
+					expireApprovalsForTurn(tx, active.id, "turn_ended");
+				}
+				lostSessionIds.push(other.id);
+			} else {
+				updateSession(ctx, tx, other.id, {
+					worktreeState: "released",
+					worktreeReason: "external_return",
+				});
+				bumpSessionRev(ctx, tx, other.id, createdAt, 0);
+				releasedSessionIds.push(other.id);
+			}
+		}
+		return { lostSessionIds, releasedSessionIds };
+	}
+
+	async function releaseWorktreeInBackground(
+		sessionId: string,
+		options: { readonly discardIgnored?: boolean; readonly confirmDigest?: string } = {},
+	): Promise<void> {
+		try {
+			const outcome = await withSessionLock(sessionId, async () => {
+				const session = unitOfWork(store, (tx) => findSessionById(tx, sessionId));
+				if (session === null || session.worktreeProvider === null) return null;
+				if (session.projectId === null) return null;
+				const project = unitOfWork(store, (tx) =>
+					projectRepository.findById(tx, session.projectId ?? ""),
+				);
+				if (project === null) {
+					await applyReleaseOutcome(sessionId, {
+						kind: "preserved",
+						reason: "project_missing",
+					});
+					return null;
+				}
+				return await releaseWorktreeExternal(session, project.rootPath, {
+					origin: "system",
+					discardIgnored: options.discardIgnored,
+					confirmDigest: options.confirmDigest,
+				});
+			});
+			if (outcome !== null) {
+				if (outcome.kind === "released" || outcome.kind === "preserved") {
+					await applyReleaseOutcome(sessionId, outcome);
+				} else if (
+					outcome.kind === "state_changed" ||
+					outcome.kind === "nested_repository" ||
+					outcome.kind === "confirm_required"
+				) {
+					await applyReleaseOutcome(sessionId, { kind: "preserved", reason: "state_changed" });
+				}
+			}
+		} catch (error) {
+			logLine(
+				`worktree_release_failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			try {
+				await applyReleaseOutcome(sessionId, {
+					kind: "preserved",
+					reason: "driver_failed",
+				});
+			} catch {
+				// Best-effort state update.
+			}
 		}
 	}
 
@@ -1972,11 +2678,38 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		};
 	}
 
-	function createSession(input: CreateSessionRequest): SessionDto {
+	function createSession(
+		input: CreateSessionRequest,
+	): SessionDto | Promise<SessionDto> {
 		if (input.modelRef !== undefined && !SESSION_MODEL_REF_PATTERN.test(input.modelRef)) {
 			throw new AppError("invalid_request", "The request body is invalid.", 400, {
 				issues: [{ path: "modelRef", message: "modelRef is malformed." }],
 			});
+		}
+		if (input.worktree === "isolated") {
+			if (input.projectId === undefined) {
+				throw new AppError(
+					"worktree_requires_project",
+					"An isolated session requires a project.",
+					422,
+				);
+			}
+			if (input.cwd !== undefined) {
+				throw new AppError("invalid_request", "An isolated session refuses cwd.", 400);
+			}
+			if (shutdownRequested() || deps.isStopping?.() === true) {
+				throw new AppError("daemon_stopping", "The daemon is stopping.", 503);
+			}
+			const project = unitOfWork(store, (tx) =>
+				projectRepository.findById(tx, input.projectId ?? ""),
+			);
+			if (project === null) {
+				throw new AppError("project_not_found", "The project was not found.", 404);
+			}
+			if (project.status !== "active") {
+				throw new AppError("project_not_active", "The project is not active.", 409);
+			}
+			return createIsolatedSession(input, project);
 		}
 		let projectId: string | null = null;
 		let cwd: string;
@@ -2059,6 +2792,94 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		);
 		broadcastSession(record.id);
 		const dto = sessionDtoById(record.id);
+		if (dto === null) {
+			throw sessionNotFound();
+		}
+		return dto;
+	}
+
+	async function createIsolatedSession(
+		input: CreateSessionRequest,
+		project: { readonly id: string; readonly rootPath: string; readonly defaultBranch: string },
+	): Promise<SessionDto> {
+		const sessionId = newPrefixedId("ses");
+		const createdAt = isoNow(now);
+		const lease = await acquireLeaseForSession(project, sessionId);
+		const record: SessionRecord = {
+			id: sessionId,
+			projectId: project.id,
+			cwd: lease.path,
+			title: input.title === undefined ? "" : redaction.redact(input.title),
+			modelRef: input.modelRef ?? DEFAULT_SESSION_MODEL,
+			thinkingLevel: input.thinkingLevel ?? DEFAULT_SESSION_THINKING_LEVEL,
+			permissionMode: "ask",
+			status: "open",
+			executorRef: null,
+			executorState: "ready",
+			forkedFromSessionId: null,
+			forkedAtSeq: null,
+			rev: 0,
+			lastActiveAt: createdAt,
+			createdAt,
+			closedAt: null,
+			worktreeProvider: lease.provider,
+			worktreePath: lease.path,
+			worktreeLabel: lease.label,
+			worktreeLeaseId: lease.leaseId,
+			worktreeLeaseHolder: lease.leaseHolder,
+			worktreeRootIdentity: lease.rootIdentity,
+			worktreeGitDir: lease.gitDir,
+			worktreeCommonDir: lease.commonDir,
+			worktreeBaseSha: lease.baseSha,
+			worktreeIgnoredManifest: serializeIgnoredManifest(lease.ignoredManifest),
+			worktreeState: "leased",
+			worktreeReason: null,
+			handoffTurnId: null,
+			handoffRequestId: null,
+			handoffRequestedAt: null,
+			settledAt: null,
+		};
+		let conflicts: { lostSessionIds: readonly string[]; releasedSessionIds: readonly string[] } = {
+			lostSessionIds: [],
+			releasedSessionIds: [],
+		};
+		try {
+			conflicts = authority.run(
+				"session.create",
+				{ origin: "operator", projectId: project.id, sessionId: record.id },
+				(ctx, tx) => {
+					const resolved = resolveConflictingWorktrees(ctx, tx, lease, createdAt);
+					insertSession(ctx, tx, record);
+					return resolved;
+				},
+				undefined,
+			);
+		} catch (error) {
+			await releaseLeaseAfterInsertFailure(lease, project.id, sessionId);
+			throw error;
+		}
+		for (const id of conflicts.lostSessionIds) {
+			const lost = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (lost !== null && lost.executorRef !== null) {
+				void executor.abort(lost.executorRef).catch(() => {
+					// The executor may already be gone.
+				});
+			}
+			broadcastSession(id);
+		}
+		for (const id of conflicts.releasedSessionIds) {
+			broadcastSession(id);
+		}
+		const sensitiveInherited = ignoredManifestSensitivePaths(lease.ignoredManifest);
+		if (sensitiveInherited.length > 0) {
+			appendWorktreeNotice(
+				sessionId,
+				"inherited_ignored_files",
+				`Inherited ignored files: ${sensitiveInherited.join(", ")}`,
+			);
+		}
+		broadcastSession(sessionId);
+		const dto = sessionDtoById(sessionId);
 		if (dto === null) {
 			throw sessionNotFound();
 		}
@@ -3492,13 +4313,54 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 							turns.push(updatedQueued);
 						}
 					}
+					if (existing.handoffTurnId !== null) {
+						const handoffNotice = appendProjectedPartsInTx(
+							ctx,
+							tx,
+							id,
+							existing.handoffTurnId,
+							`close-handoff:${existing.handoffTurnId}`,
+							[
+								{
+									role: "system",
+									kind: "notice",
+									partial: false,
+									payloadJson: JSON.stringify({
+										code: "handoff_failed",
+										reason: "closed",
+										text: "Handoff cancelado: a sessão foi fechada.",
+									}),
+								},
+							],
+							0,
+							createdAt,
+							minRev,
+						);
+						entries.push(...handoffNotice);
+						minRev = Math.max(
+							minRev,
+							handoffNotice[handoffNotice.length - 1]?.rev ?? minRev,
+						);
+					}
 					expireApprovalsForSession(tx, id, "session_closed");
 					authority.endSessionIn(tx, id);
 					const finalRev = bumpSessionRev(ctx, tx, id, createdAt, minRev);
 					minRev = Math.max(minRev, finalRev);
+					const startsRelease =
+						existing.worktreeProvider !== null && existing.worktreeState === "leased";
 					updateSession(ctx, tx, id, {
 						status: "closed",
 						closedAt: createdAt,
+						...(existing.handoffTurnId === null
+							? {}
+							: {
+								handoffTurnId: null,
+								handoffRequestId: null,
+								handoffRequestedAt: null,
+							}),
+						...(startsRelease
+							? { worktreeState: "releasing" as const, worktreeReason: null }
+							: {}),
 					});
 					return {
 						turn: null,
@@ -3531,10 +4393,18 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 					);
 				});
 			}
+			const shouldRelease =
+				existing.worktreeProvider !== null && existing.worktreeState === "leased";
+			if (shouldRelease) {
+				await waitForSessionShells(id);
+			}
 			broadcastSession(id);
 			const dto = sessionDtoById(id);
 			if (dto === null) {
 				throw sessionNotFound();
+			}
+			if (shouldRelease) {
+				void releaseWorktreeInBackground(id);
 			}
 			return dto;
 		});
@@ -3588,6 +4458,29 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			}
 			const createdAt = isoNow(now);
 			const childId = newPrefixedId("ses");
+			let childLease: WorktreeLease | null = null;
+			if (parent.worktreeProvider !== null) {
+				if (parent.projectId === null) {
+					throw new AppError(
+						"worktree_acquire_failed",
+						"The isolated session has no project.",
+						502,
+						{ detail: "driver_failed", diagnostic: "missing_project" },
+					);
+				}
+				const project = unitOfWork(store, (tx) =>
+					projectRepository.findById(tx, parent.projectId ?? ""),
+				);
+				if (project === null) {
+					throw new AppError(
+						"worktree_acquire_failed",
+						"The project was not found.",
+						502,
+						{ detail: "driver_failed", diagnostic: "project_not_found" },
+					);
+				}
+				childLease = await acquireLeaseForSession(project, childId);
+			}
 			const parentEntries = snapshot.entries.filter((entry) => entry.seq <= atSeq);
 			const copiedTurnIds = [
 				...new Set(
@@ -3596,14 +4489,16 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						.filter((turnId): turnId is string => turnId !== null),
 				),
 			];
-			const child = authority.run(
+			let child: SessionRecord;
+			try {
+				child = authority.run(
 				"session.fork",
 				{ origin: "operator", projectId: parent.projectId, sessionId: childId },
 				(ctx, tx): SessionRecord => {
 					const record: SessionRecord = {
 						id: childId,
 						projectId: parent.projectId,
-						cwd: parent.cwd,
+						cwd: childLease === null ? parent.cwd : childLease.path,
 						title: `${parent.title} (fork)`,
 						modelRef: parent.modelRef,
 						thinkingLevel: parent.thinkingLevel,
@@ -3617,17 +4512,20 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						lastActiveAt: createdAt,
 						createdAt,
 						closedAt: null,
-						worktreeProvider: null,
-						worktreePath: null,
-						worktreeLabel: null,
-						worktreeLeaseId: null,
-						worktreeLeaseHolder: null,
-						worktreeRootIdentity: null,
-						worktreeGitDir: null,
-						worktreeCommonDir: null,
-						worktreeBaseSha: null,
-						worktreeIgnoredManifest: null,
-						worktreeState: null,
+						worktreeProvider: childLease?.provider ?? null,
+						worktreePath: childLease?.path ?? null,
+						worktreeLabel: childLease?.label ?? null,
+						worktreeLeaseId: childLease?.leaseId ?? null,
+						worktreeLeaseHolder: childLease?.leaseHolder ?? null,
+						worktreeRootIdentity: childLease?.rootIdentity ?? null,
+						worktreeGitDir: childLease?.gitDir ?? null,
+						worktreeCommonDir: childLease?.commonDir ?? null,
+						worktreeBaseSha: childLease?.baseSha ?? null,
+						worktreeIgnoredManifest:
+							childLease === null
+								? null
+								: serializeIgnoredManifest(childLease.ignoredManifest),
+						worktreeState: childLease === null ? null : "leased",
 						worktreeReason: null,
 						handoffTurnId: null,
 						handoffRequestId: null,
@@ -3679,6 +4577,16 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				},
 				undefined,
 			);
+			} catch (error) {
+				if (childLease !== null) {
+					await releaseLeaseAfterInsertFailure(
+						childLease,
+						parent.projectId ?? "",
+						childId,
+					);
+				}
+				throw error;
+			}
 			const lastEntryWithRef = parentEntries
 				.toReversed()
 				.find((entry) => entry.executorRef !== null && /^\d+:\d+$/.test(entry.executorRef));
@@ -3723,6 +4631,21 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			);
 			if (executorRef !== null) {
 				ensureSessionDefaultGrant(childId);
+			}
+			if (childLease !== null) {
+				appendWorktreeNotice(
+					childId,
+					"fork_fresh_worktree",
+					"A sessão derivada roda em uma worktree nova e limpa; alterações não commitadas da original não foram copiadas.",
+				);
+				const sensitiveInherited = ignoredManifestSensitivePaths(childLease.ignoredManifest);
+				if (sensitiveInherited.length > 0) {
+					appendWorktreeNotice(
+						childId,
+						"inherited_ignored_files",
+						`Inherited ignored files: ${sensitiveInherited.join(", ")}`,
+					);
+				}
 			}
 			void finalChild;
 			broadcastSession(childId);
@@ -4168,6 +5091,12 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 			return { error: "project_required" };
 		}
 		try {
+			await preflightSessionRoot(session);
+		} catch (error) {
+			if (error instanceof AppError) return { error: error.code };
+			return { error: "workspace_fs_error" };
+		}
+		try {
 			return await authority.runExternal(
 				"repo.read",
 				{
@@ -4503,6 +5432,14 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		if (parsed === null) {
 			return { output: "invalid_arguments", isError: true };
 		}
+		try {
+			await preflightSessionRoot(session);
+		} catch (error) {
+			if (error instanceof AppError) {
+				return { output: error.code, isError: true };
+			}
+			throw error;
+		}
 		if (
 			request.toolName === "write" &&
 			(parsed.content ?? "").includes("[redacted:aurora]")
@@ -4641,20 +5578,24 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 				if (shutdownRequested()) {
 					controller.abort();
 				}
+				const shellWork = authority.runExternal(
+					"shell.exec",
+					{
+						origin: "session",
+						projectId: project.id,
+						sessionId: session.id,
+						turnId: turn.id,
+						generation: executor.generation(),
+						argv,
+						approvalId: request.approvalId,
+					},
+					async (permit) => runShell(permit, argv, controller.signal),
+				);
+				const workSet = sessionShellWork.get(session.id) ?? new Set<Promise<unknown>>();
+				workSet.add(shellWork);
+				sessionShellWork.set(session.id, workSet);
 				try {
-					const runResult = await authority.runExternal(
-						"shell.exec",
-						{
-							origin: "session",
-							projectId: project.id,
-							sessionId: session.id,
-							turnId: turn.id,
-							generation: executor.generation(),
-							argv,
-							approvalId: request.approvalId,
-						},
-						async (permit) => runShell(permit, argv, controller.signal),
-					);
+					const runResult = await shellWork;
 					const combined = `exitCode: ${runResult.exitCode}\n${runResult.stdout}${runResult.stderr}`;
 					recordTool(turn.id, {
 						callId: request.callId,
@@ -4667,6 +5608,10 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 						isError: runResult.exitCode !== 0,
 					};
 				} finally {
+					workSet.delete(shellWork);
+					if (workSet.size === 0 && sessionShellWork.get(session.id) === workSet) {
+						sessionShellWork.delete(session.id);
+					}
 					controllers.delete(controller);
 					if (controllers.size === 0 && sessionToolControllers.get(session.id) === controllers) {
 						sessionToolControllers.delete(session.id);
@@ -4808,6 +5753,429 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 		silentTimer.unref?.();
 	}
 
+	function setSessionWorktreeState(
+		sessionId: string,
+		state: SessionRecord["worktreeState"],
+		reason: string | null,
+	): void {
+		const createdAt = isoNow(now);
+		authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				updateSession(ctx, tx, sessionId, {
+					worktreeState: state,
+					worktreeReason: reason,
+				});
+				bumpSessionRev(ctx, tx, sessionId, createdAt, runtimeFor(sessionId).transientRev);
+			},
+			undefined,
+		);
+		leaseProbeCache.delete(sessionId);
+		broadcastSession(sessionId);
+	}
+
+	function compareAndSetSessionWorktree(
+		sessionId: string,
+		fromStates: readonly ("leased" | "releasing" | "discarding" | "preserved")[],
+		toState: "leased" | "releasing" | "discarding" | "preserved",
+		reason: string | null,
+	): boolean {
+		const createdAt = isoNow(now);
+		const changed = authority.run(
+			"session.record",
+			{ origin: "system", sessionId },
+			(ctx, tx) => {
+				const changes = compareAndSetWorktreeState(ctx, tx, sessionId, {
+					fromStates,
+					toState,
+					reason,
+					requireClosed: true,
+				});
+				if (changes === 1) {
+					bumpSessionRev(ctx, tx, sessionId, createdAt, runtimeFor(sessionId).transientRev);
+				}
+				return changes === 1;
+			},
+			undefined,
+		);
+		if (changed) broadcastSession(sessionId);
+		return changed;
+	}
+
+	async function grantWorktreeRelease(
+		id: string,
+		input: WorktreeReleaseRequest,
+	): Promise<SessionDto> {
+		return withSessionLock(id, async () => {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (session === null) throw sessionNotFound();
+			if (session.status === "open") {
+				throw new AppError("session_open", "The session is open.", 409);
+			}
+			if (
+				session.worktreeProvider === null ||
+				session.worktreeState !== "preserved" ||
+				session.projectId === null
+			) {
+				throw new AppError(
+					"worktree_not_preserved",
+					"The session has no preserved worktree.",
+					409,
+				);
+			}
+			const project = unitOfWork(store, (tx) =>
+				projectRepository.findById(tx, session.projectId ?? ""),
+			);
+			if (project === null) {
+				throw new AppError("worktree_not_preserved", "The project was not found.", 409);
+			}
+			const lease = sessionWorktreeLease(session);
+			const sharedCwd = sharedOpenCwd(session.id, lease.path);
+			const baseOptions = {
+				projectId: project.id,
+				sessionId: session.id,
+				projectRoot: project.rootPath,
+				profileDir,
+				lease,
+				settings: worktreeSettings(),
+				sharedCwd,
+				discardIgnored: input.discardIgnored,
+				confirmDigest: input.confirmDigest,
+				env: process.env,
+				now: () => now().getTime(),
+			};
+			if (input.discardIgnored === true) {
+				if (input.confirmDigest === undefined) {
+					const inspected = await worktreePool.inspectRelease(baseOptions);
+					if (inspected.kind === "released") {
+						if (inspected.reason === "external_return") {
+							setSessionWorktreeState(id, "released", "external_return");
+							const dto = sessionDtoById(id);
+							if (dto !== null) return dto;
+						}
+					}
+					throwWorktreeOutcome(inspected);
+				}
+				const previousReason = session.worktreeReason;
+				if (
+					!compareAndSetSessionWorktree(id, ["preserved"], "releasing", null)
+				) {
+					throw new AppError(
+						"worktree_not_preserved",
+						"The session has no preserved worktree.",
+						409,
+					);
+				}
+				const inspected = await worktreePool.inspectRelease(baseOptions);
+				if (inspected.kind === "state_changed") {
+					setSessionWorktreeState(id, "preserved", previousReason);
+					throwWorktreeOutcome(inspected);
+				}
+				if (inspected.kind === "nested_repository") {
+					setSessionWorktreeState(id, "preserved", previousReason);
+					throwWorktreeOutcome(inspected);
+				}
+				if (inspected.kind === "released") {
+					setSessionWorktreeState(
+						id,
+						"released",
+						inspected.reason === "external_return" ? "external_return" : inspected.reason,
+					);
+					const dto = sessionDtoById(id);
+					if (dto !== null) return dto;
+				}
+				if (inspected.kind !== "ready") {
+					setSessionWorktreeState(id, "preserved", previousReason);
+					throwWorktreeOutcome(inspected);
+				}
+				const dto = sessionDtoById(id);
+				if (dto === null) throw sessionNotFound();
+				void releaseWorktreeInBackground(id, {
+					discardIgnored: true,
+					confirmDigest: input.confirmDigest,
+				});
+				return dto;
+			}
+			if (!compareAndSetSessionWorktree(id, ["preserved"], "releasing", null)) {
+				throw new AppError(
+					"worktree_not_preserved",
+					"The session has no preserved worktree.",
+					409,
+				);
+			}
+			const dto = sessionDtoById(id);
+			if (dto === null) throw sessionNotFound();
+			void releaseWorktreeInBackground(id);
+			return dto;
+		});
+	}
+
+	async function grantWorktreeDiscard(
+		id: string,
+		input: WorktreeDiscardRequest,
+	): Promise<{ readonly session: SessionDto; readonly recoveryRef: string }> {
+		return withSessionLock(id, async () => {
+			const session = unitOfWork(store, (tx) => findSessionById(tx, id));
+			if (session === null) throw sessionNotFound();
+			if (session.status === "open") {
+				throw new AppError("session_open", "The session is open.", 409);
+			}
+			if (
+				session.worktreeProvider === null ||
+				session.worktreeState !== "preserved" ||
+				session.worktreePath === null ||
+				session.projectId === null
+			) {
+				throw new AppError(
+					"worktree_not_preserved",
+					"The session has no preserved worktree.",
+					409,
+				);
+			}
+			const project = unitOfWork(store, (tx) =>
+				projectRepository.findById(tx, session.projectId ?? ""),
+			);
+			if (project === null) {
+				throw new AppError("worktree_not_preserved", "The project was not found.", 409);
+			}
+			if (
+				input.confirmPath !== undefined &&
+				input.confirmPath !== session.worktreePath
+			) {
+				throw new AppError(
+					"confirm_mismatch",
+					"The confirmed path does not match the worktree.",
+					400,
+				);
+			}
+			const lease = sessionWorktreeLease(session);
+			const sharedCwd = sharedOpenCwd(session.id, lease.path);
+			const confirmPath = input.confirmPath ?? session.worktreePath;
+			const baseOptions = {
+				projectId: project.id,
+				sessionId: session.id,
+				projectRoot: project.rootPath,
+				profileDir,
+				lease,
+				settings: worktreeSettings(),
+				sharedCwd,
+				confirmDigest: input.confirmDigest,
+				env: process.env,
+				now: () => now().getTime(),
+			};
+			if (input.confirmPath === undefined || input.confirmDigest === undefined) {
+				const inspected = await worktreePool.inspectDiscard({
+					...baseOptions,
+					confirmPath,
+				});
+				if (inspected.kind === "released") {
+					setSessionWorktreeState(id, "released", "external_return");
+					const dto = sessionDtoById(id);
+					if (dto !== null) return { session: dto, recoveryRef: "external_return" };
+				}
+				throwWorktreeOutcome(inspected);
+			}
+			const previousReason = session.worktreeReason;
+			if (!compareAndSetSessionWorktree(id, ["preserved"], "discarding", null)) {
+				throw new AppError(
+					"worktree_not_preserved",
+					"The session has no preserved worktree.",
+					409,
+				);
+			}
+			const inspected = await worktreePool.inspectDiscard({
+				...baseOptions,
+				confirmPath,
+			});
+			if (inspected.kind !== "ready") {
+				if (inspected.kind === "state_changed" || inspected.kind === "nested_repository" || inspected.kind === "worktree_in_use" || inspected.kind === "confirm_mismatch") {
+					setSessionWorktreeState(id, "preserved", previousReason);
+					throwWorktreeOutcome(inspected);
+				}
+				if (inspected.kind === "released") {
+					setSessionWorktreeState(id, "released", "external_return");
+					const dto = sessionDtoById(id);
+					if (dto !== null) return { session: dto, recoveryRef: "external_return" };
+				}
+				setSessionWorktreeState(id, "preserved", previousReason);
+				throwWorktreeOutcome(inspected);
+			}
+			let outcome: ReleaseOutcome;
+			try {
+				outcome = await authority.runExternal(
+					"worktree.discard",
+					{ origin: "operator", projectId: project.id, sessionId: session.id },
+					async (permit) =>
+						await worktreePool.discard(permit, {
+							...baseOptions,
+							confirmPath,
+							confirmDigest: input.confirmDigest,
+						}),
+				);
+			} catch (error) {
+				setSessionWorktreeState(id, "preserved", previousReason);
+				if (error instanceof AppError) throw error;
+				throw new AppError(
+					"worktree_discard_failed",
+					"The worktree discard failed.",
+					502,
+				);
+			}
+			if (outcome.kind === "released") {
+				setSessionWorktreeState(
+					id,
+					"released",
+					outcome.reason === "external_return" ? "external_return" : outcome.reason,
+				);
+				if (outcome.removedIgnored !== undefined && outcome.removedIgnored.length > 0) {
+					logLine(
+						`worktree_ignored_removed_by_driver: ${outcome.removedIgnored.join(", ")}`,
+					);
+				}
+				const dto = sessionDtoById(id);
+				if (dto === null) throw sessionNotFound();
+				return { session: dto, recoveryRef: outcome.recoveryRef ?? "none" };
+			}
+			setSessionWorktreeState(
+				id,
+				"preserved",
+				outcome.kind === "preserved" ? outcome.reason : previousReason,
+			);
+			if (outcome.kind === "state_changed" || outcome.kind === "nested_repository" || outcome.kind === "worktree_in_use" || outcome.kind === "confirm_mismatch") {
+				throwWorktreeOutcome(outcome);
+			}
+			throw new AppError(
+				"worktree_discard_failed",
+				"The worktree discard failed.",
+				502,
+				{ reason: outcome.kind === "discard_failed" ? outcome.reason : outcome.kind },
+			);
+		});
+	}
+
+	async function recoverWorktrees(): Promise<void> {
+		const rows = unitOfWork(store, (tx) => listSessionRecords(tx));
+		for (const row of rows) {
+			if (row.worktreeState === "discarding") {
+				setSessionWorktreeState(row.id, "preserved", "discard_unknown");
+			}
+		}
+	}
+
+	async function reconcileWorktrees(): Promise<void> {
+		const projects = unitOfWork(store, (tx) =>
+			projectRepository.list(tx).filter((project) => project.status === "active"),
+		);
+		for (const project of projects) {
+			const rows = unitOfWork(store, (tx) =>
+				listSessionRecords(tx).filter((row) => row.projectId === project.id),
+			);
+			const liveStates = new Set(["leased", "releasing", "discarding", "preserved"]);
+			const openLive = rows.filter(
+				(row) =>
+					row.status === "open" &&
+					row.worktreeProvider !== null &&
+					liveStates.has(row.worktreeState ?? ""),
+			);
+			const liveLeaseIds = openLive
+				.map((row) => row.worktreeLeaseId)
+				.filter((value): value is string => value !== null);
+			const livePaths = openLive
+				.filter(
+					(row) =>
+						row.worktreeProvider === "git" &&
+						row.worktreePath !== null &&
+						row.worktreeLeaseHolder !== null,
+				)
+				.map((row) => ({
+					path: row.worktreePath ?? "",
+					holder: row.worktreeLeaseHolder ?? "",
+				}));
+			const closedLeases: WorktreeLease[] = [];
+			for (const row of rows) {
+				if (
+					row.status === "closed" &&
+					row.worktreeProvider !== null &&
+					(row.worktreeState === "leased" || row.worktreeState === "releasing") &&
+					row.worktreePath !== null &&
+					row.worktreeLeaseId !== null &&
+					row.worktreeLeaseHolder !== null &&
+					row.worktreeRootIdentity !== null &&
+					row.worktreeGitDir !== null &&
+					row.worktreeCommonDir !== null
+				) {
+					closedLeases.push({
+						provider: row.worktreeProvider,
+						projectId: project.id,
+						sessionId: row.id,
+						path: row.worktreePath,
+						label: row.worktreeLabel ?? "git",
+						leaseId: row.worktreeLeaseId,
+						leaseHolder: row.worktreeLeaseHolder,
+						rootIdentity: row.worktreeRootIdentity,
+						gitDir: row.worktreeGitDir,
+						commonDir: row.worktreeCommonDir,
+						baseSha: row.worktreeBaseSha ?? "",
+						ignoredManifest: parseIgnoredManifest(row.worktreeIgnoredManifest),
+					});
+				}
+			}
+			let orphans: readonly { readonly leaseId: string; readonly sessionId: string; readonly path: string; readonly leaseHolder: string; readonly outcome: ReleaseOutcome }[];
+			try {
+				orphans = await authority.runExternal(
+					"worktree.reconcile",
+					{ origin: "system", projectId: project.id },
+					async (permit) =>
+						await worktreePool.reconcile(permit, {
+							projectId: project.id,
+							projectRoot: project.rootPath,
+							profileDir,
+							profileTag,
+							settings: worktreeSettings(),
+							liveLeaseIds,
+							livePaths,
+							closedLeases,
+							env: process.env,
+							now: () => now().getTime(),
+							logger: logLine,
+						}),
+				);
+			} catch (error) {
+				logLine(
+					`worktree_reconcile_failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				continue;
+			}
+			for (const orphan of orphans) {
+				const row = rows.find(
+					(candidate) =>
+						candidate.worktreeLeaseId === orphan.leaseId &&
+						liveStates.has(candidate.worktreeState ?? ""),
+				) ?? rows.find(
+					(candidate) =>
+						candidate.worktreePath === orphan.path &&
+						candidate.worktreeLeaseHolder === orphan.leaseHolder &&
+						liveStates.has(candidate.worktreeState ?? ""),
+				);
+				if (row === undefined) continue;
+				if (orphan.outcome.kind === "released") {
+					setSessionWorktreeState(
+						row.id,
+						"released",
+						orphan.outcome.reason === "external_return"
+							? "external_return"
+							: orphan.outcome.reason === "released"
+								? null
+								: orphan.outcome.reason,
+					);
+				} else if (orphan.outcome.kind === "preserved") {
+					setSessionWorktreeState(row.id, "preserved", orphan.outcome.reason);
+				}
+			}
+		}
+	}
+
 	function listSnapshotSessions(): readonly SessionDto[] {
 		return unitOfWork(store, (tx) => {
 			const rows = listSessionRecords(tx);
@@ -4861,13 +6229,19 @@ export function createPiSessionService(deps: PiSessionServiceDeps): PiSessionSer
 	startSilentTimer();
 
 	return {
-		createSession,
+		createSession: createSession as PiSessionService["createSession"],
 		listSessions,
 		updateSession: updateSessionService,
 		sendMessage,
 		openSessionEvents,
 		abortSession,
 		closeSession,
+		grantWorktreeRelease,
+		grantWorktreeDiscard,
+		probeSessionLease,
+		markSessionWorktreeLost,
+		recoverWorktrees,
+		reconcileWorktrees,
 		forkSession,
 		toolGate,
 		toolExecute,
@@ -4913,10 +6287,11 @@ export function createSessionRoute(service: PiSessionService): RouteDefinition {
 				return createSessionSchema.safeParse(input);
 			},
 		},
-		allowedDetails: ["issues"],
-		handler: ({ body }) => {
+		allowedDetails: ["issues", "detail", "diagnostic"],
+		handler: async ({ body }) => {
 			const input = body as CreateSessionRequest;
-			return jsonResponse(201, { session: service.createSession(input) });
+			const session = await Promise.resolve(service.createSession(input));
+			return jsonResponse(201, { session });
 		},
 	};
 }
@@ -5019,7 +6394,7 @@ export function forkSessionRoute(service: PiSessionService): RouteDefinition {
 				return forkRequestSchema.safeParse(input);
 			},
 		},
-		allowedDetails: ["nearestSafeSeq", "issues"],
+		allowedDetails: ["nearestSafeSeq", "issues", "detail", "diagnostic"],
 		handler: async ({ params, body }) => {
 			const input = body as ForkRequest | undefined;
 			const session = await service.forkSession(params.id ?? "", input);
@@ -5028,8 +6403,91 @@ export function forkSessionRoute(service: PiSessionService): RouteDefinition {
 	};
 }
 
+export function worktreeReleaseRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/worktree/release",
+		optionalBody: true,
+		bodySchema: {
+			safeParse(input: unknown) {
+				return worktreeReleaseRequestSchema.safeParse(input ?? {});
+			},
+		},
+		allowedDetails: [
+			"issues",
+			"nonDisposable",
+			"nonDisposableCount",
+			"disposableCount",
+			"nestedRepositories",
+			"digest",
+			"count",
+			"paths",
+			"reason",
+			"body",
+		],
+		handler: async ({ params, body }) => {
+			const input = body as WorktreeReleaseRequest;
+			const session = await service.grantWorktreeRelease(
+				params.id ?? "",
+				input,
+			);
+			return jsonResponse(202, { session });
+		},
+	};
+}
+
+export function worktreeDiscardRoute(service: PiSessionService): RouteDefinition {
+	return {
+		method: "POST",
+		path: "/api/sessions/:id/worktree/discard",
+		bodySchema: {
+			safeParse(input: unknown) {
+				return worktreeDiscardRequestSchema.safeParse(input);
+			},
+		},
+		allowedDetails: [
+			"issues",
+			"changed",
+			"changedCount",
+			"unlandedCommits",
+			"ignored",
+			"ignoredCount",
+			"nestedRepositories",
+			"digest",
+			"paths",
+			"reason",
+			"body",
+		],
+		handler: async ({ params, body }) => {
+			const input = body as WorktreeDiscardRequest;
+			const result = await service.grantWorktreeDiscard(
+				params.id ?? "",
+				input,
+			);
+			return jsonResponse(200, result);
+		},
+	};
+}
+
 export function recoverSessionsBeforeBind(store: Store, authority: Authority): void {
 	const createdAt = new Date().toISOString();
+	const discarding = unitOfWork(store, (tx) =>
+		listSessionRecords(tx).filter((session) => session.worktreeState === "discarding"),
+	);
+	for (const session of discarding) {
+		authority.run(
+			"session.record",
+			{ origin: "system", sessionId: session.id },
+			(ctx, tx) => {
+				updateSession(ctx, tx, session.id, {
+					worktreeState: "preserved",
+					worktreeReason: "discard_unknown",
+				});
+				bumpSessionRev(ctx, tx, session.id, createdAt, 0);
+			},
+			undefined,
+		);
+	}
 	const pending = unitOfWork(store, (tx) =>
 		listTurnsByStatus(tx, ["running", "queued"]),
 	);

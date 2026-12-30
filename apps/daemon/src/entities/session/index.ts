@@ -5,6 +5,7 @@ export {
 	bumpSessionRev,
 	bumpSessionRevQuiet,
 	countActiveSessionRows,
+	compareAndSetWorktreeState,
 	countUserEntriesInTurnBefore,
 	findActiveTurn,
 	findEntryByExecKey,

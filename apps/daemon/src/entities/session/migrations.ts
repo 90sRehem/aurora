@@ -95,4 +95,32 @@ export const sessionWorktreeMigrations: readonly Migration[] = [
 			`CREATE INDEX idx_session_worktree_path ON session (worktree_path) WHERE worktree_path IS NOT NULL;`,
 		],
 	},
+	{
+		version: 10,
+		name: "session_turn_worktree_lost",
+		foreignKeys: "off",
+		statements: [
+			`CREATE TABLE session_turn_new (
+				id TEXT PRIMARY KEY,
+				session_id TEXT NOT NULL REFERENCES session(id),
+				status TEXT NOT NULL CHECK (status IN ('queued','running','recovering','confirmed','interrupted','refused')),
+				model_ref TEXT NOT NULL,
+				thinking_level TEXT NOT NULL CHECK (thinking_level IN ('off','low','medium','high')),
+				provider_calls INTEGER NOT NULL DEFAULT 0 CHECK (provider_calls IN (0,1)),
+				error_reason TEXT NULL CHECK (error_reason IN ('executor_lost','provider_failed','provider_not_configured','provider_auth_expired','aborted','daemon_restart','session_closed','approval_delivery_failed','worktree_lost')),
+				executor_generation TEXT NULL,
+				executor_ref TEXT NULL,
+				usage_json TEXT NULL,
+				rev INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				started_at TEXT NULL,
+				finished_at TEXT NULL
+			);`,
+			`INSERT INTO session_turn_new SELECT * FROM session_turn;`,
+			`DROP TABLE session_turn;`,
+			`ALTER TABLE session_turn_new RENAME TO session_turn;`,
+			`CREATE INDEX idx_session_turn_session_created ON session_turn (session_id, created_at);`,
+			`CREATE UNIQUE INDEX idx_session_turn_one_active ON session_turn (session_id) WHERE status IN ('running','recovering');`,
+		],
+	},
 ];

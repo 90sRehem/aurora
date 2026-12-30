@@ -91,6 +91,18 @@ export type AuroraClient = {
 	getFilesContent(input: { readonly scope: FilesScope; readonly id?: string; readonly path: string }): Promise<FileContentResponse>;
 	getSessionRoot(sessionId: string): Promise<{ readonly root: { readonly kind: string; readonly path: string; readonly label: string } }>;
 	updateSession(id: string, input: UpdateSessionInput): Promise<Session>;
+	releaseWorktree?(
+		id: string,
+		input: { readonly discardIgnored?: boolean; readonly confirmDigest?: string },
+	): Promise<Session>;
+	discardWorktree?(
+		id: string,
+		input: {
+			readonly requestId: string;
+			readonly confirmPath?: string;
+			readonly confirmDigest?: string;
+		},
+	): Promise<{ readonly session: Session; readonly recoveryRef: string }>;
 	resolveApproval(id: string, input: {
 		readonly action: "approve" | "deny" | "reply";
 		readonly digest: string;
@@ -247,6 +259,21 @@ export function createHttpAuroraClient(options: HttpAuroraClientOptions): Aurora
 				input,
 			);
 			return body.session;
+		},
+		async releaseWorktree(id, input) {
+			const body = await request<{ session: Session }>(
+				"POST",
+				`/api/sessions/${encodeURIComponent(id)}/worktree/release`,
+				input,
+			);
+			return body.session;
+		},
+		async discardWorktree(id, input) {
+			return await request<{ session: Session; recoveryRef: string }>(
+				"POST",
+				`/api/sessions/${encodeURIComponent(id)}/worktree/discard`,
+				input,
+			);
 		},
 		async resolveApproval(id, input) {
 			const body = await request<{ approval: Approval }>(

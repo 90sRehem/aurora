@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { composedMigrations } from "../src/app/compose";
 import { createAuthority } from "../src/entities/authority";
@@ -9,6 +9,7 @@ import { findApprovalById, updateSession, findSessionById } from "../src/entitie
 import { createApprovalQueueService, type ApprovalQueueService } from "../src/features/approval-queue";
 import { createRegisterProject } from "../src/features/register-project";
 import { createPiSessionService, type PiSessionService } from "../src/features/pi-session";
+import type { WorktreePool } from "../src/shared/adapters";
 import type { ProviderExecutor, StartTurnInput, TurnSink } from "../src/shared/provider-executor";
 import { createRedactor } from "../src/shared/redaction";
 import { sanitizedGitEnv } from "../src/shared/git";
@@ -95,12 +96,36 @@ async function openWorld(): Promise<{
 	const projectService = createRegisterProject({ store, authority });
 	const repo = makeRepo();
 	const project = projectService.register({ name: `s4-${Date.now()}`, rootPath: repo });
+	const worktreePool: WorktreePool = {
+		async acquire() {
+			throw new Error("not used");
+		},
+		async probe() {
+			return "live";
+		},
+		async release() {
+			return { kind: "preserved", reason: "not_used" };
+		},
+		async inspectRelease() {
+			return { kind: "preserved", reason: "not_used" };
+		},
+		async inspectDiscard() {
+			return { kind: "preserved", reason: "not_used" };
+		},
+		async discard() {
+			return { kind: "preserved", reason: "not_used" };
+		},
+		async reconcile() {
+			return [];
+		},
+	};
 	const service = createPiSessionService({
 		store,
 		authority,
 		projectRepository,
 		executor,
 		redaction: createRedactor(),
+		worktreePool,
 	});
 	const queue = createApprovalQueueService({
 		store,
@@ -217,19 +242,28 @@ describe("S4 approval metadata, root and digest", () => {
 				modelRef: "faux/faux-1",
 			});
 			// Turn this session into a leased fob session before creating the approval.
+			const worktreeA = join(testRoot(), `s4-worktree-a-${Date.now()}`);
+			mkdirSync(join(worktreeA, ".gitdir"), { recursive: true });
+			const gitDirPath = join(worktreeA, ".gitdir");
+			writeFileSync(join(worktreeA, ".git"), `gitdir: ${gitDirPath}\n`);
+			const statsA = statSync(worktreeA, { bigint: true });
+			const identityA =
+				statsA.birthtimeNs === 0n
+					? String(statsA.ino)
+					: `${statsA.ino}:${statsA.birthtimeNs}`;
 			world.authority.run(
 				"session.record",
 				{ origin: "system", sessionId: session.id },
 				(ctx, tx) => {
 					updateSession(ctx, tx, session.id, {
 						worktreeProvider: "fob",
-						worktreePath: "/tmp/s4-worktree-a",
+						worktreePath: worktreeA,
 						worktreeLabel: "fob#1",
 						worktreeLeaseId: "lease-1",
 						worktreeLeaseHolder: "aurora:t:1",
-						worktreeRootIdentity: "1:1",
-						worktreeGitDir: "/tmp/gitdir",
-						worktreeCommonDir: "/tmp/commondir",
+						worktreeRootIdentity: identityA,
+						worktreeGitDir: gitDirPath,
+						worktreeCommonDir: gitDirPath,
 						worktreeBaseSha: "abc",
 						worktreeIgnoredManifest: JSON.stringify({ entries: [] }),
 						worktreeState: "leased",
@@ -253,7 +287,7 @@ describe("S4 approval metadata, root and digest", () => {
 			const approval = world.queue
 				.listApprovals("pending")
 				.approvals.find((item) => item.title.startsWith("write "));
-			expect(approval?.root).toEqual({ kind: "worktree", path: "/tmp/s4-worktree-a" });
+			expect(approval?.root).toEqual({ kind: "worktree", path: worktreeA });
 			expect(approval?.digest).toBeTruthy();
 			// Approve, then move the session to another root before the effect runs.
 			world.queue.resolveApproval(approval?.id ?? "", {
@@ -265,8 +299,10 @@ describe("S4 approval metadata, root and digest", () => {
 				{ origin: "system", sessionId: session.id },
 				(ctx, tx) => {
 					const row = findSessionById(tx, session.id);
-					expect(row?.worktreePath).toBe("/tmp/s4-worktree-a");
-					updateSession(ctx, tx, session.id, { worktreePath: "/tmp/s4-worktree-b" });
+					expect(row?.worktreePath).toBe(worktreeA);
+					updateSession(ctx, tx, session.id, {
+						worktreePath: join(testRoot(), "s4-worktree-b-missing"),
+					});
 				},
 			);
 			const executed = await world.service.toolExecute({

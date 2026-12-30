@@ -340,6 +340,35 @@ export function bumpSessionRevQuiet(
 	return row?.rev ?? 0;
 }
 
+export function compareAndSetWorktreeState(
+	ctx: EffectContext,
+	tx: TxScope,
+	id: string,
+	input: {
+		readonly fromStates: readonly WorktreeState[];
+		readonly toState: WorktreeState;
+		readonly reason?: string | null;
+		readonly requireClosed?: boolean;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const conditions = [
+		eq(session.id, id),
+		inArray(session.worktreeState, [...input.fromStates]),
+	];
+	if (input.requireClosed === true) {
+		conditions.push(eq(session.status, "closed"));
+	}
+	const values: Record<string, unknown> = { worktreeState: input.toState };
+	if (input.reason !== undefined) values.worktreeReason = input.reason;
+	const result = tx.db
+		.update(session)
+		.set(values)
+		.where(and(...conditions))
+		.run();
+	return changesOf(result);
+}
+
 export function findLatestEntryAt(tx: TxScope, sessionId: string): string | null {
 	const row = tx.db
 		.select({ createdAt: sql<string>`MAX(created_at)` })

@@ -7,6 +7,8 @@ export {
 	recoverSessionsBeforeBind,
 	createSessionRoute,
 	listSessionsRoute,
+	worktreeDiscardRoute,
+	worktreeReleaseRoute,
 	sendMessageRoute,
 	sessionEventsRoute,
 	updateSessionRoute,

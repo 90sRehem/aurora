@@ -431,6 +431,37 @@ export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
 export const SessionResponseSchema = z.strictObject({ session: SessionSchema });
 export const SessionListResponseSchema = z.strictObject({ sessions: z.array(SessionSchema) });
 
+export const WorktreeReleaseRequestSchema = z.strictObject({
+	discardIgnored: z.boolean().optional(),
+	confirmDigest: z.string().min(1).optional(),
+});
+export type WorktreeReleaseRequest = z.infer<typeof WorktreeReleaseRequestSchema>;
+
+export const WorktreeReleaseResponseSchema = z.strictObject({ session: SessionSchema });
+export type WorktreeReleaseResponse = z.infer<typeof WorktreeReleaseResponseSchema>;
+
+export const WorktreeDiscardRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+	confirmPath: z.string().min(1).optional(),
+	confirmDigest: z.string().min(1).optional(),
+});
+export type WorktreeDiscardRequest = z.infer<typeof WorktreeDiscardRequestSchema>;
+
+export const WorktreeDiscardResponseSchema = z.strictObject({
+	session: SessionSchema,
+	recoveryRef: z.string().min(1),
+});
+export type WorktreeDiscardResponse = z.infer<typeof WorktreeDiscardResponseSchema>;
+
+export const SessionRootResponseSchema = z.strictObject({
+	root: z.strictObject({
+		kind: z.enum(["worktree", "project", "cwd"]),
+		path: z.string(),
+		label: z.string(),
+	}),
+});
+export type SessionRootResponse = z.infer<typeof SessionRootResponseSchema>;
+
 export const TurnStatusSchema = z.enum([
 	"queued",
 	"running",
@@ -450,6 +481,7 @@ export const TurnErrorReasonSchema = z.enum([
 	"daemon_restart",
 	"session_closed",
 	"approval_delivery_failed",
+	"worktree_lost",
 ]);
 export type TurnErrorReason = z.infer<typeof TurnErrorReasonSchema>;
 

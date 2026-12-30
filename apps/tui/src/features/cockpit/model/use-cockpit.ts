@@ -2082,6 +2082,293 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 		selectSession(approval.sourceId);
 	}, [selectSession]);
 
+	const replaceSessionInState = useCallback((session: Session) => {
+		setState((prev) => ({
+			...prev,
+			sessions: replaceSession(prev.sessions, session),
+		}));
+	}, []);
+
+	const confirmDiscardBody = useCallback(
+		(
+			body: Record<string, unknown>,
+			session: Session,
+		): CockpitState["confirm"] => {
+			const lines: string[] = [];
+			const changed = Array.isArray(body.changed)
+				? body.changed.filter((item): item is string => typeof item === "string")
+				: [];
+			const changedCount = typeof body.changedCount === "number" ? body.changedCount : changed.length;
+			const unlanded = typeof body.unlandedCommits === "number" ? body.unlandedCommits : 0;
+			if (unlanded > 0) lines.push(`• ${unlanded} commit(s) não publicado(s)`);
+			for (const path of changed) lines.push(`• ${path}`);
+			if (changedCount > changed.length) lines.push(`+${changedCount - changed.length} mais`);
+			const ignoredRaw = Array.isArray(body.ignored) ? body.ignored : [];
+			const ignored = ignoredRaw
+				.map((item) =>
+					typeof item === "object" && item !== null
+						? (item as { path?: unknown; sensitive?: unknown; size?: unknown })
+						: null,
+				)
+				.filter(
+					(item): item is { path: string; sensitive?: unknown; size?: unknown } =>
+						item !== null && typeof item.path === "string",
+				);
+			const sortedIgnored = [
+				...ignored.filter((item) => item.sensitive === true),
+				...ignored.filter((item) => item.sensitive !== true),
+			];
+			for (const item of sortedIgnored) {
+				lines.push(`• ${item.sensitive === true ? "[sensível] " : ""}${item.path}`);
+			}
+			const ignoredCount = typeof body.ignoredCount === "number" ? body.ignoredCount : ignored.length;
+			if (ignoredCount > ignored.length) lines.push(`+${ignoredCount - ignored.length} mais`);
+			const nested = Array.isArray(body.nestedRepositories)
+				? body.nestedRepositories.filter((item): item is string => typeof item === "string")
+				: [];
+			for (const path of nested) lines.push(`• repositório aninhado: ${path}`);
+			const digest = typeof body.digest === "string" ? body.digest : null;
+			return {
+				kind: "discard_worktree",
+				sessionId: session.id,
+				title: `Descartar ${session.worktree?.path ?? ""}? [y/N]`,
+				lines,
+				confirmDigest: digest,
+				confirmPath: session.worktree?.path ?? null,
+				armedAt: now() + 400,
+				error: null,
+			};
+		},
+		[now],
+	);
+
+	const confirmIgnoredBody = useCallback(
+		(
+			body: Record<string, unknown>,
+			session: Session,
+		): CockpitState["confirm"] => {
+			const lines: string[] = [];
+			const nonDisposable = Array.isArray(body.nonDisposable) ? body.nonDisposable : [];
+			const entries = nonDisposable
+				.map((item) =>
+					typeof item === "object" && item !== null
+						? (item as { path?: unknown; sensitive?: unknown; size?: unknown; ctime?: unknown })
+						: null,
+				)
+				.filter(
+					(item): item is { path: string; sensitive?: unknown; size?: unknown } =>
+						item !== null && typeof item.path === "string",
+				);
+			for (const item of [
+				...entries.filter((entry) => entry.sensitive === true),
+				...entries.filter((entry) => entry.sensitive !== true),
+			]) {
+				lines.push(`• ${item.sensitive === true ? "[sensível] " : ""}${item.path}`);
+			}
+			const count =
+				typeof body.nonDisposableCount === "number" ? body.nonDisposableCount : entries.length;
+			if (count > entries.length) lines.push(`+${count - entries.length} mais`);
+			if (typeof body.disposableCount === "number" && body.disposableCount > 0) {
+				lines.push(`• ${body.disposableCount} diretório(s) descartável(is)`);
+			}
+			const nested = Array.isArray(body.nestedRepositories)
+				? body.nestedRepositories.filter((item): item is string => typeof item === "string")
+				: [];
+			for (const path of nested) lines.push(`• repositório aninhado: ${path}`);
+			return {
+				kind: "discard_ignored",
+				sessionId: session.id,
+				title: "Liberar descartando estes ignorados? [y/N]",
+				lines,
+				confirmDigest: typeof body.digest === "string" ? body.digest : null,
+				confirmPath: null,
+				armedAt: now() + 400,
+				error: null,
+			};
+		},
+		[now],
+	);
+
+	const releaseWorktreeAction = useCallback(
+		async (sessionId: string) => {
+			try {
+				if (client.releaseWorktree === undefined) return;
+				const updated = await client.releaseWorktree(sessionId, {});
+				replaceSessionInState(updated);
+			} catch (error) {
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+			}
+		},
+		[client, replaceSessionInState, setStatusMessage],
+	);
+
+	const discardWorktreeAction = useCallback(
+		async (sessionId: string) => {
+			const session = stateRef.current.sessions.find((item) => item.id === sessionId);
+			if (session === undefined) return;
+			try {
+				if (client.discardWorktree === undefined) return;
+				const result = await client.discardWorktree(sessionId, {
+					requestId: requestId("wtd"),
+				});
+				replaceSessionInState(result.session);
+			} catch (error) {
+				if (error instanceof ApiRequestError && error.code === "confirm_required") {
+					setState((prev) => ({
+						...prev,
+						confirm: confirmDiscardBody(error.body, session),
+					}));
+					return;
+				}
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+			}
+		},
+		[client, confirmDiscardBody, replaceSessionInState, setStatusMessage],
+	);
+
+	const releaseDiscardIgnoredAction = useCallback(
+		async (sessionId: string) => {
+			const session = stateRef.current.sessions.find((item) => item.id === sessionId);
+			if (
+				session === undefined ||
+				session.worktree === null ||
+				session.worktree.reason !== "ignored_files"
+			) {
+				return;
+			}
+			try {
+				if (client.releaseWorktree === undefined) return;
+				const updated = await client.releaseWorktree(sessionId, { discardIgnored: true });
+				replaceSessionInState(updated);
+			} catch (error) {
+				if (error instanceof ApiRequestError && error.code === "confirm_required") {
+					setState((prev) => ({
+						...prev,
+						confirm: confirmIgnoredBody(error.body, session),
+					}));
+					return;
+				}
+				setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+			}
+		},
+		[client, confirmIgnoredBody, replaceSessionInState, setStatusMessage],
+	);
+
+	const submitConfirmYes = useCallback(async () => {
+		const current = stateRef.current;
+		const confirm = current.confirm;
+		if (confirm.kind === "none") return;
+		if (now() < confirm.armedAt) return;
+		if (confirm.confirmDigest === null) return;
+		const session = current.sessions.find((item) => item.id === confirm.sessionId);
+		if (session === undefined) return;
+		try {
+			if (confirm.kind === "discard_worktree") {
+				if (client.discardWorktree === undefined) return;
+				const result = await client.discardWorktree(confirm.sessionId, {
+					requestId: requestId("wtd"),
+					...(confirm.confirmPath === null ? {} : { confirmPath: confirm.confirmPath }),
+					confirmDigest: confirm.confirmDigest,
+				});
+				setState((prev) => ({
+					...prev,
+					confirm: { kind: "none" },
+					sessions: replaceSession(prev.sessions, result.session),
+				}));
+				return;
+			}
+			if (client.releaseWorktree === undefined) return;
+			const updated = await client.releaseWorktree(confirm.sessionId, {
+				discardIgnored: true,
+				confirmDigest: confirm.confirmDigest,
+			});
+			setState((prev) => ({
+				...prev,
+				confirm: { kind: "none" },
+				sessions: replaceSession(prev.sessions, updated),
+			}));
+		} catch (error) {
+			if (error instanceof ApiRequestError) {
+				if (error.code === "state_changed") {
+					const refreshed =
+						confirm.kind === "discard_worktree"
+							? confirmDiscardBody(error.body, session)
+							: confirmIgnoredBody(error.body, session);
+					setState((prev) => ({
+						...prev,
+						confirm: {
+							...(refreshed.kind === "none"
+								? { kind: "none" as const }
+								: refreshed),
+							...(refreshed.kind === "none"
+								? {}
+								: { error: "estado mudou; revise antes de confirmar" }),
+						},
+					}));
+					return;
+				}
+				setState((prev) =>
+					prev.confirm.kind === "none"
+						? prev
+						: {
+								...prev,
+								confirm: {
+									...prev.confirm,
+									armedAt: now() + 400,
+									error: sanitizeDisplay(error.code),
+								},
+							},
+				);
+				return;
+			}
+			setStatusMessage(`erro: ${sanitizeDisplay(errorCodeOf(error))}`);
+		}
+	}, [client, confirmDiscardBody, confirmIgnoredBody, now, setStatusMessage]);
+
+	const activeWorktreeSession = useCallback((): Session | null => {
+		const current = stateRef.current;
+		const active =
+			current.sessions.find((item) => item.id === current.activeSessionId) ?? null;
+		if (active !== null && active.worktree?.state === "preserved") return active;
+		if (current.focus === "sessions" || current.focus === "projects") {
+			return (
+				current.sessions.find((item) => item.worktree?.state === "preserved") ?? null
+			);
+		}
+		return active;
+	}, []);
+
+	const requestReleaseWorktree = useCallback(() => {
+		const session = activeWorktreeSession();
+		if (session === null || session.worktree?.state !== "preserved") {
+			setStatusMessage("nenhuma worktree preservada");
+			return;
+		}
+		void releaseWorktreeAction(session.id);
+	}, [activeWorktreeSession, releaseWorktreeAction, setStatusMessage]);
+
+	const requestDiscardWorktree = useCallback(() => {
+		const session = activeWorktreeSession();
+		if (session === null || session.worktree?.state !== "preserved") {
+			setStatusMessage("nenhuma worktree preservada");
+			return;
+		}
+		void discardWorktreeAction(session.id);
+	}, [activeWorktreeSession, discardWorktreeAction, setStatusMessage]);
+
+	const requestReleaseDiscardIgnored = useCallback(() => {
+		const session = activeWorktreeSession();
+		if (session === null || session.worktree?.state !== "preserved") {
+			setStatusMessage("nenhuma worktree preservada");
+			return;
+		}
+		if (session.worktree.reason !== "ignored_files") {
+			setStatusMessage("worktree não preservada por ignorados");
+			return;
+		}
+		void releaseDiscardIgnoredAction(session.id);
+	}, [activeWorktreeSession, releaseDiscardIgnoredAction, setStatusMessage]);
+
 	const jumpNextAttention = useCallback(() => {
 		const current = stateRef.current;
 		const target = nextAttention(current.sessions, current.activeSessionId);
@@ -2409,6 +2696,15 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 				case "open_palette":
 					openPalette();
 					return;
+				case "release_worktree":
+					requestReleaseWorktree();
+					return;
+				case "discard_worktree":
+					requestDiscardWorktree();
+					return;
+				case "release_discard_ignored":
+					requestReleaseDiscardIgnored();
+					return;
 				default:
 					runLeaderAction(action);
 			}
@@ -2433,6 +2729,9 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 			quit,
 			runLeaderAction,
 			sendApprovalResolution,
+			requestDiscardWorktree,
+			requestReleaseDiscardIgnored,
+			requestReleaseWorktree,
 			setStatusMessage,
 			setStored,
 			submitDraft,
@@ -2661,6 +2960,18 @@ export function useCockpit(options: CockpitOptions): CockpitController {
 						error: null,
 					},
 				}));
+			}
+			return;
+		}
+		if (current.confirm.kind !== "none") {
+			key.preventDefault();
+			key.stopPropagation();
+			if (key.name === "escape" || key.name === "n") {
+				setState((prev) => ({ ...prev, confirm: { kind: "none" } }));
+				return;
+			}
+			if (key.name === "y") {
+				void submitConfirmYes();
 			}
 			return;
 		}

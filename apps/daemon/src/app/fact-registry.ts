@@ -65,6 +65,7 @@ export const factClaims: readonly FactClaim[] = [
 export const adapterPaths: readonly string[] = [
 	"shared/adapters/index.ts",
 	"shared/adapters/shell-runner.ts",
+	"shared/adapters/worktree-pool.ts",
 ];
 
 export const infraPaths: readonly string[] = [

@@ -1,4 +1,6 @@
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { lstatSync, realpathSync, statSync, watch as fsWatch } from "node:fs";
+import { dirname, join } from "node:path";
 import type {
 	ConfigError,
 	ConfigErrorCode,
@@ -8,7 +10,7 @@ import type {
 	ThemeSource,
 	ThemeView,
 } from "@aurora/contracts";
-import type { AuroraPaths } from "@aurora/runner";
+import { nearestExistingAncestor, type AuroraPaths } from "@aurora/runner";
 import { resolveBackground, resolveKeymap } from "@aurora/domain";
 import { sanitizeMessage } from "../../shared/errors";
 import { jsonResponse, type RouteDefinition } from "../../shared/http";
@@ -17,11 +19,12 @@ import {
 	defaultParsedConfig,
 	invalidConfigFile,
 	parseConfigText,
+	type ParsedConfigData,
 	type ParsedConfigFile,
 } from "./config-file";
 import { readOmarchyManifest } from "./omarchy";
 import { isPresetTheme, themePresets } from "./presets";
-import { readBoundedRegularFile } from "./read-safe";
+import { readBoundedRegularFile, type BoundedReadResult } from "./read-safe";
 
 const ERROR_PRIORITY: Readonly<Record<ConfigErrorCode, number>> = {
 	config_invalid: 0,
@@ -29,6 +32,11 @@ const ERROR_PRIORITY: Readonly<Record<ConfigErrorCode, number>> = {
 	omarchy_template_missing: 2,
 	omarchy_theme_unavailable: 3,
 };
+
+const DEBOUNCE_QUIET_MS = 75;
+const DEBOUNCE_MAX_MS = 400;
+const DOUBLE_READ_GAP_MS = 50;
+const POLL_INTERVAL_MS = 2000;
 
 function sortErrors(errors: readonly ConfigError[]): ConfigError[] {
 	return errors.toSorted(
@@ -40,13 +48,68 @@ function themeError(code: ConfigErrorCode, message: string): ConfigError {
 	return { code, message: sanitizeMessage(message) };
 }
 
+function sameConfigError(left: ConfigError | null, right: ConfigError | null): boolean {
+	if (left === null || right === null) {
+		return left === right;
+	}
+	return (
+		left.code === right.code &&
+		left.message === right.message &&
+		left.key === right.key &&
+		left.line === right.line &&
+		left.column === right.column
+	);
+}
+
+function hashText(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sameOutcome(left: BoundedReadResult, right: BoundedReadResult): boolean {
+	if (left.kind !== right.kind) {
+		return false;
+	}
+	if (left.kind === "ok" && right.kind === "ok") {
+		return left.text === right.text;
+	}
+	return true;
+}
+
+export type WatcherHandlers = {
+	readonly onChange: () => void;
+	readonly onError: (error: unknown) => void;
+};
+
+export type WatcherHandle = {
+	close(): void;
+};
+
+export type CreateWatcher = (dir: string, handlers: WatcherHandlers) => WatcherHandle;
+
+function defaultCreateWatcher(dir: string, handlers: WatcherHandlers): WatcherHandle {
+	const watcher = fsWatch(dir, { persistent: false }, () => handlers.onChange());
+	watcher.on("error", (error) => handlers.onError(error));
+	return {
+		close() {
+			watcher.close();
+		},
+	};
+}
+
 export type ConfigServiceOptions = {
 	readonly paths: AuroraPaths;
 	readonly now?: () => Date;
+	readonly createWatcher?: CreateWatcher;
 };
 
 export type ConfigService = {
 	loadInitial(): void;
+	startWatching(): void;
+	stop(): void;
 	getSnapshot(): ConfigView;
 	getConfig(): ConfigView;
 	getTheme(): ThemeView;
@@ -55,24 +118,76 @@ export type ConfigService = {
 
 export function createConfigService(options: ConfigServiceOptions): ConfigService {
 	const { paths } = options;
+	const createWatcher = options.createWatcher ?? defaultCreateWatcher;
+	const configPath = join(paths.configDir, "config.toml");
+
 	let revision = 0;
+	let generation = 0;
 	let snapshot: ConfigView | null = null;
 	let lastValidOmarchy: ThemeManifest | null = null;
 
-	function publish(parsed: ParsedConfigFile): void {
-		const config = parsed.config;
-		const backgroundMode = config.background;
+	let appliedConfig: ParsedConfigData = defaultParsedConfig();
+	let configError: ConfigError | null = null;
+	let lastAppliedHash: string | null = null;
+	let lastObservedHash: string | null = null;
+	let lastPresent = false;
+
+	let lastSignature = "";
+	let stopped = false;
+	let queue: Promise<unknown> = Promise.resolve();
+	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let maxTimer: ReturnType<typeof setTimeout> | null = null;
+	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let reloadRunning: Promise<void> | null = null;
+	let pendingReload = false;
+
+	const watched = new Map<string, { readonly ino: string; readonly watcher: WatcherHandle }>();
+
+	function serialize<T>(task: () => T | Promise<T>): Promise<T> {
+		const run = queue.then(task, task);
+		queue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	function fileSignature(): string {
+		try {
+			const linkStat = lstatSync(configPath);
+			let target: string | null = null;
+			let targetStat = "broken";
+			try {
+				target = realpathSync(configPath);
+				const stats = statSync(configPath);
+				targetStat = `${stats.ino}:${stats.size}:${stats.mtimeMs}`;
+			} catch {
+				// Broken symlink or unreadable target still changes the link identity.
+			}
+			return JSON.stringify({
+				present: true,
+				linkIno: String(linkStat.ino),
+				linkMtime: linkStat.mtimeMs,
+				target,
+				targetStat,
+			});
+		} catch {
+			return JSON.stringify({ present: false });
+		}
+	}
+
+	function buildSnapshot(): ConfigView {
 		const errors: ConfigError[] = [];
-		if (parsed.error !== null) {
-			errors.push(parsed.error);
+		if (configError !== null) {
+			errors.push(configError);
 		}
 
 		let activeTheme: string;
 		let source: ThemeSource;
 		let manifest: ThemeManifest;
 		let omarchyError: ConfigError | null = null;
+		const themeSetting = appliedConfig.theme;
 
-		const themeSetting = config.theme;
 		if (isPresetTheme(themeSetting)) {
 			const preset = themePresets[themeSetting];
 			activeTheme = preset.name;
@@ -134,46 +249,357 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 			source,
 			mode: manifest.mode,
 			palette,
-			backgroundMode,
+			backgroundMode: appliedConfig.background,
 			error: orderedErrors[0] ?? null,
 		};
-
-		const keymap = resolveKeymap(config.keybindingOverrides) as Record<
+		const keymap = resolveKeymap(appliedConfig.keybindingOverrides) as Record<
 			string,
 			Record<string, string[]>
 		>;
 
 		revision += 1;
-		snapshot = {
+		generation += 1;
+		const view: ConfigView = {
 			revision,
 			theme,
 			background: {
-				mode: backgroundMode,
-				resolved: resolveBackground(backgroundMode, palette),
-				surfaces: config.surfaces,
+				mode: appliedConfig.background,
+				resolved: resolveBackground(appliedConfig.background, palette),
+				surfaces: appliedConfig.surfaces,
 			},
 			keymap,
 			overrideActive: false,
 			errors: orderedErrors,
 		};
+		snapshot = view;
+		return view;
+	}
+
+	function processStableRead(read: BoundedReadResult): void {
+		if (read.kind === "ok") {
+			if (read.text.length === 0) {
+				return;
+			}
+			const hash = hashText(read.text);
+			const parsed: ParsedConfigFile = parseConfigText(read.text);
+			if (parsed.error !== null) {
+				if (
+					lastPresent &&
+					lastObservedHash === hash &&
+					sameConfigError(configError, parsed.error)
+				) {
+					return;
+				}
+				configError = parsed.error;
+				lastObservedHash = hash;
+				lastPresent = true;
+				buildSnapshot();
+				return;
+			}
+			if (
+				lastPresent &&
+				lastAppliedHash === hash &&
+				configError === null
+			) {
+				return;
+			}
+			appliedConfig = parsed.config;
+			configError = null;
+			lastAppliedHash = hash;
+			lastObservedHash = hash;
+			lastPresent = true;
+			buildSnapshot();
+			return;
+		}
+		if (read.kind === "missing") {
+			if (!lastPresent && configError === null) {
+				return;
+			}
+			appliedConfig = defaultParsedConfig();
+			configError = null;
+			lastAppliedHash = null;
+			lastObservedHash = null;
+			lastPresent = false;
+			buildSnapshot();
+			return;
+		}
+		const reason =
+			read.kind === "not_regular_file"
+				? "not_regular_file"
+				: read.kind === "too_large"
+					? "too_large"
+					: "unreadable";
+		const error = invalidConfigFile(reason).error;
+		const marker = `invalid-kind:${reason}`;
+		if (lastPresent && lastObservedHash === marker && sameConfigError(configError, error)) {
+			return;
+		}
+		if (error !== null) {
+			configError = error;
+		}
+		lastObservedHash = marker;
+		lastPresent = true;
+		buildSnapshot();
+	}
+
+	async function runReloadSequence(): Promise<void> {
+		for (;;) {
+			if (stopped) {
+				return;
+			}
+			const startedGeneration = generation;
+			const first = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
+			await delay(DOUBLE_READ_GAP_MS);
+			if (stopped) {
+				return;
+			}
+			const second = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
+			if (!sameOutcome(first, second)) {
+				scheduleReload();
+				return;
+			}
+			let stale = false;
+			await serialize(() => {
+				if (stopped) {
+					return;
+				}
+				if (generation !== startedGeneration) {
+					stale = true;
+					return;
+				}
+				processStableRead(first);
+			});
+			if (!stale) {
+				return;
+			}
+		}
+	}
+
+	async function triggerReload(): Promise<void> {
+		if (stopped) {
+			return;
+		}
+		if (reloadRunning !== null) {
+			pendingReload = true;
+			return;
+		}
+		const runner = (async () => {
+			for (;;) {
+				pendingReload = false;
+				await runReloadSequence();
+				if (!pendingReload || stopped) {
+					break;
+				}
+			}
+		})();
+		reloadRunning = runner.finally(() => {
+			reloadRunning = null;
+		});
+		await reloadRunning;
+	}
+
+	function clearDebounce(): void {
+		if (debounceTimer !== null) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		if (maxTimer !== null) {
+			clearTimeout(maxTimer);
+			maxTimer = null;
+		}
+	}
+
+	function fireDebouncedReload(): void {
+		clearDebounce();
+		void triggerReload();
+	}
+
+	function scheduleReload(): void {
+		if (stopped) {
+			return;
+		}
+		if (debounceTimer !== null) {
+			clearTimeout(debounceTimer);
+		}
+		debounceTimer = setTimeout(fireDebouncedReload, DEBOUNCE_QUIET_MS);
+		debounceTimer.unref?.();
+		if (maxTimer === null) {
+			maxTimer = setTimeout(fireDebouncedReload, DEBOUNCE_MAX_MS);
+			maxTimer.unref?.();
+		}
+	}
+
+	function desiredWatchDirs(): string[] {
+		const dirs = new Set<string>();
+		const configDir = paths.configDir;
+		try {
+			const stats = statSync(configDir);
+			dirs.add(stats.isDirectory() ? configDir : nearestExistingAncestor(configDir));
+		} catch {
+			dirs.add(nearestExistingAncestor(configDir));
+		}
+		try {
+			const realPath = realpathSync(configPath);
+			dirs.add(dirname(realPath));
+		} catch {
+			// The config directory watch still covers a missing or broken target.
+		}
+		return [...dirs];
+	}
+
+	function ensureWatches(): void {
+		for (const [dir, entry] of Array.from(watched.entries())) {
+			let currentIno: string | null = null;
+			try {
+				const stats = statSync(dir);
+				if (stats.isDirectory()) {
+					currentIno = String(stats.ino);
+				}
+			} catch {
+				currentIno = null;
+			}
+			if (currentIno === null || currentIno !== entry.ino) {
+				try {
+					entry.watcher.close();
+				} catch {
+					// The watcher may already be closed after an error.
+				}
+				watched.delete(dir);
+			}
+		}
+		for (const dir of desiredWatchDirs()) {
+			if (watched.has(dir)) {
+				continue;
+			}
+			let ino: string;
+			try {
+				const stats = statSync(dir);
+				if (!stats.isDirectory()) {
+					continue;
+				}
+				ino = String(stats.ino);
+			} catch {
+				continue;
+			}
+			let handle: WatcherHandle | null = null;
+			const onError = (): void => {
+				if (handle !== null) {
+					try {
+						handle.close();
+					} catch {
+						// Ignore a duplicate error event.
+					}
+					const current = watched.get(dir);
+					if (current?.watcher === handle) {
+						watched.delete(dir);
+					}
+				}
+				reconcile();
+			};
+			try {
+				handle = createWatcher(dir, {
+					onChange: () => {
+						reconcile();
+					},
+					onError,
+				});
+				watched.set(dir, { ino, watcher: handle });
+			} catch {
+				// A transient missing directory is retried by the poll.
+			}
+		}
+	}
+
+	function reconcile(): void {
+		if (stopped) {
+			return;
+		}
+		ensureWatches();
+		const signature = fileSignature();
+		if (signature !== lastSignature) {
+			lastSignature = signature;
+			scheduleReload();
+		}
 	}
 
 	function loadInitial(): void {
-		const configPath = join(paths.configDir, "config.toml");
+		const preSignature = fileSignature();
 		const read = readBoundedRegularFile(configPath, CONFIG_FILE_MAX_BYTES);
-		let parsed: ParsedConfigFile;
 		if (read.kind === "missing") {
-			parsed = { config: defaultParsedConfig(), error: null };
+			appliedConfig = defaultParsedConfig();
+			configError = null;
+			lastAppliedHash = null;
+			lastObservedHash = null;
+			lastPresent = false;
 		} else if (read.kind === "ok") {
-			parsed = parseConfigText(read.text);
-		} else if (read.kind === "not_regular_file") {
-			parsed = invalidConfigFile("not_regular_file");
-		} else if (read.kind === "too_large") {
-			parsed = invalidConfigFile("too_large");
+			if (read.text.length === 0) {
+				appliedConfig = defaultParsedConfig();
+				configError = null;
+				lastAppliedHash = null;
+				lastObservedHash = null;
+				lastPresent = false;
+			} else {
+				const parsed = parseConfigText(read.text);
+				if (parsed.error !== null) {
+					appliedConfig = defaultParsedConfig();
+					configError = parsed.error;
+					lastAppliedHash = null;
+					lastObservedHash = hashText(read.text);
+					lastPresent = true;
+				} else {
+					appliedConfig = parsed.config;
+					configError = null;
+					lastAppliedHash = hashText(read.text);
+					lastObservedHash = lastAppliedHash;
+					lastPresent = true;
+				}
+			}
 		} else {
-			parsed = invalidConfigFile("unreadable");
+			const reason =
+				read.kind === "not_regular_file"
+					? "not_regular_file"
+					: read.kind === "too_large"
+						? "too_large"
+						: "unreadable";
+			appliedConfig = defaultParsedConfig();
+			configError = invalidConfigFile(reason).error;
+			lastAppliedHash = null;
+			lastObservedHash = `invalid-kind:${reason}`;
+			lastPresent = true;
 		}
-		publish(parsed);
+		lastSignature = preSignature;
+		buildSnapshot();
+	}
+
+	function startWatching(): void {
+		if (stopped) {
+			return;
+		}
+		ensureWatches();
+		reconcile();
+		if (pollTimer === null) {
+			pollTimer = setInterval(() => {
+				reconcile();
+			}, POLL_INTERVAL_MS);
+			pollTimer.unref?.();
+		}
+	}
+
+	function stop(): void {
+		stopped = true;
+		clearDebounce();
+		if (pollTimer !== null) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
+		for (const entry of watched.values()) {
+			try {
+				entry.watcher.close();
+			} catch {
+				// Ignore close errors during shutdown.
+			}
+		}
+		watched.clear();
 	}
 
 	function getSnapshot(): ConfigView {
@@ -188,6 +614,8 @@ export function createConfigService(options: ConfigServiceOptions): ConfigServic
 
 	return {
 		loadInitial,
+		startWatching,
+		stop,
 		getSnapshot,
 		getConfig: getSnapshot,
 		getTheme() {

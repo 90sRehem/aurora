@@ -43,6 +43,10 @@ export function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
 	});
 	const configService = createConfigService({ paths: context.paths, now: context.now });
 	configService.loadInitial();
+	configService.startWatching();
+	context.registerShutdownHook(() => {
+		configService.stop();
+	});
 	return {
 		routes: [
 			listProjectsRoute(projectService),

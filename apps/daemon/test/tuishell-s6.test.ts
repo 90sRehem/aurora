@@ -662,6 +662,9 @@ describe("S6 isolated fob worktrees", () => {
 			expect(session.worktree.provider).toBe("git");
 			expect(session.worktree.label).toBe("git");
 			expect(session.worktree.path).toContain("aurora-worktrees");
+			expect(session.worktree.path.startsWith(join(testRoot(), "xdg-data", "aurora-worktrees"))).toBe(
+				true,
+			);
 			const closed = await closeSession(daemon, session.id);
 			expect(closed.worktree?.state).toBe("releasing");
 			await waitFor(async () => {
@@ -949,6 +952,64 @@ describe("S6 isolated fob worktrees", () => {
 			expect(body.error).toBe("nested_repository");
 			expect(body.nestedRepositories).toContain("sub/.git");
 			expect(existsSync(join(sub, ".git"))).toBe(true);
+			const headAfter = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(headAfter).toBe(subHead);
+		});
+	});
+
+	test("discard rejects a clean committed gitlink and preserves its history", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
+			const session = await createIsolated(daemon, projectId);
+			const sub = join(session.worktree.path, "sub");
+			mkdirSync(sub, { recursive: true });
+			runGit(["init", "-q", "-b", "main"], sub);
+			writeFileSync(join(sub, "s.txt"), "one\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-one"],
+				sub,
+			);
+			writeFileSync(join(sub, "s.txt"), "two\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-two"],
+				sub,
+			);
+			const subHead = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			runGit(["add", "sub"], session.worktree.path);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "add-sub"],
+				session.worktree.path,
+			);
+			const status = spawnSync(
+				"git",
+				["-C", session.worktree.path, "status", "--porcelain", "--untracked-files=all"],
+				{ encoding: "utf8" },
+			).stdout;
+			expect(status).toBe("");
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("unlanded");
+			const discard = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({ requestId: `req-gitlink-clean-${Date.now()}` }),
+			});
+			expect(discard.status).toBe(409);
+			const body = (await discard.json()) as {
+				error: string;
+				nestedRepositories?: string[];
+			};
+			expect(body.error).toBe("nested_repository");
+			expect(body.nestedRepositories).toContain("sub/.git");
+			expect(existsSync(join(sub, ".git"))).toBe(true);
+			expect(existsSync(session.worktree.path)).toBe(true);
 			const headAfter = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
 				encoding: "utf8",
 			}).stdout.trim();

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { auditAuroraPath } from "@aurora/runner";
 import {
 	accessSync,
 	constants as fsConstants,
@@ -540,6 +541,20 @@ function parsePorcelainStatus(stdout: string): readonly string[] {
 	return paths;
 }
 
+function parseGitlinkPaths(stdout: string): readonly string[] {
+	const paths: string[] = [];
+	for (const token of stdout.split("\0")) {
+		if (token === "") continue;
+		const tab = token.indexOf("\t");
+		if (tab === -1) continue;
+		const [mode] = token.slice(0, tab).split(" ");
+		if (mode !== "160000") continue;
+		const path = token.slice(tab + 1).replace(/\/+$/, "");
+		if (path !== "") paths.push(path);
+	}
+	return paths;
+}
+
 function parseIgnoredCollapsedPaths(stdout: string): readonly string[] {
 	const tokens = stdout.split("\0");
 	const paths: string[] = [];
@@ -771,6 +786,20 @@ async function inspectIgnored(
 			statusNested.push(`${trimmed}/.git`);
 		}
 	}
+	const gitlinks = await gitRunAsync(["ls-files", "-s", "-z"], {
+		gitDir,
+		workTree: root,
+		timeoutMs: options.budgetMs,
+		maxBytes: 2 * 1024 * 1024,
+	});
+	const gitlinkNested: string[] = [];
+	if (gitlinks.exitCode === 0 && !gitlinks.timedOut && !gitlinks.truncated) {
+		for (const gitlinkPath of parseGitlinkPaths(gitlinks.stdout)) {
+			if (safeLstat(root, `${gitlinkPath}/.git`) !== null) {
+				gitlinkNested.push(`${gitlinkPath}/.git`);
+			}
+		}
+	}
 	return {
 		statusOk,
 		statusBytes,
@@ -778,7 +807,7 @@ async function inspectIgnored(
 		ignoredPaths,
 		disposableDirs: [...disposableSet].toSorted(),
 		entries: state.entries,
-		nestedRepositories: [...new Set([...state.nested, ...statusNested])].toSorted(),
+		nestedRepositories: [...new Set([...state.nested, ...statusNested, ...gitlinkNested])].toSorted(),
 		overflow: state.overflow,
 	};
 }
@@ -1113,6 +1142,7 @@ async function resolveGitWorktreesDir(
 			{ detail: "invalid_worktrees_dir", diagnostic: "worktrees_dir_inside_profile" },
 		);
 	}
+	auditAuroraPath(resolved);
 	return resolved;
 }
 

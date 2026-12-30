@@ -15,6 +15,7 @@ beforeEach(() => {
 	root = mkdtempSync(join(tmpdir(), "aurora-test-"));
 	recorded = [];
 	process.env.HOME = join(root, "home");
+	process.env.XDG_DATA_HOME = join(root, "xdg-data");
 	process.env.AURORA_CONFIG_DIR = join(root, "config");
 	process.env.AURORA_DATA_DIR = join(root, "data");
 	process.env.AURORA_STATE_DIR = join(root, "state");

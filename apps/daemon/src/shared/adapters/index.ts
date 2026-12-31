@@ -9,9 +9,10 @@ import {
 	openSync,
 	readFileSync,
 	readdirSync,
+	statSync,
 	writeSync,
 } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 import {
 	assertEffectPermitOpen,
 	shellTarget,
@@ -23,12 +24,23 @@ import { AppError } from "../errors";
 export type ProjectRoot = {
 	readonly rootPath: string;
 	readonly rootIdentity: string;
+	readonly gitDir?: string | null;
+	readonly commonDir?: string | null;
+	readonly worktree?: {
+		readonly provider: string;
+		readonly leaseId: string;
+		readonly leaseHolder: string;
+	} | null;
 };
 
-export type ProjectRootResolver = (projectId: string | null) => ProjectRoot | null;
+export type ProjectRootResolver = (
+	projectId: string | null,
+	sessionId?: string | null,
+) => ProjectRoot | null;
 
 export type WorkspaceFsOptions = {
 	readonly resolveProject: ProjectRootResolver;
+	readonly getDisposableBlocked?: () => readonly string[];
 	readonly disableOpenAt2?: boolean;
 	readonly logger?: (line: string) => void;
 	readonly syscalls?: {
@@ -157,8 +169,9 @@ function openBeneathRaw(
 	relPath: string,
 	flags: number,
 	mode: number,
+	resolveFlags: bigint = AT_RESOLVE,
 ): { fd: number; errno: number } {
-	const how = new BigUint64Array([BigInt(flags), BigInt(mode), AT_RESOLVE]);
+	const how = new BigUint64Array([BigInt(flags), BigInt(mode), resolveFlags]);
 	const pathBuffer = Buffer.from(`${relPath}\0`, "utf8");
 	const fd = Number(
 		libc.symbols.syscall(SYS_OPENAT2_X64, dirfd, pathBuffer, ptr(how), 24n),
@@ -231,7 +244,7 @@ function assertPermitFor(
 	}
 }
 
-function validateRelPath(relPath: string): void {
+export function validateRelPath(relPath: string): void {
 	if (relPath === "" || isAbsolute(relPath) || relPath.includes("\0")) {
 		throw new AppError(
 			"path_outside_workspace",
@@ -240,12 +253,87 @@ function validateRelPath(relPath: string): void {
 		);
 	}
 	const segments = relPath.split("/");
+	if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+		throw new AppError("path_denied", "The .git path is denied.", 403);
+	}
 	if (segments.includes("..") || segments.includes("") || segments.includes(".")) {
 		throw new AppError(
 			"path_outside_workspace",
 			"The workspace path escapes the registered project.",
 			400,
 		);
+	}
+}
+
+export const OPEN_PATH_FLAG = 0x200000;
+const O_CLOEXEC_FLAG = 0x80000;
+
+export function openProcFdReadOnly(fd: number): number {
+	return openSync(
+		`/proc/self/fd/${fd}`,
+		fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | O_CLOEXEC_FLAG,
+	);
+}
+
+export function openRootDirectory(path: string): { readonly fd: number; readonly errno: number } {
+	try {
+		const fd = openSync(
+			path,
+			fsConstants.O_RDONLY |
+				fsConstants.O_DIRECTORY |
+				fsConstants.O_NOFOLLOW |
+				O_CLOEXEC_FLAG,
+		);
+		return { fd, errno: 0 };
+	} catch (error) {
+		const errno =
+			typeof error === "object" && error !== null && "errno" in error
+				? Number((error as { errno?: unknown }).errno ?? 2)
+				: 2;
+		return { fd: -1, errno: Number.isFinite(errno) ? errno : 2 };
+	}
+}
+
+export function openBeneathConstrained(
+	rootFd: number,
+	relPath: string,
+	flags: number,
+	mode: number,
+	options: { readonly noSymlinks?: boolean; readonly disableOpenAt2?: boolean } = {},
+): { readonly fd: number; readonly errno: number } {
+	if (options.disableOpenAt2 === true || !openAt2Available({ resolveProject: () => null })) {
+		throw new AppError(
+			"workspace_fs_unsupported",
+			"This system does not support openat2 constrained opens.",
+			501,
+		);
+	}
+	if (libcState.kind !== "ok") {
+		throw new AppError(
+			"workspace_fs_unsupported",
+			"This system does not support openat2 constrained opens.",
+			501,
+		);
+	}
+	const resolveFlags =
+		options.noSymlinks === false
+			? RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV
+			: AT_RESOLVE;
+	return openBeneathRaw(libcState.libc, rootFd, relPath, flags, mode, resolveFlags);
+}
+
+function gitPointerOf(rootPath: string): string | null {
+	try {
+		const gitPath = `${rootPath}/.git`;
+		const info = statSync(gitPath);
+		if (info.isDirectory()) return gitPath;
+		const text = readFileSync(gitPath, "utf8");
+		const match = text.match(/^gitdir:\s*(.+)$/m);
+		const target = match?.[1]?.trim() ?? "";
+		if (target === "") return null;
+		return isAbsolute(target) ? resolvePath(target) : resolvePath(rootPath, target);
+	} catch {
+		return null;
 	}
 }
 
@@ -277,6 +365,16 @@ function openVerifiedRoot(root: ProjectRoot): number {
 				"The project root is no longer the registered repository.",
 				409,
 			);
+		}
+		if (root.gitDir !== undefined && root.gitDir !== null) {
+			const pointer = gitPointerOf(root.rootPath);
+			if (pointer === null || pointer !== root.gitDir) {
+				throw new AppError(
+					"project_root_changed",
+					"The project root is no longer the registered repository.",
+					409,
+				);
+			}
 		}
 		return rootFd;
 	} catch (error) {
@@ -470,7 +568,21 @@ export function createWorkspaceFs(options: WorkspaceFsOptions): WorkspaceFs {
 	): T {
 		assertPermitFor(permit, action, relPath);
 		validateRelPath(relPath);
-		const project = options.resolveProject(permit.projectId);
+		if (action === "repo.write") {
+			const blocked = options.getDisposableBlocked?.() ?? [];
+			if (blocked.length > 0) {
+				const segments = relPath.split("/");
+				if (segments.some((segment) => blocked.includes(segment))) {
+					throw new AppError(
+						"path_denied",
+						"Writing into a disposable cache directory is denied.",
+						403,
+						{ reason: "disposable_dir" },
+					);
+				}
+			}
+		}
+		const project = options.resolveProject(permit.projectId, permit.sessionId);
 		if (project === null) {
 			throw new AppError("permit_mismatch", "The permit has no matching project.", 403);
 		}
@@ -649,7 +761,7 @@ export function createShellAdapter(options: ShellAdapterOptions = {}): ShellAdap
 					403,
 				);
 			}
-			const project = options.resolveProject?.(permit.projectId) ?? null;
+			const project = options.resolveProject?.(permit.projectId, permit.sessionId) ?? null;
 			if (project === null) {
 				throw new AppError(
 					"permit_mismatch",
@@ -739,3 +851,26 @@ export {
 	type ShellRunner,
 	type ShellRunnerOptions,
 } from "./shell-runner";
+
+export {
+	createWorktreePool,
+	ignoredManifestSensitivePaths,
+	parseIgnoredManifest,
+	readManifestFromJson,
+	resetWorktreePoolCachesForTests,
+	serializeIgnoredManifest,
+	type AcquireInput,
+	type ConfirmDiscardBody,
+	type ConfirmIgnoredBody,
+	type IgnoredManifest,
+	type IgnoredManifestEntry,
+	type LeaseLiveness,
+	type OrphanLease,
+	type ProbeInput,
+	type ReconcileInput,
+	type ReleaseOptions,
+	type ReleaseOutcome,
+	type WorktreeLease,
+	type WorktreePool,
+	type WorktreeSettings,
+} from "./worktree-pool";

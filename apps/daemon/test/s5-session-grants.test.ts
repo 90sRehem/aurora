@@ -62,6 +62,23 @@ class ScriptedExecutor implements ProviderExecutor {
 	generation(): string {
 		return "scripted:1";
 	}
+
+	modelInfo(modelRef: string) {
+		if (modelRef === "") return null;
+		return {
+			ref: modelRef,
+			name: modelRef,
+			provider: modelRef.split("/")[0] ?? modelRef,
+			contextWindow: 200000,
+			reasoning: true,
+			thinkingLevels: ["low", "medium", "high"] as const,
+			available: true,
+		};
+	}
+
+	listModels() {
+		return [];
+	}
 	async ready(): Promise<void> {}
 	async preflight(): Promise<Awaited<ReturnType<ProviderExecutor["preflight"]>>> {
 		return { ok: true };

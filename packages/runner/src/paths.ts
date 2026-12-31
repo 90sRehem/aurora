@@ -14,7 +14,7 @@ export type AuroraPaths = {
 
 export type PathAuditHook = (path: string) => void;
 
-function auditPath(path: string): void {
+export function auditAuroraPath(path: string): void {
 	const hook = (globalThis as { auroraPathAudit?: PathAuditHook }).auroraPathAudit;
 	if (typeof hook === "function") {
 		hook(path);
@@ -72,7 +72,7 @@ export function resolveAuroraPaths(
 		profileDir,
 		piAuthPath,
 	]) {
-		auditPath(path);
+		auditAuroraPath(path);
 	}
 	return paths;
 }

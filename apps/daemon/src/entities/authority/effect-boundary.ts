@@ -13,12 +13,15 @@ import { AppError, sanitizeMessage } from "../../shared/errors";
 import { newPrefixedId } from "../../shared/ids";
 import { runInSavepoint, unitOfWork, type Store, type TxScope } from "../../shared/store";
 import {
+	findAuditRow,
 	insertAuditRow,
 	listAuditRows,
 	listAuditRowsByOutcome,
 	markReservedUnknown,
+	settleReservedAuditRow,
 	updateAuditRow,
 	type AuditInsert,
+	type AuditOutcome,
 	type EffectAuditRecord,
 } from "./audit";
 import {
@@ -70,6 +73,19 @@ export type EffectBoundary = {
 		input: EffectInput,
 		call: (permit: EffectPermit) => Promise<T>,
 	): Promise<T>;
+	reserveExternal(
+		operationName: string,
+		input: EffectInput,
+		reservedReason?: string | null,
+	): { readonly operationId: string };
+	settleReserved(
+		operationId: string,
+		outcome: AuditOutcome,
+		reason: string | null,
+		settledAt?: string,
+	): number;
+	ageReserved(maxAgeMs: number): number;
+	findEffect(operationId: string): EffectAuditRecord | null;
 	listEffects(): readonly EffectAuditRecord[];
 	listUncertain(): readonly EffectAuditRecord[];
 	recoverReserved(): number;
@@ -623,22 +639,24 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 			);
 		}
 		if (input.origin === "session" && effectEligibility !== undefined) {
+			const query = {
+				sessionId: typeof input.sessionId === "string" ? input.sessionId : null,
+				turnId: typeof input.turnId === "string" ? input.turnId : null,
+				generation: typeof input.generation === "string" ? input.generation : null,
+			};
 			const eligible =
-				typeof input.sessionId === "string" &&
-				typeof input.turnId === "string" &&
-				typeof input.generation === "string" &&
-				effectEligibility.isEligible({
-					sessionId: input.sessionId,
-					turnId: input.turnId,
-					generation: input.generation,
-				});
+				query.sessionId !== null &&
+				query.turnId !== null &&
+				query.generation !== null &&
+				effectEligibility.isEligible(query);
 			if (!eligible) {
+				const reason = effectEligibility.ineligibilityReason?.(query) ?? "session_not_eligible";
 				refuseImmediately(
 					operationName,
 					input,
 					definition,
 					new BoundaryRefusal(
-						"session_not_eligible",
+						reason,
 						"The session turn is no longer eligible for effects.",
 						409,
 					),
@@ -821,6 +839,171 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		return result;
 	}
 
+	function reserveExternal(
+		operationName: string,
+		input: EffectInput,
+		reservedReason: string | null = null,
+	): { readonly operationId: string } {
+		const op = lookupOperation(operationName);
+		if (op === null) {
+			refuseImmediately(
+				operationName,
+				input,
+				null,
+				new BoundaryRefusal(
+					"unknown_operation",
+					"The operation is not in the operation catalog.",
+					400,
+				),
+			);
+		}
+		const definition: OperationDefinition = op;
+		if (!definition.allowedOrigins.includes(input.origin)) {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"origin_not_allowed",
+					"The effect origin is not allowed for this operation.",
+					403,
+				),
+			);
+		}
+		if (definition.mode !== "external") {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"operation_mode_mismatch",
+					"The operation is not an external effect operation.",
+					400,
+				),
+			);
+		}
+		if (isStopping?.() === true) {
+			refuseImmediately(
+				operationName,
+				input,
+				definition,
+				new BoundaryRefusal(
+					"daemon_stopping",
+					"The daemon is stopping and no new effects may start.",
+					503,
+				),
+			);
+		}
+		const target = definition.deriveTarget(input);
+		const operationId = newOperationId();
+		const createdAt = now().toISOString();
+		const projectId = input.projectId ?? null;
+		const sessionId = input.sessionId ?? null;
+		const contextState = createEffectContext({
+			operationId,
+			action: definition.action,
+			capability: definition.capability,
+			origin: input.origin,
+			canonicalTarget: target,
+			projectId,
+			sessionId,
+		});
+		try {
+			unitOfWork(
+				store,
+				(tx) => {
+					insertAuditRow(contextState.context, tx, {
+						operationId,
+						origin: input.origin,
+						action: definition.action,
+						target,
+						grantId: null,
+						outcome: "reserved",
+						reason: reservedReason,
+						createdAt,
+						settledAt: null,
+					});
+				},
+				hookOptions,
+			);
+		} finally {
+			contextState.close();
+		}
+		return { operationId };
+	}
+
+	function settleReserved(
+		operationId: string,
+		outcome: AuditOutcome,
+		reason: string | null,
+		settledAt?: string,
+	): number {
+		const at = settledAt ?? now().toISOString();
+		const contextState = createEffectContext({
+			operationId,
+			action: "owner.run_yourself",
+			capability: "none",
+			origin: "operator",
+			canonicalTarget: `effect_audit:${operationId}`,
+			projectId: null,
+			sessionId: null,
+		});
+		try {
+			return unitOfWork(
+				store,
+				(tx) => settleReservedAuditRow(contextState.context, tx, operationId, outcome, reason, at),
+				hookOptions,
+			);
+		} finally {
+			contextState.close();
+		}
+	}
+
+	function ageReserved(maxAgeMs: number): number {
+		const nowMs = now().getTime();
+		const settledAt = now().toISOString();
+		return unitOfWork(
+			store,
+			(tx) => {
+				const rows = listAuditRowsByOutcome(tx, "reserved");
+				let aged = 0;
+				for (const row of rows) {
+					const createdMs = Date.parse(row.createdAt);
+					if (!Number.isFinite(createdMs) || createdMs > nowMs - maxAgeMs) {
+						continue;
+					}
+					const contextState = createEffectContext({
+						operationId: row.operationId,
+						action: row.action,
+						capability: "none",
+						origin: row.origin,
+						canonicalTarget: row.target,
+						projectId: null,
+						sessionId: null,
+					});
+					try {
+						aged += settleReservedAuditRow(
+							contextState.context,
+							tx,
+							row.operationId,
+							"unknown",
+							"reserved_expired",
+							settledAt,
+						);
+					} finally {
+						contextState.close();
+					}
+				}
+				return aged;
+			},
+			hookOptions,
+		);
+	}
+
+	function findEffect(operationId: string): EffectAuditRecord | null {
+		return unitOfWork(store, (tx) => findAuditRow(tx, operationId));
+	}
+
 	function listEffects(): readonly EffectAuditRecord[] {
 		return unitOfWork(store, (tx) => listAuditRows(tx));
 	}
@@ -848,7 +1031,17 @@ export function createEffectBoundary(options: EffectBoundaryOptions): EffectBoun
 		}
 	}
 
-	return { run, runExternal, listEffects, listUncertain, recoverReserved };
+	return {
+		run,
+		runExternal,
+		reserveExternal,
+		settleReserved,
+		ageReserved,
+		findEffect,
+		listEffects,
+		listUncertain,
+		recoverReserved,
+	};
 }
 
 export function defaultNewOperationId(): string {

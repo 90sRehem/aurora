@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export const DEFAULT_DAEMON_PORT = 47615;
 
@@ -185,6 +185,7 @@ export type ThemeSource = z.infer<typeof ThemeSourceSchema>;
 
 export const ThemeViewSchema = z.strictObject({
 	activeTheme: z.string(),
+	name: z.string().min(1),
 	source: ThemeSourceSchema,
 	mode: ThemeModeSchema,
 	palette: ThemePaletteSchema,
@@ -216,11 +217,26 @@ export const BackgroundViewSchema = z.strictObject({
 	surfaces: BackgroundSurfacesSchema,
 });
 
+export const LeaderUiSchema = z.enum(["both", "hints", "which-key"]);
+export type LeaderUi = z.infer<typeof LeaderUiSchema>;
+
+export const WorkspaceViewSchema = z.strictObject({
+	projectsRoot: z.string(),
+});
+export const UiViewSchema = z.strictObject({
+	leaderUi: LeaderUiSchema,
+	terminalTimeoutSeconds: z.number().int(),
+});
+export type WorkspaceView = z.infer<typeof WorkspaceViewSchema>;
+export type UiView = z.infer<typeof UiViewSchema>;
+
 export const ConfigViewSchema = z.strictObject({
 	revision: z.number().int(),
 	theme: ThemeViewSchema,
 	background: BackgroundViewSchema,
 	keymap: z.record(z.string(), z.record(z.string(), z.array(z.string()))),
+	workspace: WorkspaceViewSchema,
+	ui: UiViewSchema,
 	overrideActive: z.boolean(),
 	errors: z.array(ConfigErrorSchema),
 });
@@ -264,8 +280,49 @@ export const ConfigFileSchema = z.strictObject({
 		})
 		.optional(),
 	keybindings: z.record(z.string(), z.unknown()).optional(),
+	workspace: z
+		.strictObject({
+			projects_root: z.string().optional(),
+		})
+		.optional(),
+	ui: z
+		.strictObject({
+			leader_ui: z.string().optional(),
+			terminal_timeout_seconds: z.number().optional(),
+		})
+		.optional(),
+	sessions: z
+		.strictObject({
+			silent_after_seconds: z.number().optional(),
+		})
+		.optional(),
+	worktrees: z
+		.strictObject({
+			disposable_ignored: z.array(z.string()).optional(),
+			disposable_policy: z.string().optional(),
+		})
+		.optional(),
 });
 export type ConfigFile = z.infer<typeof ConfigFileSchema>;
+
+export const DEFAULT_PROJECTS_ROOT = "~/Projects";
+export const DEFAULT_LEADER_UI = "both";
+export const DEFAULT_TERMINAL_TIMEOUT_SECONDS = 600;
+export const DEFAULT_SILENT_AFTER_SECONDS = 120;
+export const DEFAULT_DISPOSABLE_POLICY = "clean";
+export const DEFAULT_DISPOSABLE_IGNORED = [
+	"node_modules",
+	".turbo",
+	".next",
+	".nuxt",
+	".svelte-kit",
+	".parcel-cache",
+	".vite",
+	"__pycache__",
+	".pytest_cache",
+	".mypy_cache",
+	".ruff_cache",
+] as const;
 
 export type ContractsPackage = "@aurora/contracts";
 
@@ -286,6 +343,44 @@ export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 export const ExecutorStateSchema = z.enum(["ready", "forking", "diverged"]);
 export type ExecutorState = z.infer<typeof ExecutorStateSchema>;
 
+export const AgentStateSchema = z.enum([
+	"working",
+	"silent",
+	"needs_input",
+	"done",
+	"idle",
+	"errored",
+	"limit_reached",
+]);
+export type AgentState = z.infer<typeof AgentStateSchema>;
+
+export const ContextZoneSchema = z.enum(["smart", "warm", "dumb"]);
+export const ContextViewSchema = z.strictObject({
+	tokens: z.number().int().nonnegative(),
+	window: z.number().int().positive(),
+	percent: z.number().int().nonnegative(),
+	zone: ContextZoneSchema,
+});
+export type SessionContextView = z.infer<typeof ContextViewSchema>;
+
+export const WorktreeProviderSchema = z.enum(["fob", "git"]);
+export const WorktreeStateSchema = z.enum([
+	"leased",
+	"releasing",
+	"discarding",
+	"released",
+	"preserved",
+	"lost",
+]);
+export const WorktreeViewSchema = z.strictObject({
+	provider: WorktreeProviderSchema,
+	path: z.string(),
+	label: z.string(),
+	state: WorktreeStateSchema,
+	reason: z.string().nullable(),
+});
+export type WorktreeView = z.infer<typeof WorktreeViewSchema>;
+
 export const SessionSchema = z.strictObject({
 	id: z.string(),
 	projectId: z.string().nullable(),
@@ -303,6 +398,10 @@ export const SessionSchema = z.strictObject({
 	lastActiveAt: z.string(),
 	createdAt: z.string(),
 	closedAt: z.string().nullable(),
+	settled: z.boolean(),
+	agentState: AgentStateSchema,
+	context: ContextViewSchema.nullable(),
+	worktree: WorktreeViewSchema.nullable(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -312,6 +411,7 @@ export const CreateSessionRequestSchema = z.strictObject({
 	title: z.string().min(1).max(160).optional(),
 	modelRef: z.string().regex(SESSION_MODEL_REF_PATTERN).optional(),
 	thinkingLevel: ThinkingLevelSchema.optional(),
+	worktree: z.enum(["none", "isolated"]).optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
 
@@ -321,6 +421,7 @@ export const UpdateSessionRequestSchema = z
 		modelRef: z.string().regex(SESSION_MODEL_REF_PATTERN).optional(),
 		thinkingLevel: ThinkingLevelSchema.optional(),
 		permissionMode: PermissionModeSchema.optional(),
+		settled: z.boolean().optional(),
 	})
 	.refine((value) => Object.keys(value).length > 0, {
 		message: "At least one field is required.",
@@ -329,6 +430,84 @@ export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
 
 export const SessionResponseSchema = z.strictObject({ session: SessionSchema });
 export const SessionListResponseSchema = z.strictObject({ sessions: z.array(SessionSchema) });
+
+export const HandoffRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+});
+export type HandoffRequest = z.infer<typeof HandoffRequestSchema>;
+
+export const HandoffResponseSchema = z.strictObject({ turnId: z.string().min(1) });
+export type HandoffResponse = z.infer<typeof HandoffResponseSchema>;
+
+export const ModelInfoSchema = z.strictObject({
+	ref: z.string().min(1),
+	name: z.string(),
+	provider: z.string().min(1),
+	contextWindow: z.number().int().positive(),
+	reasoning: z.boolean(),
+	thinkingLevels: z.array(z.enum(["low", "medium", "high"])),
+	available: z.boolean(),
+});
+export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+export const ModelListResponseSchema = z.strictObject({ models: z.array(ModelInfoSchema) });
+export type ModelListResponse = z.infer<typeof ModelListResponseSchema>;
+
+export const WorktreeReleaseRequestSchema = z.strictObject({
+	discardIgnored: z.boolean().optional(),
+	confirmDigest: z.string().min(1).optional(),
+});
+export type WorktreeReleaseRequest = z.infer<typeof WorktreeReleaseRequestSchema>;
+
+export const WorktreeReleaseResponseSchema = z.strictObject({ session: SessionSchema });
+export type WorktreeReleaseResponse = z.infer<typeof WorktreeReleaseResponseSchema>;
+
+export const WorktreeDiscardRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+	confirmPath: z.string().min(1).optional(),
+	confirmDigest: z.string().min(1).optional(),
+});
+export type WorktreeDiscardRequest = z.infer<typeof WorktreeDiscardRequestSchema>;
+
+export const WorktreeDiscardResponseSchema = z.strictObject({
+	session: SessionSchema,
+	recoveryRef: z.string().min(1),
+});
+export type WorktreeDiscardResponse = z.infer<typeof WorktreeDiscardResponseSchema>;
+
+export const RunYourselfRequestSchema = z.strictObject({
+	requestId: z.string().min(8).max(128),
+	seq: z.number().int().min(1).max(999999999999999),
+	commandSha256: z.string().regex(/^[0-9a-f]{64}$/),
+	root: z.string().min(1),
+});
+export type RunYourselfRequest = z.infer<typeof RunYourselfRequestSchema>;
+
+export const RunYourselfResponseSchema = z.strictObject({
+	operationId: z.string().min(1),
+	command: z.string(),
+	root: z.string().min(1),
+});
+export type RunYourselfResponse = z.infer<typeof RunYourselfResponseSchema>;
+
+export const RunYourselfResultRequestSchema = z.strictObject({
+	exitCode: z.number().int(),
+});
+export type RunYourselfResultRequest = z.infer<typeof RunYourselfResultRequestSchema>;
+
+export const RunYourselfResultResponseSchema = z.strictObject({
+	outcome: z.enum(["completed", "failed"]),
+});
+export type RunYourselfResultResponse = z.infer<typeof RunYourselfResultResponseSchema>;
+
+export const SessionRootResponseSchema = z.strictObject({
+	root: z.strictObject({
+		kind: z.enum(["worktree", "project", "cwd"]),
+		path: z.string(),
+		label: z.string(),
+	}),
+});
+export type SessionRootResponse = z.infer<typeof SessionRootResponseSchema>;
 
 export const TurnStatusSchema = z.enum([
 	"queued",
@@ -349,6 +528,7 @@ export const TurnErrorReasonSchema = z.enum([
 	"daemon_restart",
 	"session_closed",
 	"approval_delivery_failed",
+	"worktree_lost",
 ]);
 export type TurnErrorReason = z.infer<typeof TurnErrorReasonSchema>;
 
@@ -405,7 +585,15 @@ export const InterruptPayloadSchema = z.strictObject({
 	text: z.string(),
 	partial: z.literal(true),
 });
-export const NoticePayloadSchema = z.strictObject({ code: z.string(), text: z.string() });
+export const NoticePayloadSchema = z.strictObject({
+	code: z.string(),
+	text: z.string(),
+	reason: z.string().optional(),
+	sessionId: z.string().optional(),
+	requestId: z.string().optional(),
+	fromSessionId: z.string().optional(),
+	summary: z.string().optional(),
+});
 export const DiffCardPayloadSchema = z.strictObject({
 	title: z.string(),
 	diff: z.string(),
@@ -579,6 +767,12 @@ export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 export const ApprovalResolutionActionSchema = z.enum(["approve", "deny", "reply"]);
 export type ApprovalResolutionAction = z.infer<typeof ApprovalResolutionActionSchema>;
 
+export const ApprovalRootSchema = z.strictObject({
+	kind: z.enum(["worktree", "project", "cwd"]),
+	path: z.string(),
+});
+export type ApprovalRoot = z.infer<typeof ApprovalRootSchema>;
+
 export const ApprovalSchema = z.strictObject({
 	id: z.string(),
 	kind: ApprovalKindSchema,
@@ -597,6 +791,9 @@ export const ApprovalSchema = z.strictObject({
 	resolvedAt: z.string().nullable(),
 	createdAt: z.string(),
 	rev: z.number().int().nonnegative(),
+	allowedScopes: z.array(GrantScopeSchema),
+	root: ApprovalRootSchema,
+	digest: z.string(),
 });
 export type Approval = z.infer<typeof ApprovalSchema>;
 
@@ -613,6 +810,7 @@ export const ResolveApprovalRequestSchema = z
 		optionId: z.string().min(1).optional(),
 		note: z.string().min(1).max(2000).optional(),
 		grantScope: GrantScopeSchema.optional(),
+		digest: z.string().min(1),
 	})
 	.superRefine((value, context) => {
 		if (value.grantScope !== undefined && value.action !== "approve") {

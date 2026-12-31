@@ -1,8 +1,18 @@
+import { homedir } from "node:os";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { parse } from "smol-toml";
 import {
 	ConfigFileSchema,
+	DEFAULT_DISPOSABLE_IGNORED,
+	DEFAULT_DISPOSABLE_POLICY,
+	DEFAULT_LEADER_UI,
+	DEFAULT_PROJECTS_ROOT,
+	DEFAULT_SILENT_AFTER_SECONDS,
+	DEFAULT_TERMINAL_TIMEOUT_SECONDS,
 	type BackgroundSurfaces,
 	type ConfigError,
+	type LeaderUi,
 	type ThemeName,
 } from "@aurora/contracts";
 import { validateKeybindings } from "@aurora/domain";
@@ -16,6 +26,12 @@ export type ParsedConfigData = {
 	readonly rawBackground: string | null;
 	readonly surfaces: BackgroundSurfaces;
 	readonly keybindingOverrides: Record<string, Record<string, string[]>>;
+	readonly projectsRoot: string;
+	readonly leaderUi: LeaderUi;
+	readonly terminalTimeoutSeconds: number;
+	readonly silentAfterSeconds: number;
+	readonly disposableIgnored: readonly string[];
+	readonly disposablePolicy: "clean" | "keep";
 };
 
 export type ParsedConfigFile = {
@@ -23,11 +39,16 @@ export type ParsedConfigFile = {
 	readonly error: ConfigError | null;
 };
 
+export type ConfigParseOptions = {
+	readonly homeDir?: string;
+	readonly profileDir?: string;
+};
+
 export function defaultSurfaceConfig(): BackgroundSurfaces {
 	return {
 		sidebar: {
-			left: { background: "", visible: true, width: 30 },
-			right: { background: "", visible: true, width: 30 },
+			left: { background: "", visible: true, width: 26 },
+			right: { background: "", visible: true, width: 42 },
 		},
 		center: { background: "" },
 		status_bar: { background: "" },
@@ -41,6 +62,12 @@ export function defaultParsedConfig(): ParsedConfigData {
 		rawBackground: null,
 		surfaces: defaultSurfaceConfig(),
 		keybindingOverrides: {},
+		projectsRoot: DEFAULT_PROJECTS_ROOT,
+		leaderUi: DEFAULT_LEADER_UI,
+		terminalTimeoutSeconds: DEFAULT_TERMINAL_TIMEOUT_SECONDS,
+		silentAfterSeconds: DEFAULT_SILENT_AFTER_SECONDS,
+		disposableIgnored: [...DEFAULT_DISPOSABLE_IGNORED],
+		disposablePolicy: DEFAULT_DISPOSABLE_POLICY,
 	};
 }
 
@@ -79,7 +106,107 @@ function safeValidationMessage(code: string, key: string): string {
 	return key === "" ? "Invalid configuration value." : `Invalid value for ${key}.`;
 }
 
-function parseErrorResult(text: string): ParsedConfigFile {
+function failure(key: string, message: string): ParsedConfigFile {
+	return {
+		config: defaultParsedConfig(),
+		error: { code: "config_invalid", key, message: sanitizeMessage(message) },
+	};
+}
+
+function realPathOrResolved(path: string): string {
+	if (!existsSync(path)) {
+		return resolve(path);
+	}
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+function isSameOrAncestor(ancestor: string, candidate: string): boolean {
+	return (
+		ancestor === candidate ||
+		ancestor === "/" ||
+		candidate.startsWith(`${ancestor}${sep}`)
+	);
+}
+
+export function expandProjectsRoot(raw: string, home: string): string {
+	if (raw === "~") {
+		return resolve(home);
+	}
+	if (raw.startsWith("~/")) {
+		return resolve(home, raw.slice(2));
+	}
+	return resolve(raw);
+}
+
+export function validateProjectsRoot(
+	raw: string,
+	options: ConfigParseOptions = {},
+): string | null {
+	const home = resolve(options.homeDir ?? process.env.HOME ?? homedir());
+	if (raw === "" || !(raw === "~" || raw.startsWith("~/") || isAbsolute(raw))) {
+		return "Invalid projects_root path.";
+	}
+	const resolved = expandProjectsRoot(raw, home);
+	const real = realPathOrResolved(resolved);
+	const homeReal = realPathOrResolved(home);
+	const profileDir = options.profileDir;
+	const profileReal = profileDir === undefined ? null : realPathOrResolved(resolve(profileDir));
+	if (real === "/" || real === homeReal || isSameOrAncestor(real, homeReal)) {
+		return "projects_root cannot be /, $HOME or an ancestor of $HOME.";
+	}
+	if (
+		profileReal !== null &&
+		(isSameOrAncestor(real, profileReal) || isSameOrAncestor(profileReal, real))
+	) {
+		return "projects_root cannot equal or contain the Aurora profile directory.";
+	}
+	for (const sensitiveName of [".ssh", ".aws", ".gnupg", ".pi"]) {
+		const sensitive = join(homeReal, sensitiveName);
+		if (isSameOrAncestor(real, sensitive)) {
+			return "projects_root cannot contain a credential directory.";
+		}
+	}
+	return null;
+}
+
+const FORBIDDEN_DISPOSABLE_NAMES: ReadonlySet<string> = new Set([
+	"",
+	".",
+	"..",
+	".git",
+	".specs",
+	".design",
+	".agents",
+	".claude",
+	".pi",
+	".ssh",
+	".aws",
+	".gnupg",
+]);
+
+export function validateDisposableIgnored(entries: readonly string[]): string | null {
+	for (const entry of entries) {
+		if (entry.trim() !== entry) {
+			return "disposable_ignored entries must not have surrounding whitespace.";
+		}
+		if (
+			entry.includes("/") ||
+			entry.includes("\\") ||
+			/[*?[\]{}]/.test(entry) ||
+			FORBIDDEN_DISPOSABLE_NAMES.has(entry) ||
+			entry.startsWith(".env")
+		) {
+			return "disposable_ignored holds single exact directory names only.";
+		}
+	}
+	return null;
+}
+
+function parseErrorResult(text: string, options: ConfigParseOptions): ParsedConfigFile {
 	let parsed: unknown;
 	try {
 		parsed = parse(text);
@@ -99,10 +226,10 @@ function parseErrorResult(text: string): ParsedConfigFile {
 		}
 		return { config: defaultParsedConfig(), error: configError };
 	}
-	return validateParsedToml(parsed);
+	return validateParsedToml(parsed, options);
 }
 
-function validateParsedToml(parsed: unknown): ParsedConfigFile {
+function validateParsedToml(parsed: unknown, options: ConfigParseOptions): ParsedConfigFile {
 	const result = ConfigFileSchema.safeParse(parsed);
 	if (!result.success) {
 		const issue = result.error.issues[0];
@@ -127,14 +254,58 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 	const data = result.data;
 	const keybindings = validateKeybindings(data.keybindings);
 	if (!keybindings.ok) {
-		return {
-			config: defaultParsedConfig(),
-			error: {
-				code: "config_invalid",
-				key: sanitizeMessage(keybindings.key),
-				message: sanitizeMessage(keybindings.message),
-			},
-		};
+		return failure(sanitizeMessage(keybindings.key), keybindings.message);
+	}
+
+	const projectsRoot = data.workspace?.projects_root ?? DEFAULT_PROJECTS_ROOT;
+	const projectsRootError = validateProjectsRoot(projectsRoot, options);
+	if (projectsRootError !== null) {
+		return failure("workspace.projects_root", projectsRootError);
+	}
+
+	const rawLeaderUi = data.ui?.leader_ui ?? DEFAULT_LEADER_UI;
+	if (rawLeaderUi !== "both" && rawLeaderUi !== "hints" && rawLeaderUi !== "which-key") {
+		return failure("ui.leader_ui", "leader_ui must be both, hints or which-key.");
+	}
+	const rawTerminalTimeout =
+		data.ui?.terminal_timeout_seconds ?? DEFAULT_TERMINAL_TIMEOUT_SECONDS;
+	if (
+		typeof rawTerminalTimeout !== "number" ||
+		!Number.isInteger(rawTerminalTimeout) ||
+		rawTerminalTimeout < 30 ||
+		rawTerminalTimeout > 86400
+	) {
+		return failure(
+			"ui.terminal_timeout_seconds",
+			"terminal_timeout_seconds must be an integer between 30 and 86400.",
+		);
+	}
+	const rawSilentAfter = data.sessions?.silent_after_seconds ?? DEFAULT_SILENT_AFTER_SECONDS;
+	if (
+		typeof rawSilentAfter !== "number" ||
+		!Number.isInteger(rawSilentAfter) ||
+		rawSilentAfter < 30 ||
+		rawSilentAfter > 3600
+	) {
+		return failure(
+			"sessions.silent_after_seconds",
+			"silent_after_seconds must be an integer between 30 and 3600.",
+		);
+	}
+	const rawDisposableIgnored =
+		data.worktrees?.disposable_ignored === undefined
+			? [...DEFAULT_DISPOSABLE_IGNORED]
+			: data.worktrees.disposable_ignored;
+	const disposableError = validateDisposableIgnored(rawDisposableIgnored);
+	if (disposableError !== null) {
+		return failure("worktrees.disposable_ignored", disposableError);
+	}
+	const rawDisposablePolicy = data.worktrees?.disposable_policy ?? DEFAULT_DISPOSABLE_POLICY;
+	if (rawDisposablePolicy !== "clean" && rawDisposablePolicy !== "keep") {
+		return failure(
+			"worktrees.disposable_policy",
+			"disposable_policy must be clean or keep.",
+		);
 	}
 
 	const surfaces = defaultSurfaceConfig();
@@ -144,12 +315,12 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 	surfaces.sidebar.left = {
 		background: normalizeSurfaceBackground(left?.background ?? ""),
 		visible: left?.visible ?? true,
-		width: left?.width ?? 30,
+		width: left?.width ?? 26,
 	};
 	surfaces.sidebar.right = {
 		background: normalizeSurfaceBackground(right?.background ?? ""),
 		visible: right?.visible ?? true,
-		width: right?.width ?? 30,
+		width: right?.width ?? 42,
 	};
 	surfaces.center = {
 		background: normalizeSurfaceBackground(data.appearance?.center?.background ?? ""),
@@ -168,16 +339,24 @@ function validateParsedToml(parsed: unknown): ParsedConfigFile {
 			rawBackground,
 			surfaces,
 			keybindingOverrides: keybindings.value,
+			projectsRoot,
+			leaderUi: rawLeaderUi,
+			terminalTimeoutSeconds: rawTerminalTimeout,
+			silentAfterSeconds: rawSilentAfter,
+			disposableIgnored: [...rawDisposableIgnored],
+			disposablePolicy: rawDisposablePolicy,
 		},
 		error: null,
 	};
 }
 
-export function parseConfigText(text: string): ParsedConfigFile {
-	return parseErrorResult(text);
+export function parseConfigText(text: string, options: ConfigParseOptions = {}): ParsedConfigFile {
+	return parseErrorResult(text, options);
 }
 
-export function invalidConfigFile(reason: "not_regular_file" | "too_large" | "unreadable"): ParsedConfigFile {
+export function invalidConfigFile(
+	reason: "not_regular_file" | "too_large" | "unreadable",
+): ParsedConfigFile {
 	const message =
 		reason === "not_regular_file"
 			? "Configuration file is not a regular file (not_regular_file)."

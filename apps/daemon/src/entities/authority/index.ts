@@ -72,10 +72,12 @@ export {
 	type LiveAlwaysQuery,
 } from "./grants";
 export {
+	findAuditRow,
 	insertAuditRow,
 	listAuditRows,
 	listAuditRowsByOutcome,
 	markReservedUnknown,
+	settleReservedAuditRow,
 	updateAuditRow,
 	type AuditInsert,
 	type AuditOutcome,
@@ -122,6 +124,19 @@ export type Authority = {
 		input: EffectInput,
 		call: (permit: EffectPermit) => Promise<T>,
 	): Promise<T>;
+	reserveExternal(
+		operationName: string,
+		input: EffectInput,
+		reservedReason?: string | null,
+	): { readonly operationId: string };
+	settleReserved(
+		operationId: string,
+		outcome: "completed" | "failed" | "unknown" | "refused",
+		reason: string | null,
+		settledAt?: string,
+	): number;
+	ageReserved(maxAgeMs: number): number;
+	findEffect(operationId: string): EffectAuditRecord | null;
 	listEffects(): readonly EffectAuditRecord[];
 	listUncertain(): readonly EffectAuditRecord[];
 	recoverReserved(): number;
@@ -262,6 +277,10 @@ export function createAuthority(options: AuthorityOptions): Authority {
 	return {
 		run: boundary.run,
 		runExternal: boundary.runExternal,
+		reserveExternal: boundary.reserveExternal,
+		settleReserved: boundary.settleReserved,
+		ageReserved: boundary.ageReserved,
+		findEffect: boundary.findEffect,
 		listEffects: boundary.listEffects,
 		listUncertain: boundary.listUncertain,
 		recoverReserved: boundary.recoverReserved,

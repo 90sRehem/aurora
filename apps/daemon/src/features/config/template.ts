@@ -54,6 +54,20 @@ export function configInitTemplate(): string {
 		"# [appearance.status_bar]",
 		'# background = ""',
 		"",
+		"# [workspace]",
+		'# projects_root = "~/Projects"',
+		"",
+		"# [ui]",
+		'# leader_ui = "both" # both, hints or which-key',
+		"# terminal_timeout_seconds = 600",
+		"",
+		"# [sessions]",
+		"# silent_after_seconds = 120",
+		"",
+		"# [worktrees]",
+		"# disposable_ignored = [\"node_modules\", \".turbo\", \".next\", \".nuxt\", \".svelte-kit\", \".parcel-cache\", \".vite\", \"__pycache__\", \".pytest_cache\", \".mypy_cache\", \".ruff_cache\"]",
+		'# disposable_policy = "clean" # clean or keep',
+		"",
 	];
 	for (const scope of KEYBIND_SCOPES) {
 		lines.push(`# [keybindings.${scope}]`);

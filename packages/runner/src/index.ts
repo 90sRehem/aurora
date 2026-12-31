@@ -1,4 +1,5 @@
 export {
+	auditAuroraPath,
 	nearestExistingAncestor,
 	resolveAuroraPaths,
 	type AuroraPaths,

@@ -25,12 +25,12 @@ describe("aurora keybinds doctor", () => {
 		expect(result.code).toBe(0);
 		expect(result.stderr).toBe("");
 		expect(result.stdout).toContain("[global]");
-		expect(result.stdout).toContain("command_bar = ctrl+k");
+		expect(result.stdout).toContain("command_bar = ctrl+p");
 		expect(result.stdout).toContain("quit = q");
 		expect(result.stdout).toContain("[approvals]");
 		expect(result.stdout).toContain("approve = a");
 		expect(result.stdout).toContain("[chat]");
-		expect(result.stdout).toContain("newline = shift+enter");
+		expect(result.stdout).toContain("newline = shift+enter, alt+enter");
 		expect(result.stdout).not.toContain("clash");
 		expect(result.stdout).not.toContain("shadowed_by_global");
 	});
@@ -75,6 +75,7 @@ describe("aurora keybinds doctor", () => {
 		const findings = lines.filter((line) => !line.startsWith("[") && !line.includes(" = "));
 		expect(findings).toEqual([
 			"clash scope=global chord=ctrl+k actions=command_bar, focus_approvals, quit",
+			"shadowed_by_global scope=navigation chord=a actions=which_key, register_project",
 			"shadowed_by_global scope=approvals chord=a actions=which_key, deny",
 			"shadowed_by_global scope=approvals chord=ctrl+k actions=command_bar, focus_approvals, quit, approve",
 			"shadowed_by_global scope=chat chord=a actions=which_key, send",

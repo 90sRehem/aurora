@@ -69,3 +69,58 @@ export const sessionMigrations: readonly Migration[] = [
 		],
 	},
 ];
+
+export const sessionWorktreeMigrations: readonly Migration[] = [
+	{
+		version: 9,
+		name: "session_worktree_and_settled",
+		statements: [
+			`ALTER TABLE session ADD COLUMN worktree_provider TEXT NULL CHECK (worktree_provider IN ('fob','git'));`,
+			`ALTER TABLE session ADD COLUMN worktree_path TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_label TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_lease_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_lease_holder TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_root_identity TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_git_dir TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_common_dir TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_base_sha TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_ignored_manifest TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN worktree_state TEXT NULL CHECK (worktree_state IN ('leased','releasing','discarding','released','preserved','lost'));`,
+			`ALTER TABLE session ADD COLUMN worktree_reason TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_turn_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_request_id TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN handoff_requested_at TEXT NULL;`,
+			`ALTER TABLE session ADD COLUMN settled_at TEXT NULL;`,
+			`CREATE UNIQUE INDEX idx_session_worktree_live_lease ON session (worktree_lease_id) WHERE worktree_state IN ('leased','releasing','discarding','preserved');`,
+			`CREATE INDEX idx_session_worktree_path ON session (worktree_path) WHERE worktree_path IS NOT NULL;`,
+		],
+	},
+	{
+		version: 10,
+		name: "session_turn_worktree_lost",
+		foreignKeys: "off",
+		statements: [
+			`CREATE TABLE session_turn_new (
+				id TEXT PRIMARY KEY,
+				session_id TEXT NOT NULL REFERENCES session(id),
+				status TEXT NOT NULL CHECK (status IN ('queued','running','recovering','confirmed','interrupted','refused')),
+				model_ref TEXT NOT NULL,
+				thinking_level TEXT NOT NULL CHECK (thinking_level IN ('off','low','medium','high')),
+				provider_calls INTEGER NOT NULL DEFAULT 0 CHECK (provider_calls IN (0,1)),
+				error_reason TEXT NULL CHECK (error_reason IN ('executor_lost','provider_failed','provider_not_configured','provider_auth_expired','aborted','daemon_restart','session_closed','approval_delivery_failed','worktree_lost')),
+				executor_generation TEXT NULL,
+				executor_ref TEXT NULL,
+				usage_json TEXT NULL,
+				rev INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				started_at TEXT NULL,
+				finished_at TEXT NULL
+			);`,
+			`INSERT INTO session_turn_new SELECT * FROM session_turn;`,
+			`DROP TABLE session_turn;`,
+			`ALTER TABLE session_turn_new RENAME TO session_turn;`,
+			`CREATE INDEX idx_session_turn_session_created ON session_turn (session_id, created_at);`,
+			`CREATE UNIQUE INDEX idx_session_turn_one_active ON session_turn (session_id) WHERE status IN ('running','recovering');`,
+		],
+	},
+];

@@ -10,6 +10,7 @@ import {
 	findSessionById,
 	findTurnById,
 	sessionMigrations,
+	sessionWorktreeMigrations,
 } from "../entities/session";
 import { themeOverrideMigrations } from "../entities/theme-override";
 import {
@@ -25,6 +26,13 @@ import {
 	listApprovalsRoute,
 	resolveApprovalRoute,
 } from "../features/approval-queue";
+import { createDaemonEventsRoute } from "../features/daemon-events";
+import {
+	createWorkspaceFilesService,
+	fileContentRoute,
+	listFilesRoute,
+	sessionRootRoute,
+} from "../features/workspace-files";
 import {
 	abortSessionRoute,
 	closeSessionRoute,
@@ -33,10 +41,18 @@ import {
 	forkSessionRoute,
 	listSessionsRoute,
 	recoverApprovalsBeforeBind,
+	recoverHandoffsBeforeBind,
 	recoverSessionsBeforeBind,
 	sendMessageRoute,
+	handoffSessionRoute,
+	runYourselfRoute,
+	runYourselfResultRoute,
+	listModelsRoute,
 	sessionEventsRoute,
 	updateSessionRoute,
+	diffSessionRoute,
+	worktreeDiscardRoute,
+	worktreeReleaseRoute,
 	type PiSessionService,
 } from "../features/pi-session";
 import {
@@ -51,6 +67,7 @@ import {
 	type ProviderExecutor,
 	type ProviderRegistration,
 } from "../shared/provider-executor";
+import { initializeGitHardening } from "../shared/git";
 import { createRedactor } from "../shared/redaction";
 import { unitOfWork, type Migration, type Store } from "../shared/store";
 import type { DaemonPrepareContext, DaemonPrepared } from "./daemon-lifecycle";
@@ -63,6 +80,7 @@ export function composedMigrations(): readonly Migration[] {
 		...sessionMigrations,
 		...authoritySessionMigrations,
 		...approvalMigrations,
+		...sessionWorktreeMigrations,
 	];
 }
 
@@ -72,6 +90,7 @@ export function composedRecoveryHooks(): readonly ((store: Store) => void)[] {
 			const authority = createAuthority({ store });
 			authority.recoverReserved();
 			recoverSessionsBeforeBind(store, authority);
+			recoverHandoffsBeforeBind(store, authority);
 			recoverApprovalsBeforeBind(store, authority);
 		},
 	];
@@ -100,6 +119,7 @@ export function createComposedPrepare(
 	composeOptions: ComposeOptions = {},
 ): (context: DaemonPrepareContext) => DaemonPrepared {
 	return function composedPrepare(context: DaemonPrepareContext): DaemonPrepared {
+		initializeGitHardening({ env: process.env, profileDir: context.paths.profileDir });
 		const redactor = createRedactor([context.token, ...environmentSecrets(process.env)]);
 		const logger = (line: string): void => {
 			context.logger(redactor.redact(line));
@@ -169,8 +189,26 @@ export function createComposedPrepare(
 					if (active === null || active.id !== turnId || active.status !== "running") {
 						return false;
 					}
+					if (session.handoffTurnId === turnId) {
+						return false;
+					}
 					const turn = findTurnById(tx, turnId);
 					return turn !== null && turn.status === "running";
+				});
+			},
+			ineligibilityReason(query: {
+				readonly sessionId: string | null;
+				readonly turnId: string | null;
+				readonly generation: string | null;
+			}) {
+				if (query.sessionId === null || query.turnId === null) return null;
+				const sessionId = query.sessionId;
+				const turnId = query.turnId;
+				return unitOfWork(context.store, (tx) => {
+					const session = findSessionById(tx, sessionId);
+					return session !== null && session.handoffTurnId === turnId
+						? "handoff_tools_disabled"
+						: null;
 				});
 			},
 		};
@@ -214,6 +252,9 @@ export function createComposedPrepare(
 			executor,
 			redaction: redactor,
 			shutdownSignal: shutdownController.signal,
+			profileDir: context.paths.profileDir,
+			isStopping: () => !context.admission.isOpen(),
+			getWorktreeSettings: () => configService.getWorktreeSettings(),
 			now: context.now,
 			logger,
 		});
@@ -236,8 +277,33 @@ export function createComposedPrepare(
 			redaction: redactor,
 			hub: piSessionService.hub,
 			effectEligibility,
+			onApprovalChanged(sourceType, sourceId) {
+				if (sourceType === "session") {
+					piSessionService.notifySessionChanged(sourceId);
+				}
+			},
 			now: context.now,
 			logger,
+		});
+		let lastPublishedConfigRevision = 0;
+		const filesService = createWorkspaceFilesService({
+			store: context.store,
+			redactor,
+			paths: context.paths,
+			getProjectsRoot: () => configService.getProjectsRoot(),
+			probeLease: (session) => piSessionService.probeSessionLease(session),
+			onWorktreeLost: (sessionId) => piSessionService.markSessionWorktreeLost(sessionId),
+			logger,
+		});
+		const unsubscribeConfig = configService.onSnapshot((snapshot) => {
+			if (snapshot.revision <= lastPublishedConfigRevision) {
+				return;
+			}
+			lastPublishedConfigRevision = snapshot.revision;
+			piSessionService.hub.publish("daemon", { event: "config", data: snapshot });
+		});
+		const unsubscribeSession = piSessionService.onSessionChanged((session) => {
+			piSessionService.hub.publish("daemon", { event: "session", data: session });
 		});
 		context.admission.registerProbe("activeSessions", () => piSessionService.countActiveSessions());
 		context.admission.registerProbe(
@@ -248,6 +314,8 @@ export function createComposedPrepare(
 		configService.loadInitial();
 		configService.startWatching();
 		context.registerShutdownHook(() => {
+			unsubscribeConfig();
+			unsubscribeSession();
 			configService.stop();
 			piSessionService.fence();
 			piSessionService.closeStreams();
@@ -275,18 +343,43 @@ export function createComposedPrepare(
 				updateSessionRoute(piSessionService),
 				abortSessionRoute(piSessionService),
 				closeSessionRoute(piSessionService),
+				handoffSessionRoute(piSessionService),
+				runYourselfRoute(piSessionService),
+				runYourselfResultRoute(piSessionService),
+				listModelsRoute(piSessionService),
 				forkSessionRoute(piSessionService),
+				worktreeReleaseRoute(piSessionService),
+				worktreeDiscardRoute(piSessionService),
+				diffSessionRoute(piSessionService),
 				listApprovalsRoute(approvalQueueService),
 				resolveApprovalRoute(approvalQueueService),
 				approvalEventsRoute(approvalQueueService),
 				sendMessageRoute(piSessionService),
 				sessionEventsRoute(piSessionService),
+				createDaemonEventsRoute({
+					hub: piSessionService.hub,
+					redactor,
+					getConfig: () => configService.getConfig(),
+					getSessionsSnapshot: () => piSessionService.listSnapshotSessions(),
+					countPendingApprovals: () => approvalQueueService.countPending(),
+				}),
+				listFilesRoute(filesService),
+				fileContentRoute(filesService),
+				sessionRootRoute(filesService),
 			],
 			redaction: {
 				redactText: (text) => redactor.redact(text),
 				redactValue: (value) => redactor.redactValue(value),
 			},
 			onListening: () => {
+				void piSessionService
+					.recoverWorktrees()
+					.then(() => piSessionService.reconcileWorktrees())
+					.catch((error: unknown) => {
+						logger(
+							`worktree_reconcile_failed: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					});
 				void executor.ready(shutdownController.signal).catch((error: unknown) => {
 					const code =
 						typeof error === "object" && error !== null && "code" in error

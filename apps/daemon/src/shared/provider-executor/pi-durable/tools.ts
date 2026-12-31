@@ -154,7 +154,30 @@ export function createAuroraTools(runtime: AuroraToolRuntime): readonly ToolRegi
 			};
 		},
 	});
-	return [readTool, writeTool, editTool, bashTool];
+	const suggestTool = defineTool({
+		name: "suggest_command",
+		description:
+			"Suggest one single-line shell command for the owner to copy or run themselves. Never executes it.",
+		parameters: obj({ command: str(), explanation: opt(str()) }),
+		outputLimits: TOOL_OUTPUT_LIMITS,
+		execute: async (args, api, _context) => {
+			const result = await runtime.execute({
+				conversationRef: String(api.conversationId),
+				callId: api.callId,
+				taskRef: String(api.taskId),
+				toolName: "suggest_command",
+				arguments: {
+					command: args.command,
+					...(args.explanation === undefined ? {} : { explanation: args.explanation }),
+				},
+			});
+			return {
+				output: [{ type: "text", text: result.output }],
+				isError: result.isError === true,
+			};
+		},
+	});
+	return [readTool, writeTool, editTool, bashTool, suggestTool];
 }
 
 function redactContent(redactor: Redactor, output: readonly unknown[]): unknown[] {

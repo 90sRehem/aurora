@@ -31,7 +31,26 @@ export type SessionRecord = {
 	readonly lastActiveAt: string;
 	readonly createdAt: string;
 	readonly closedAt: string | null;
+	readonly worktreeProvider: WorktreeProvider | null;
+	readonly worktreePath: string | null;
+	readonly worktreeLabel: string | null;
+	readonly worktreeLeaseId: string | null;
+	readonly worktreeLeaseHolder: string | null;
+	readonly worktreeRootIdentity: string | null;
+	readonly worktreeGitDir: string | null;
+	readonly worktreeCommonDir: string | null;
+	readonly worktreeBaseSha: string | null;
+	readonly worktreeIgnoredManifest: string | null;
+	readonly worktreeState: WorktreeState | null;
+	readonly worktreeReason: string | null;
+	readonly handoffTurnId: string | null;
+	readonly handoffRequestId: string | null;
+	readonly handoffRequestedAt: string | null;
+	readonly settledAt: string | null;
 };
+
+export type WorktreeProvider = "fob" | "git";
+export type WorktreeState = "leased" | "releasing" | "discarding" | "released" | "preserved" | "lost";
 
 export type SessionTurnRecord = {
 	readonly id: string;
@@ -95,6 +114,22 @@ export type SessionPatch = Partial<{
 	readonly forkedFromSessionId: string | null;
 	readonly forkedAtSeq: number | null;
 	readonly closedAt: string | null;
+	readonly worktreeProvider: WorktreeProvider | null;
+	readonly worktreePath: string | null;
+	readonly worktreeLabel: string | null;
+	readonly worktreeLeaseId: string | null;
+	readonly worktreeLeaseHolder: string | null;
+	readonly worktreeRootIdentity: string | null;
+	readonly worktreeGitDir: string | null;
+	readonly worktreeCommonDir: string | null;
+	readonly worktreeBaseSha: string | null;
+	readonly worktreeIgnoredManifest: string | null;
+	readonly worktreeState: WorktreeState | null;
+	readonly worktreeReason: string | null;
+	readonly handoffTurnId: string | null;
+	readonly handoffRequestId: string | null;
+	readonly handoffRequestedAt: string | null;
+	readonly settledAt: string | null;
 }>;
 
 export type TurnPatch = Partial<{
@@ -135,6 +170,22 @@ function toSession(row: SessionRow): SessionRecord {
 		lastActiveAt: row.lastActiveAt,
 		createdAt: row.createdAt,
 		closedAt: row.closedAt,
+		worktreeProvider: row.worktreeProvider as WorktreeProvider | null,
+		worktreePath: row.worktreePath,
+		worktreeLabel: row.worktreeLabel,
+		worktreeLeaseId: row.worktreeLeaseId,
+		worktreeLeaseHolder: row.worktreeLeaseHolder,
+		worktreeRootIdentity: row.worktreeRootIdentity,
+		worktreeGitDir: row.worktreeGitDir,
+		worktreeCommonDir: row.worktreeCommonDir,
+		worktreeBaseSha: row.worktreeBaseSha,
+		worktreeIgnoredManifest: row.worktreeIgnoredManifest,
+		worktreeState: row.worktreeState as WorktreeState | null,
+		worktreeReason: row.worktreeReason,
+		handoffTurnId: row.handoffTurnId,
+		handoffRequestId: row.handoffRequestId,
+		handoffRequestedAt: row.handoffRequestedAt,
+		settledAt: row.settledAt,
 	};
 }
 
@@ -195,6 +246,22 @@ export function insertSession(ctx: EffectContext, tx: TxScope, record: SessionRe
 			lastActiveAt: record.lastActiveAt,
 			createdAt: record.createdAt,
 			closedAt: record.closedAt,
+			worktreeProvider: record.worktreeProvider,
+			worktreePath: record.worktreePath,
+			worktreeLabel: record.worktreeLabel,
+			worktreeLeaseId: record.worktreeLeaseId,
+			worktreeLeaseHolder: record.worktreeLeaseHolder,
+			worktreeRootIdentity: record.worktreeRootIdentity,
+			worktreeGitDir: record.worktreeGitDir,
+			worktreeCommonDir: record.worktreeCommonDir,
+			worktreeBaseSha: record.worktreeBaseSha,
+			worktreeIgnoredManifest: record.worktreeIgnoredManifest,
+			worktreeState: record.worktreeState,
+			worktreeReason: record.worktreeReason,
+			handoffTurnId: record.handoffTurnId,
+			handoffRequestId: record.handoffRequestId,
+			handoffRequestedAt: record.handoffRequestedAt,
+			settledAt: record.settledAt,
 		})
 		.run();
 }
@@ -217,6 +284,22 @@ export function updateSession(
 	if (patch.forkedFromSessionId !== undefined) values.forkedFromSessionId = patch.forkedFromSessionId;
 	if (patch.forkedAtSeq !== undefined) values.forkedAtSeq = patch.forkedAtSeq;
 	if (patch.closedAt !== undefined) values.closedAt = patch.closedAt;
+	if (patch.worktreeProvider !== undefined) values.worktreeProvider = patch.worktreeProvider;
+	if (patch.worktreePath !== undefined) values.worktreePath = patch.worktreePath;
+	if (patch.worktreeLabel !== undefined) values.worktreeLabel = patch.worktreeLabel;
+	if (patch.worktreeLeaseId !== undefined) values.worktreeLeaseId = patch.worktreeLeaseId;
+	if (patch.worktreeLeaseHolder !== undefined) values.worktreeLeaseHolder = patch.worktreeLeaseHolder;
+	if (patch.worktreeRootIdentity !== undefined) values.worktreeRootIdentity = patch.worktreeRootIdentity;
+	if (patch.worktreeGitDir !== undefined) values.worktreeGitDir = patch.worktreeGitDir;
+	if (patch.worktreeCommonDir !== undefined) values.worktreeCommonDir = patch.worktreeCommonDir;
+	if (patch.worktreeBaseSha !== undefined) values.worktreeBaseSha = patch.worktreeBaseSha;
+	if (patch.worktreeIgnoredManifest !== undefined) values.worktreeIgnoredManifest = patch.worktreeIgnoredManifest;
+	if (patch.worktreeState !== undefined) values.worktreeState = patch.worktreeState;
+	if (patch.worktreeReason !== undefined) values.worktreeReason = patch.worktreeReason;
+	if (patch.handoffTurnId !== undefined) values.handoffTurnId = patch.handoffTurnId;
+	if (patch.handoffRequestId !== undefined) values.handoffRequestId = patch.handoffRequestId;
+	if (patch.handoffRequestedAt !== undefined) values.handoffRequestedAt = patch.handoffRequestedAt;
+	if (patch.settledAt !== undefined) values.settledAt = patch.settledAt;
 	if (Object.keys(values).length === 0) {
 		return 0;
 	}
@@ -239,6 +322,167 @@ export function bumpSessionRev(
 		.returning({ rev: session.rev })
 		.get();
 	return row?.rev ?? 0;
+}
+
+export function bumpSessionRevQuiet(
+	ctx: EffectContext,
+	tx: TxScope,
+	sessionId: string,
+	minRev = 0,
+): number {
+	assertEffectContextOpen(ctx);
+	const row = tx.db
+		.update(session)
+		.set({ rev: sql`MAX(rev, ${minRev}) + 1` })
+		.where(eq(session.id, sessionId))
+		.returning({ rev: session.rev })
+		.get();
+	return row?.rev ?? 0;
+}
+
+export function compareAndSetWorktreeState(
+	ctx: EffectContext,
+	tx: TxScope,
+	id: string,
+	input: {
+		readonly fromStates: readonly WorktreeState[];
+		readonly toState: WorktreeState;
+		readonly reason?: string | null;
+		readonly requireClosed?: boolean;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const conditions = [
+		eq(session.id, id),
+		inArray(session.worktreeState, [...input.fromStates]),
+	];
+	if (input.requireClosed === true) {
+		conditions.push(eq(session.status, "closed"));
+	}
+	const values: Record<string, unknown> = { worktreeState: input.toState };
+	if (input.reason !== undefined) values.worktreeReason = input.reason;
+	const result = tx.db
+		.update(session)
+		.set(values)
+		.where(and(...conditions))
+		.run();
+	return changesOf(result);
+}
+
+export function claimHandoffMarker(
+	ctx: EffectContext,
+	tx: TxScope,
+	input: {
+		readonly sessionId: string;
+		readonly turnId: string;
+		readonly requestId: string;
+		readonly requestedAt: string;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const result = tx.db
+		.update(session)
+		.set({
+			handoffTurnId: input.turnId,
+			handoffRequestId: input.requestId,
+			handoffRequestedAt: input.requestedAt,
+		})
+		.where(
+			and(
+				eq(session.id, input.sessionId),
+				eq(session.status, "open"),
+				sql`handoff_turn_id IS NULL`,
+			),
+		)
+		.run();
+	return changesOf(result);
+}
+
+export function closeSessionForHandoff(
+	ctx: EffectContext,
+	tx: TxScope,
+	input: {
+		readonly sessionId: string;
+		readonly turnId: string;
+		readonly createdAt: string;
+		readonly leaseId: string | null;
+	},
+): number {
+	assertEffectContextOpen(ctx);
+	const conditions = [
+		eq(session.id, input.sessionId),
+		eq(session.status, "open"),
+		eq(session.handoffTurnId, input.turnId),
+	];
+	if (input.leaseId !== null) {
+		conditions.push(eq(session.worktreeState, "leased"));
+		conditions.push(eq(session.worktreeLeaseId, input.leaseId));
+	}
+	const result = tx.db
+		.update(session)
+		.set({
+			status: "closed",
+			closedAt: input.createdAt,
+			worktreeState: "released",
+			worktreeReason: "handed_off",
+			handoffTurnId: null,
+		})
+		.where(and(...conditions))
+		.run();
+	return changesOf(result);
+}
+
+export function clearHandoffMarker(
+	ctx: EffectContext,
+	tx: TxScope,
+	sessionId: string,
+	expectedTurnId: string,
+): number {
+	assertEffectContextOpen(ctx);
+	const result = tx.db
+		.update(session)
+		.set({
+			handoffTurnId: null,
+			handoffRequestId: null,
+			handoffRequestedAt: null,
+		})
+		.where(
+			and(
+				eq(session.id, sessionId),
+				eq(session.handoffTurnId, expectedTurnId),
+			),
+		)
+		.run();
+	return changesOf(result);
+}
+
+export function countEntriesForTurnKind(
+	tx: TxScope,
+	sessionId: string,
+	turnId: string,
+	kind: EntryKind,
+): number {
+	const row = tx.db
+		.select({ count: sql<number>`COUNT(*)` })
+		.from(sessionEntry)
+		.where(
+			and(
+				eq(sessionEntry.sessionId, sessionId),
+				eq(sessionEntry.turnId, turnId),
+				eq(sessionEntry.kind, kind),
+			),
+		)
+		.get();
+	return row?.count ?? 0;
+}
+
+export function findLatestEntryAt(tx: TxScope, sessionId: string): string | null {
+	const row = tx.db
+		.select({ createdAt: sql<string>`MAX(created_at)` })
+		.from(sessionEntry)
+		.where(eq(sessionEntry.sessionId, sessionId))
+		.get();
+	return row?.createdAt ?? null;
 }
 
 export function insertTurn(ctx: EffectContext, tx: TxScope, record: SessionTurnRecord): void {

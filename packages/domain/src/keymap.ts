@@ -1,4 +1,17 @@
-export const KEYBIND_SCOPES = ["global", "approvals", "chat"] as const;
+export const KEYBIND_SCOPES = [
+	"global",
+	"leader",
+	"next",
+	"navigation",
+	"approvals",
+	"chat",
+	"diff",
+	"files",
+	"editor",
+	"board",
+	"terminal",
+	"palette",
+] as const;
 
 export type KeybindScope = (typeof KEYBIND_SCOPES)[number];
 
@@ -6,23 +19,96 @@ export const KEYBIND_CATALOG: Readonly<
 	Record<KeybindScope, Readonly<Record<string, readonly string[]>>>
 > = {
 	global: {
-		command_bar: ["ctrl+k"],
-		which_key: ["space"],
-		toggle_focus_mode: ["ctrl+f"],
-		toggle_left_sidebar: ["ctrl+b"],
+		command_bar: ["ctrl+p"],
+		toggle_left_sidebar: [],
+		cycle_left_sidebar: ["ctrl+b"],
 		toggle_right_sidebar: ["ctrl+n"],
 		focus_approvals: ["ctrl+a"],
+		select_model: ["ctrl+m"],
+		toggle_terminal: ["ctrl+`", "ctrl+space"],
+		focus_composer: ["i"],
+		next_prefix: ["]"],
+		toggle_focus_mode: ["ctrl+f"],
+		which_key: ["space"],
 		quit: ["q"],
+	},
+	leader: {
+		focus_sessions: ["s"],
+		focus_projects: ["p"],
+		open_board: ["b"],
+		focus_chat: ["c"],
+		focus_editor: ["e"],
+		select_model: ["m"],
+		toggle_terminal: ["`"],
+		next_attention: ["!"],
+		handoff: ["h"],
+		toggle_smart_zone: ["z"],
+		cycle_left_sidebar: ["["],
+		toggle_right_sidebar: ["]"],
+		command_bar: ["k"],
+		focus_approvals: ["n"],
+		focus_files: ["f"],
+		open_diff: ["d"],
+		open_limits: ["l"],
+		center_chat: ["1"],
+		center_board: ["2"],
+		center_editor: ["3"],
+	},
+	next: {
+		attention: ["a"],
+	},
+	navigation: {
+		new_session: ["n"],
+		register_project: ["a"],
+		toggle_settled: ["shift+s"],
+		settle: ["s"],
+		toggle_section: ["enter"],
+		sidebar_narrow: ["<"],
+		sidebar_widen: [">"],
+		release_worktree: ["shift+r"],
+		discard_worktree: ["shift+d"],
+		release_discard_ignored: ["shift+i"],
 	},
 	approvals: {
 		approve: ["a"],
 		deny: ["d"],
 		reply: ["r"],
 		open_source: ["enter"],
+		approve_session: ["s"],
 	},
 	chat: {
 		send: ["enter"],
-		newline: ["shift+enter"],
+		newline: ["shift+enter", "alt+enter"],
+		steer: ["alt+s"],
+		abort: ["ctrl+c"],
+		select_model: ["alt+m"],
+		handoff: ["shift+h"],
+		copy_command: ["y"],
+		run_command: ["e"],
+	},
+	diff: {
+		next_file: ["j"],
+		prev_file: ["k"],
+		open_editor: ["e"],
+	},
+	files: {
+		up: ["u"],
+		open: ["enter"],
+		open_editor: ["e"],
+	},
+	editor: {
+		open_external: ["e"],
+		close: ["q"],
+	},
+	board: {
+		filter: ["f"],
+	},
+	terminal: {
+		run: ["enter"],
+	},
+	palette: {
+		next_scope: ["tab"],
+		close: ["escape"],
 	},
 };
 
@@ -30,7 +116,22 @@ export type KeybindMap = Record<KeybindScope, Record<string, string[]>>;
 
 const MODIFIER_ORDER = ["ctrl", "alt", "shift", "super"] as const;
 const MODIFIERS = new Set<string>(MODIFIER_ORDER);
-const SYMBOL_KEYS = new Set(["`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"]);
+export const SYMBOL_KEYS: ReadonlySet<string> = new Set([
+	"`",
+	"-",
+	"=",
+	"[",
+	"]",
+	"\\",
+	";",
+	"'",
+	",",
+	".",
+	"/",
+	"<",
+	">",
+	"!",
+]);
 const NAMED_KEYS = new Set([
 	"enter",
 	"escape",
@@ -121,59 +222,39 @@ export function validateKeybindings(section: unknown): KeybindingsValidation {
 		return { ok: true, value: {} };
 	}
 	if (!isPlainObject(section)) {
-		return { ok: false, key: "keybindings", message: "keybindings must be a table." };
+		return { ok: false, message: "keybindings must be a table.", key: "keybindings" };
 	}
 	const value: Record<string, Record<string, string[]>> = {};
 	for (const [scope, scopeValue] of Object.entries(section)) {
 		const scopeKey = `keybindings.${scope}`;
 		if (!(KEYBIND_SCOPES as readonly string[]).includes(scope)) {
-			return { ok: false, key: scopeKey, message: "Unknown keybinding scope." };
+			return { ok: false, message: "Unknown keybinding scope.", key: scopeKey };
 		}
 		const typedScope = scope as KeybindScope;
 		if (!isPlainObject(scopeValue)) {
-			return { ok: false, key: scopeKey, message: "Keybinding scope must be a table." };
+			return { ok: false, message: "Keybinding scope must be a table.", key: scopeKey };
 		}
 		const actions: Record<string, string[]> = {};
 		const catalogActions = KEYBIND_CATALOG[typedScope];
 		for (const [action, chordsValue] of Object.entries(scopeValue)) {
 			const actionKey = `${scopeKey}.${action}`;
 			if (!Object.hasOwn(catalogActions, action)) {
-				return {
-					ok: false,
-					key: actionKey,
-					message: "Unknown keybinding action.",
-				};
+				return { ok: false, message: "Unknown keybinding action.", key: actionKey };
 			}
 			if (!Array.isArray(chordsValue)) {
-				return {
-					ok: false,
-					key: actionKey,
-					message: "Keybinding chords must be a list.",
-				};
+				return { ok: false, message: "Keybinding chords must be a list.", key: actionKey };
 			}
 			const canonical: string[] = [];
 			for (const chord of chordsValue) {
 				if (typeof chord !== "string") {
-					return {
-						ok: false,
-						key: actionKey,
-						message: "Each keybinding chord must be a string.",
-					};
+					return { ok: false, message: "Each keybinding chord must be a string.", key: actionKey };
 				}
 				const parsed = parseChord(chord);
 				if (parsed === null) {
-					return {
-						ok: false,
-						key: actionKey,
-						message: "Invalid key chord.",
-					};
+					return { ok: false, message: "Invalid key chord.", key: actionKey };
 				}
 				if (canonical.includes(parsed)) {
-					return {
-						ok: false,
-						key: actionKey,
-						message: "Duplicate key chord.",
-					};
+					return { ok: false, message: "Duplicate key chord.", key: actionKey };
 				}
 				canonical.push(parsed);
 			}
@@ -243,7 +324,14 @@ export function keybindsDoctor(keybindings: KeybindMap): readonly KeybindFinding
 					kind: "clash",
 				});
 			}
-			if (scope !== "global") {
+			if (
+				scope !== "global" &&
+				scope !== "leader" &&
+				scope !== "next" &&
+				scope !== "editor" &&
+				scope !== "terminal" &&
+				scope !== "palette"
+			) {
 				const globalActions = globalChords.get(chord);
 				if (globalActions !== undefined && globalActions.length > 0) {
 					findings.push({

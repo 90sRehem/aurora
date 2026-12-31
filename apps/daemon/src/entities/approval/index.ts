@@ -1,5 +1,5 @@
 export { approvalMigrations } from "./migrations";
-export { approvalToDto } from "./dto";
+export { approvalAllowedScopes, approvalToDto } from "./dto";
 export {
 	createApprovalOwners,
 	type ApprovalDecision,

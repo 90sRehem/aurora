@@ -54,6 +54,23 @@ class ScriptedExecutor implements ProviderExecutor {
 		return "scripted:1";
 	}
 
+	modelInfo(modelRef: string) {
+		if (modelRef === "") return null;
+		return {
+			ref: modelRef,
+			name: modelRef,
+			provider: modelRef.split("/")[0] ?? modelRef,
+			contextWindow: 200000,
+			reasoning: true,
+			thinkingLevels: ["low", "medium", "high"] as const,
+			available: true,
+		};
+	}
+
+	listModels() {
+		return [];
+	}
+
 	ready(): Promise<void> {
 		return this.readyPromise;
 	}
@@ -145,6 +162,22 @@ function makeSession(
 		lastActiveAt: now,
 		createdAt: now,
 		closedAt: null,
+		worktreeProvider: null,
+		worktreePath: null,
+		worktreeLabel: null,
+		worktreeLeaseId: null,
+		worktreeLeaseHolder: null,
+		worktreeRootIdentity: null,
+		worktreeGitDir: null,
+		worktreeCommonDir: null,
+		worktreeBaseSha: null,
+		worktreeIgnoredManifest: null,
+		worktreeState: null,
+		worktreeReason: null,
+		handoffTurnId: null,
+		handoffRequestId: null,
+		handoffRequestedAt: null,
+		settledAt: null,
 		...overrides,
 	};
 	authority.run(

@@ -407,7 +407,7 @@ describe("broken saves keep the last valid config", () => {
 			const after = await getConfig(daemon);
 			expect(after.background.mode).toBe("theme");
 			expect(after.background.resolved).toBe("#1e1e2e");
-			expect(after.keymap.global?.command_bar).toEqual(["ctrl+k"]);
+			expect(after.keymap.global?.command_bar).toEqual(["ctrl+p"]);
 			expect(after.revision).toBeGreaterThan(before.revision);
 		});
 

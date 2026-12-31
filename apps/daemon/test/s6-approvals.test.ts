@@ -254,7 +254,7 @@ describe("S6 approval-gated tools", () => {
 			expect(events).toContain("approval_created");
 			expect(existsSync(join(world.repo, "note.txt"))).toBe(false);
 
-			const resolved = world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			const resolved = world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" });
 			expect(resolved.status).toBe("approved");
 			expect(resolved.resolutionAction).toBe("approve");
 			expect(events).toContain("approval_resolved");
@@ -321,7 +321,7 @@ describe("S6 approval-gated tools", () => {
 			});
 			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
 			const firstApproval = world.approvals.listApprovals("pending").approvals[0];
-			const denied = world.approvals.resolveApproval(firstApproval?.id ?? "", {
+			const denied = world.approvals.resolveApproval(firstApproval?.id ?? "", { digest: firstApproval?.digest ?? "",
 				action: "deny",
 				note: "not now",
 			});
@@ -337,9 +337,9 @@ describe("S6 approval-gated tools", () => {
 			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
 			const secondApproval = world.approvals.listApprovals("pending").approvals[0];
 			expect(() =>
-				world.approvals.resolveApproval(secondApproval?.id ?? "", { action: "reply" }),
+				world.approvals.resolveApproval(secondApproval?.id ?? "", { digest: secondApproval?.digest ?? "", action: "reply" }),
 			).toThrow("A reply requires a note");
-			const replied = world.approvals.resolveApproval(secondApproval?.id ?? "", {
+			const replied = world.approvals.resolveApproval(secondApproval?.id ?? "", { digest: secondApproval?.digest ?? "",
 				action: "reply",
 				note: "use a new path",
 			});
@@ -377,10 +377,10 @@ describe("S6 approval-gated tools", () => {
 			expect(approval?.inspectable).toBe(false);
 			expect(approval?.preview).toContain("redaction");
 			expect(() =>
-				world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" }),
+				world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" }),
 			).toThrow("cannot be inspected");
 			expect(world.approvals.listApprovals("pending").approvals[0]?.status).toBe("pending");
-			const denied = world.approvals.resolveApproval(approval?.id ?? "", { action: "deny" });
+			const denied = world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "deny" });
 			expect(denied.status).toBe("denied");
 		} finally {
 			await world.approvals.close(Date.now() + 2000);
@@ -429,14 +429,14 @@ describe("S6 approval-gated tools", () => {
 				existingApprovalId: approvalA?.id,
 			});
 			await expect(serviceApproval).resolves.toMatchObject({ kind: "block" });
-			world.approvals.resolveApproval(approvalA?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(approvalA?.id ?? "", { digest: approvalA?.digest ?? "", action: "approve" });
 			await waitFor(() => existsSync(join(world.repo, "same.txt")), 5000, 20);
 			expect(readFileSync(join(world.repo, "same.txt"), "utf8")).toBe("A");
 			expect(world.approvals.listApprovals("pending").approvals.map((approval) => approval.id)).toContain(
 				approvalB?.id ?? "",
 			);
 			expect(world.approvals.listApprovals("pending").pendingCount).toBe(1);
-			world.approvals.resolveApproval(approvalB?.id ?? "", { action: "deny" });
+			world.approvals.resolveApproval(approvalB?.id ?? "", { digest: approvalB?.digest ?? "", action: "deny" });
 			expect(await waitTurnTerminal(world.store, send.receipt.turnId)).toBe("confirmed");
 			expect(readFileSync(join(world.repo, "same.txt"), "utf8")).toBe("A");
 		} finally {
@@ -516,7 +516,7 @@ describe("S6 approval-gated tools", () => {
 				Array.from({ length: 20 }, () =>
 					Promise.resolve().then(() => {
 						try {
-							return { ok: true as const, approval: queue.resolveApproval(approvalId, { action: "deny", note: "no" }) };
+							return { ok: true as const, approval: queue.resolveApproval(approvalId, { digest: "digest", action: "deny", note: "no" }) };
 						} catch (error) {
 							return { ok: false as const, error };
 						}
@@ -650,7 +650,7 @@ describe("S6 approval-gated tools", () => {
 			});
 			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
 			const approval = world.approvals.listApprovals("pending").approvals[0];
-			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" });
 			await waitFor(
 				() => {
 					const row = world.store.sqlite
@@ -999,7 +999,7 @@ describe("S6 approval-gated tools", () => {
 			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
 			const approval = world.approvals.listApprovals("pending").approvals[0];
 			expect(approval?.inspectable).toBe(true);
-			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" });
 			expect(await waitTurnTerminal(world.store, send.receipt.turnId)).toBe("confirmed");
 			expect(secondRequest).not.toContain(CANARY);
 			expect(secondRequest).toContain("truncated");
@@ -1096,7 +1096,7 @@ describe("S6 approval-gated tools", () => {
 			);
 			let error: unknown;
 			try {
-				world.approvals.resolveApproval("apr_elig", { action: "approve" });
+				world.approvals.resolveApproval("apr_elig", { digest: "d", action: "approve" });
 			} catch (caught) {
 				error = caught;
 			}
@@ -1162,7 +1162,7 @@ describe("S6 approval-gated tools", () => {
 				},
 				undefined,
 			);
-			const resolved = queue.resolveApproval("apr_ownerless", { action: "deny", note: "nope" });
+			const resolved = queue.resolveApproval("apr_ownerless", { digest: "d", action: "deny", note: "nope" });
 			expect(resolved.status).toBe("denied");
 			expect(world.logs.some((line) => line.includes("approval_owner_missing"))).toBe(true);
 		} finally {
@@ -1315,7 +1315,7 @@ describe("S8 auto edit mode", () => {
 			await waitFor(() => world.approvals.listApprovals("pending").pendingCount === 1, 5000, 20);
 			const bashApproval = world.approvals.listApprovals("pending").approvals[0];
 			expect(bashApproval?.isolation).toBe("none");
-			world.approvals.resolveApproval(bashApproval?.id ?? "", { action: "deny" });
+			world.approvals.resolveApproval(bashApproval?.id ?? "", { digest: bashApproval?.digest ?? "", action: "deny" });
 			expect(await waitTurnTerminal(world.store, second.receipt.turnId)).toBe("confirmed");
 			expect(existsSync(join(world.repo, "blocked.txt"))).toBe(false);
 
@@ -1330,7 +1330,7 @@ describe("S8 auto edit mode", () => {
 			// Enable auto while the edit is parked: the parked approval stays pending.
 			world.service.updateSession(session.id, { permissionMode: "auto" });
 			expect(world.approvals.listApprovals("pending").approvals[0]?.id).toBe(parked?.id);
-			world.approvals.resolveApproval(parked?.id ?? "", { action: "deny" });
+			world.approvals.resolveApproval(parked?.id ?? "", { digest: parked?.digest ?? "", action: "deny" });
 			expect(await waitTurnTerminal(world.store, third.receipt.turnId)).toBe("confirmed");
 			// The next edit call ran without a new approval.
 			expect(readFileSync(join(world.repo, "parked.txt"), "utf8")).toBe("old");
@@ -1372,8 +1372,8 @@ describe("S8 auto edit mode", () => {
 		}
 	});
 
-	test("approving with once, session or always runs the parked call cleanly", async () => {
-		for (const scope of ["once", "session", "always"] as const) {
+	test("approving with once or session runs the parked call cleanly", async () => {
+		for (const scope of ["once", "session"] as const) {
 			const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux 1", reasoning: true }] });
 			faux.setResponses(
 				scope === "once"
@@ -1415,7 +1415,7 @@ describe("S8 auto edit mode", () => {
 					20,
 				);
 				const approval = world.approvals.listApprovals("pending").approvals[0];
-				const resolved = world.approvals.resolveApproval(approval?.id ?? "", {
+				const resolved = world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "",
 					action: "approve",
 					grantScope: scope,
 				});
@@ -1440,11 +1440,6 @@ describe("S8 auto edit mode", () => {
 					const unbound = world.store.sqlite
 						.query("SELECT id FROM auth_grant WHERE scope = 'session' AND capability = 'edit' AND provenance = 'approval' AND session_id = ? AND bound_approval_id IS NULL AND revoked_at IS NULL;")
 						.all(session.id) as Array<{ id: string }>;
-					expect(unbound.length).toBe(1);
-				} else if (scope === "always") {
-					const unbound = world.store.sqlite
-						.query("SELECT id FROM auth_grant WHERE scope = 'always' AND capability = 'edit' AND provenance = 'approval' AND session_id IS NULL AND bound_approval_id IS NULL AND revoked_at IS NULL;")
-						.all() as Array<{ id: string }>;
 					expect(unbound.length).toBe(1);
 				}
 			} finally {
@@ -1487,7 +1482,7 @@ describe("S8 auto edit mode", () => {
 				20,
 			);
 			const firstApproval = world.approvals.listApprovals("pending").approvals[0];
-			world.approvals.resolveApproval(firstApproval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(firstApproval?.id ?? "", { digest: firstApproval?.digest ?? "", action: "approve" });
 			expect(await waitTurnTerminal(world.store, first.receipt.turnId, 8000)).toBe("confirmed");
 			expect(readFileSync(join(world.repo, "one.txt"), "utf8")).toBe("1");
 
@@ -1502,7 +1497,7 @@ describe("S8 auto edit mode", () => {
 			);
 			const secondApproval = world.approvals.listApprovals("pending").approvals[0];
 			expect(secondApproval?.id).not.toBe(firstApproval?.id);
-			world.approvals.resolveApproval(secondApproval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(secondApproval?.id ?? "", { digest: secondApproval?.digest ?? "", action: "approve" });
 			expect(await waitTurnTerminal(world.store, second.receipt.turnId, 8000)).toBe("confirmed");
 			expect(readFileSync(join(world.repo, "two.txt"), "utf8")).toBe("2");
 		} finally {
@@ -1538,7 +1533,7 @@ describe("S8 auto edit mode", () => {
 				20,
 			);
 			const approval = world.approvals.listApprovals("pending").approvals[0];
-			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" });
 			expect(await waitTurnTerminal(world.store, first.receipt.turnId, 6000)).toBe("interrupted");
 			await waitFor(() => world.abortCalls.count === 1, 2000, 10);
 			expect(world.abortCalls.count).toBe(1);
@@ -1586,7 +1581,7 @@ describe("S8 auto edit mode", () => {
 				20,
 			);
 			const approval = world.approvals.listApprovals("pending").approvals[0];
-			world.approvals.resolveApproval(approval?.id ?? "", { action: "approve" });
+			world.approvals.resolveApproval(approval?.id ?? "", { digest: approval?.digest ?? "", action: "approve" });
 			await sleep(50);
 			await world.service.abortSession(session.id);
 			world.abortCalls.count = 0;

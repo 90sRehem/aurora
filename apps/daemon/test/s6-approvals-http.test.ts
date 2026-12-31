@@ -173,7 +173,7 @@ describe("S6 approval HTTP surface and health", () => {
 			expect(send.status).toBe(202);
 			const created = await reader.next();
 			expect(created.event).toBe("approval_created");
-			const approval = created.json as { id: string; status: string; preview: string; rev: number };
+			const approval = created.json as { id: string; status: string; preview: string; rev: number; digest: string };
 			expect(approval.status).toBe("pending");
 			expect(approval.preview).toContain("+hi");
 
@@ -193,23 +193,24 @@ describe("S6 approval HTTP surface and health", () => {
 			expect(healthBody.pendingApprovals).toBe(1);
 			expect(healthBody.activeSessions).toBe(1);
 
-			const unknown = await post("/api/approvals/apr_missing/resolve", { action: "deny" });
+			const unknown = await post("/api/approvals/apr_missing/resolve", { action: "deny", digest: "x" });
 			expect(unknown.status).toBe(404);
 			expect(await unknown.json()).toMatchObject({ error: "approval_not_found" });
 			const badOption = await post(`/api/approvals/${approval.id}/resolve`, {
 				action: "approve",
 				optionId: "nope",
+				digest: approval.digest,
 			});
 			expect(badOption.status).toBe(422);
 			expect(await badOption.json()).toMatchObject({ error: "unknown_option" });
-			const resolved = await post(`/api/approvals/${approval.id}/resolve`, { action: "approve" });
+			const resolved = await post(`/api/approvals/${approval.id}/resolve`, { action: "approve", digest: approval.digest });
 			expect(resolved.status).toBe(200);
 			const resolvedBody = (await resolved.json()) as { approval: { status: string; rev: number } };
 			expect(resolvedBody.approval.status).toBe("approved");
 			const resolvedEvent = await reader.next();
 			expect(resolvedEvent.event).toBe("approval_resolved");
 			expect(resolvedEvent.json).toMatchObject({ id: approval.id, status: "approved" });
-			const second = await post(`/api/approvals/${approval.id}/resolve`, { action: "deny" });
+			const second = await post(`/api/approvals/${approval.id}/resolve`, { action: "deny", digest: approval.digest });
 			expect(second.status).toBe(409);
 			expect(await second.json()).toMatchObject({
 				error: "approval_already_resolved",

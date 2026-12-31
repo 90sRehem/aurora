@@ -792,8 +792,9 @@ async function inspectIgnored(
 		timeoutMs: options.budgetMs,
 		maxBytes: 2 * 1024 * 1024,
 	});
+	const gitlinksOk = gitlinks.exitCode === 0 && !gitlinks.timedOut && !gitlinks.truncated;
 	const gitlinkNested: string[] = [];
-	if (gitlinks.exitCode === 0 && !gitlinks.timedOut && !gitlinks.truncated) {
+	if (gitlinksOk) {
 		for (const gitlinkPath of parseGitlinkPaths(gitlinks.stdout)) {
 			if (safeLstat(root, `${gitlinkPath}/.git`) !== null) {
 				gitlinkNested.push(`${gitlinkPath}/.git`);
@@ -808,7 +809,7 @@ async function inspectIgnored(
 		disposableDirs: [...disposableSet].toSorted(),
 		entries: state.entries,
 		nestedRepositories: [...new Set([...state.nested, ...statusNested, ...gitlinkNested])].toSorted(),
-		overflow: state.overflow,
+		overflow: state.overflow || !gitlinksOk,
 	};
 }
 
@@ -1680,6 +1681,7 @@ async function verifyStableBeforeDestructive(
 		budgetMs: 2000,
 	});
 	if (!inspection.statusOk) return false;
+	if (inspection.overflow) return false;
 	if (head !== checked.head) return false;
 	if (inspection.statusBytes !== checked.statusBytes) return false;
 	if (

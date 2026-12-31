@@ -1017,6 +1017,81 @@ describe("S6 isolated fob worktrees", () => {
 		});
 	});
 
+	test("discard refuses a clean committed gitlink when the tracked listing exceeds its cap", async () => {
+		await withWorld({ fakeFob: false }, async ({ daemon, projectId, repo }) => {
+			const segment = "d".repeat(170);
+			const bulkDir = join(repo, ...Array.from({ length: 10 }, () => segment));
+			mkdirSync(bulkDir, { recursive: true });
+			for (let index = 0; index < 1250; index += 1) {
+				writeFileSync(join(bulkDir, `f${String(index).padStart(5, "0")}`), "x\n");
+			}
+			runGit(["add", "."], repo);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "bulk"],
+				repo,
+			);
+			const listing = spawnSync("git", ["-C", repo, "ls-files", "-s", "-z"], {
+				encoding: "utf8",
+				maxBuffer: 8 * 1024 * 1024,
+			});
+			expect(listing.stdout.length).toBeGreaterThan(2 * 1024 * 1024);
+			const session = await createIsolated(daemon, projectId);
+			const sub = join(session.worktree.path, "sub");
+			mkdirSync(sub, { recursive: true });
+			runGit(["init", "-q", "-b", "main"], sub);
+			writeFileSync(join(sub, "s.txt"), "one\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-one"],
+				sub,
+			);
+			writeFileSync(join(sub, "s.txt"), "two\n");
+			runGit(["add", "s.txt"], sub);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub-two"],
+				sub,
+			);
+			const subHead = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			runGit(["add", "sub"], session.worktree.path);
+			runGit(
+				["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "add-sub"],
+				session.worktree.path,
+			);
+			const status = spawnSync(
+				"git",
+				["-C", session.worktree.path, "status", "--porcelain", "--untracked-files=all"],
+				{ encoding: "utf8" },
+			).stdout;
+			expect(status).toBe("");
+			await closeSession(daemon, session.id);
+			await waitFor(async () => {
+				const row = await getSession(daemon, session.id);
+				return row.worktree?.state === "preserved";
+			});
+			expect((await getSession(daemon, session.id)).worktree?.reason).toBe("unlanded");
+			const discardAttempt = await api(daemon, `/api/sessions/${session.id}/worktree/discard`, {
+				method: "POST",
+				body: JSON.stringify({
+					requestId: `req-gitlink-big-${Date.now()}`,
+					confirmPath: session.worktree.path,
+					confirmDigest: "stale-digest",
+				}),
+			});
+			expect(discardAttempt.status).toBe(409);
+			const discardBody = (await discardAttempt.json()) as { error: string; reason?: string };
+			expect(discardBody.error).toBe("worktree_not_preserved");
+			expect(discardBody.reason).toBe("ignored_files");
+			expect(existsSync(join(sub, ".git"))).toBe(true);
+			expect(existsSync(session.worktree.path)).toBe(true);
+			const headAfter = spawnSync("git", ["-C", sub, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).stdout.trim();
+			expect(headAfter).toBe(subHead);
+		});
+	});
+
 	test("discard detects an untracked non-ignored nested repository and preserves its history", async () => {
 		await withWorld({ fakeFob: false }, async ({ daemon, projectId }) => {
 			const session = await createIsolated(daemon, projectId);
